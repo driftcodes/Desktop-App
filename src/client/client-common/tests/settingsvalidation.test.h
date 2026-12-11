@@ -31,14 +31,7 @@ private slots:
     void testShareProxyGateway_iniInvalidPortUsesDefault();
 #endif
 
-    // ProxySettings
-    void testProxySettings_resetOnBadHost();
-    void testProxySettings_resetOnDomain();
-    void testProxySettings_resetOnBadPort();
-    void testProxySettings_credentialOverflow();
-    void testProxySettings_outOfRangeOption();
-    void testProxySettings_clearedWhenOptionNone();
-    void testProxySettings_clearedWhenOptionSocks();
+    // ProxySettings: see proxysettings.test.cpp (an invalid selected proxy is kept, not reset).
 
     // SoundSettings
     void testSoundSettings_clearsPathWhenNone();

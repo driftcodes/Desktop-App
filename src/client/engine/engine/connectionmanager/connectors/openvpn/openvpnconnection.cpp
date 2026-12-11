@@ -7,6 +7,7 @@
 #include <chrono>
 
 #include "makeovpnfile.h"
+#include "proxycredentialprompt.h"
 #include "types/enums.h"
 #include "types/global_consts.h"
 #include "utils/crashhandler.h"
@@ -47,7 +48,10 @@ OpenVPNConnection::OpenVPNConnection(QObject *parent, Helper *helper, types::Pro
 
     proxyProbeTimer_.setSingleShot(true);
     connect(&proxyProbeTimer_, &QTimer::timeout, this, [this]() {
-        onProxyProbeFinished(false, "no answer within " + QString::number(kProxyProbeTimeoutMs) + " ms");
+        const QString reason = "no answer within " + QString::number(kProxyProbeTimeoutMs) + " ms";
+        // Connected but silent: the port is not a SOCKS5 proxy (or it is stuck); not connected: unreachable.
+        onProxyProbeFinished(isProxyProbeConnected_ && socksHandshake_ ? ConnectError::kProxyHandshakeFailed
+                                                                       : ConnectError::kProxyUnreachable, reason);
     });
 
     stunnelManager_ = new StunnelManager(this, helper);
@@ -182,35 +186,75 @@ void OpenVPNConnection::finishPrepare()
         return;
     }
 
-    if (proxyProbeSocket_) {
-        proxyProbeSocket_->disconnect(this);
-        proxyProbeSocket_->abort();
-        proxyProbeSocket_->deleteLater();
-    }
+    closeProxyProbe();
 
     const QString address = sessionParams_.proxySettings.address();
     const quint16 port = static_cast<quint16>(sessionParams_.proxySettings.getPort());
-    qCInfo(LOG_CONNECTION) << "Checking that the proxy at" << address << "port" << port << "accepts connections";
+    const bool isSocks = sessionParams_.proxySettings.option() == PROXY_OPTION_SOCKS;
+    qCInfo(LOG_CONNECTION) << "Checking that the proxy at" << address << "port" << port << "accepts connections"
+                           << (isSocks ? "and the SOCKS5 handshake" : "");
+
+    if (isSocks) {
+        // The same single method (and credentials) OpenVPN will use; see socks5handshake.h.
+        socksHandshake_ = std::make_unique<socks5::Handshake>(sessionParams_.proxySettings.getUsername().toStdString(),
+                                                              sessionParams_.proxySettings.getPassword().toStdString());
+    }
 
     QTcpSocket *socket = new QTcpSocket(this);
     // Probe the proxy itself, never through an application-wide proxy.
     socket->setProxy(QNetworkProxy::NoProxy);
     proxyProbeSocket_ = socket;
     connect(socket, &QTcpSocket::connected, this, [this, socket]() {
+        if (socket != proxyProbeSocket_) {
+            return;
+        }
+        isProxyProbeConnected_ = true;
+        if (!socksHandshake_) {
+            onProxyProbeFinished(ConnectError::kNoError, QString());
+            return;
+        }
+        const socks5::Bytes greeting = socksHandshake_->start();
+        socket->write(reinterpret_cast<const char *>(greeting.data()), static_cast<qint64>(greeting.size()));
+    });
+    connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
         if (socket == proxyProbeSocket_) {
-            onProxyProbeFinished(true, QString());
+            onSocksProbeData(socket);
         }
     });
     connect(socket, &QAbstractSocket::errorOccurred, this, [this, socket](QAbstractSocket::SocketError) {
         if (socket == proxyProbeSocket_) {
-            onProxyProbeFinished(false, socket->errorString());
+            // Closed or reset after connecting, in the middle of the SOCKS5 handshake: the proxy refused it.
+            onProxyProbeFinished(isProxyProbeConnected_ && socksHandshake_ ? ConnectError::kProxyHandshakeFailed
+                                                                           : ConnectError::kProxyUnreachable,
+                                 socket->errorString());
         }
     });
     proxyProbeTimer_.start(kProxyProbeTimeoutMs);
     socket->connectToHost(QHostAddress(address), port);
 }
 
-void OpenVPNConnection::onProxyProbeFinished(bool reachable, const QString &reason)
+void OpenVPNConnection::onSocksProbeData(QTcpSocket *socket)
+{
+    if (!socksHandshake_ || socksHandshake_->isDone()) {
+        return;
+    }
+    const QByteArray data = socket->readAll();
+    const socks5::Bytes reply = socksHandshake_->onReceived(socks5::Bytes(data.begin(), data.end()));
+    if (!reply.empty()) {
+        socket->write(reinterpret_cast<const char *>(reply.data()), static_cast<qint64>(reply.size()));
+    }
+    if (!socksHandshake_->isDone()) {
+        return;
+    }
+    const socks5::Outcome outcome = socksHandshake_->outcome();
+    if (outcome == socks5::Outcome::kOk) {
+        onProxyProbeFinished(ConnectError::kNoError, QString());
+    } else {
+        onProxyProbeFinished(ConnectError::kProxyHandshakeFailed, QString::fromLatin1(socks5::toString(outcome)));
+    }
+}
+
+void OpenVPNConnection::closeProxyProbe()
 {
     proxyProbeTimer_.stop();
     if (proxyProbeSocket_) {
@@ -220,10 +264,22 @@ void OpenVPNConnection::onProxyProbeFinished(bool reachable, const QString &reas
         proxyProbeSocket_->deleteLater();
         proxyProbeSocket_.clear();
     }
+    socksHandshake_.reset();
+    isProxyProbeConnected_ = false;
+}
 
-    if (reachable) {
+void OpenVPNConnection::onProxyProbeFinished(ConnectError err, const QString &reason)
+{
+    // The probe connection is closed before OpenVPN starts.
+    closeProxyProbe();
+
+    if (err == ConnectError::kNoError) {
         qCInfo(LOG_CONNECTION) << "Proxy accepted the connection; launching OpenVPN through it";
         emit prepared();
+    } else if (err == ConnectError::kProxyHandshakeFailed) {
+        qCWarning(LOG_CONNECTION) << "The proxy at" << sessionParams_.proxySettings.address() << "port"
+                                  << sessionParams_.proxySettings.getPort() << "refused the SOCKS5 handshake:" << reason;
+        emit prepareFailed(ConnectError::kProxyHandshakeFailed);
     } else {
         qCWarning(LOG_CONNECTION) << "The proxy at" << sessionParams_.proxySettings.address() << "port"
                                   << sessionParams_.proxySettings.getPort() << "is not reachable:" << reason;
@@ -233,13 +289,7 @@ void OpenVPNConnection::onProxyProbeFinished(bool reachable, const QString &reas
 
 void OpenVPNConnection::teardown()
 {
-    proxyProbeTimer_.stop();
-    if (proxyProbeSocket_) {
-        proxyProbeSocket_->disconnect(this);
-        proxyProbeSocket_->abort();
-        proxyProbeSocket_->deleteLater();
-        proxyProbeSocket_.clear();
-    }
+    closeProxyProbe();
 
 #ifdef Q_OS_MACOS
     if (isDialed_) {
@@ -384,6 +434,9 @@ bool OpenVPNConnection::runOpenVPN()
 {
     QString httpProxy, socksProxy;
     unsigned int httpPort = 0, socksPort = 0;
+    // OpenVPN offers the SOCKS proxy one method: username/password only when one is set (it then
+    // asks for it over the management interface), otherwise no authentication.
+    bool socksAuth = false;
 
     // OpenVPN will only allow use of the proxy settings if the protocol is TCP.  Only send them to the helper
     // if they can be used, to avoid it inadvertently applying them to an unsupported protocol.
@@ -395,6 +448,7 @@ bool OpenVPNConnection::runOpenVPN()
         } else if (sessionParams_.proxySettings.option() == PROXY_OPTION_SOCKS) {
             socksProxy = sessionParams_.proxySettings.address();
             socksPort = sessionParams_.proxySettings.getPort();
+            socksAuth = !sessionParams_.proxySettings.getUsername().isEmpty();
         } else if (sessionParams_.proxySettings.option() == PROXY_OPTION_AUTODETECT) {
             WS_ASSERT(false);
         }
@@ -407,7 +461,7 @@ bool OpenVPNConnection::runOpenVPN()
     // PID so we can verify the management peer once connected.
     unsigned int port = 0;
     unsigned long pid = 0;
-    const bool ok = helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, port, pid, connectErrorDetail_);
+    const bool ok = helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, socksAuth, port, pid, connectErrorDetail_);
     if (ok) {
         stateVariables_.openVpnPort = port;
         stateVariables_.openVpnPid = pid;
@@ -415,7 +469,7 @@ bool OpenVPNConnection::runOpenVPN()
     return ok;
 #else
     // On POSIX the management interface is a root-owned unix domain socket (fixed path); no port.
-    return helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, connectErrorDetail_);
+    return helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, socksAuth, connectErrorDetail_);
 #endif
 }
 
@@ -766,17 +820,13 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 emit userInputRequired(UserInputType::PrivKeyPassword);
             }
         }
-        else if (serverReply.contains("PASSWORD:Need 'HTTP Proxy' username/password", Qt::CaseInsensitive))
+        else if (const QByteArray proxyReply = proxy_credential_prompt::reply(serverReply, sessionParams_.proxySettings.getUsername(),
+                                                                              sessionParams_.proxySettings.getPassword()).toUtf8();
+                 !proxyReply.isEmpty())
         {
-            char message[1024];
-            snprintf(message, 1024, "username \"HTTP Proxy\" \"%s\"\n", sanitizeString(sessionParams_.proxySettings.getUsername()).toUtf8().data());
-            boost::asio::write(*stateVariables_.socket, boost::asio::buffer(message,strlen(message)), boost::asio::transfer_all(), write_error);
-        }
-        else if (serverReply.contains("'HTTP Proxy' username entered, but not yet verified", Qt::CaseInsensitive))
-        {
-            char message[1024];
-            snprintf(message, 1024, "password \"HTTP Proxy\" \"%s\"\n", sanitizeString(sessionParams_.proxySettings.getPassword()).toUtf8().data());
-            boost::asio::write(*stateVariables_.socket, boost::asio::buffer(message, strlen(message)), boost::asio::transfer_all(), write_error);
+            // 'HTTP Proxy' or 'SOCKS Proxy' username, then password (never logged).
+            boost::asio::write(*stateVariables_.socket, boost::asio::buffer(proxyReply.constData(), static_cast<size_t>(proxyReply.size())),
+                               boost::asio::transfer_all(), write_error);
         }
         else if (serverReply.contains("'Auth' username entered, but not yet verified", Qt::CaseInsensitive))
         {
@@ -1096,13 +1146,7 @@ void OpenVPNConnection::continueWithPrivKeyPasswordImpl()
 // "Command Parsing" rules.  The result is safe to embed inside a quoted argument.
 QString OpenVPNConnection::sanitizeString(const QString &s)
 {
-    QString result = s;
-    result.remove('\r');
-    result.remove('\n');
-    result.replace("\\", "\\\\");
-    result.replace("\"", "\\\"");
-    result.replace("\t", "\\t");
-    return result;
+    return proxy_credential_prompt::sanitize(s);
 }
 
 QString OpenVPNConnection::redactManagementLine(const QString &line)

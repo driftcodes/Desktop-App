@@ -4,7 +4,7 @@
 #elif defined Q_OS_MACOS
     #include "autodetectproxy_mac.h"
 #endif
-#include "utils/networkingvalidation.h"
+#include "utils/log/categories.h"
 #include "utils/ws_assert.h"
 
 bool ProxyServerController::updateProxySettings(const types::ProxySettings &proxySettings)
@@ -31,15 +31,13 @@ bool ProxyServerController::updateProxySettings(const types::ProxySettings &prox
             newProxySettings = autoProxySettings;
         }
     } else if (proxySettings.option() == PROXY_OPTION_HTTP || proxySettings.option() == PROXY_OPTION_SOCKS) {
-        if (!NetworkingValidation::isIp(proxySettings.address())) {
-            newProxySettings.setOption(PROXY_OPTION_NONE);
-            newProxySettings.setAddress("");
-            newProxySettings.setPassword("");
-            newProxySettings.setPort(0);
-            newProxySettings.setUsername("");
-        } else {
-            newProxySettings = proxySettings;
+        // Kept even when invalid: a selected proxy never becomes "no proxy" (a direct connection).
+        // Invalid settings block connections (kProxySettingsInvalid) and API requests
+        // (ProxySettings::curlAddress) until they are corrected.
+        if (!proxySettings.isValid()) {
+            qCWarning(LOG_BASIC) << "The selected proxy's settings are invalid: connections and API requests are blocked until they are corrected";
         }
+        newProxySettings = proxySettings;
     } else {
         newProxySettings = proxySettings;
     }

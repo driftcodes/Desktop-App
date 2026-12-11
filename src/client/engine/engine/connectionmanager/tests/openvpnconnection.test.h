@@ -54,6 +54,11 @@ private slots:
     void testPrepareTcpWithUnreachableProxyFails();
     void testPrepareCustomUdpWithProxyDoesNotUseIt();
     void testPrepareEmergencyTcpIgnoresProxy();
+    void testPrepareTcpWithSocksProxyNoAuth();
+    void testPrepareTcpWithSocksProxyUserPass();
+    void testPrepareTcpWithSocksProxyRefusals_data();
+    void testPrepareTcpWithSocksProxyRefusals();
+    void testSocksCredentialPromptAnswered();
 private:
     Helper *helper_ = nullptr;
 

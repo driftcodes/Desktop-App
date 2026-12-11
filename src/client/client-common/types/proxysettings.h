@@ -19,7 +19,8 @@ public:
     void setOption(PROXY_OPTION option);
 
     // address example: http://1.2.3.4:8083 or socks5h://1.2.3.4:1080 (SOCKS: the proxy resolves names),
-    // details: https://curl.se/libcurl/c/CURLOPT_PROXY.html
+    // details: https://curl.se/libcurl/c/CURLOPT_PROXY.html. Empty without a proxy;
+    // kBlockedCurlAddress for an enabled proxy whose settings are invalid.
     QString curlAddress() const;
 
     QString address() const;
@@ -35,7 +36,17 @@ public:
     void setPassword(const QString &password);
 
     QNetworkProxy getNetworkProxy() const;
+    // HTTP or SOCKS is selected. An enabled proxy whose settings are invalid stays enabled: it is
+    // never treated as "no proxy" (no direct connection), it blocks connections and API requests.
     bool isProxyEnabled() const;
+
+    // Whether an enabled proxy can be used: an IP address, a port 1-65535 and credentials of at most
+    // 255 characters without NUL. A disabled proxy (none/auto-detect) is always valid.
+    enum class Validity { kValid, kInvalidAddress, kInvalidPort, kInvalidCredentials };
+    Validity validity() const;
+    bool isValid() const { return validity() == Validity::kValid; }
+    // What wsnet gets for an enabled proxy whose settings are invalid: refused, never sent direct.
+    static inline const QString kBlockedCurlAddress = "blocked:invalid-proxy-settings";
 
     bool operator==(const ProxySettings &other) const {
         return option_ == other.option_ && address_ == other.address_ && port_ == other.port_
@@ -52,6 +63,8 @@ public:
 #endif
     QJsonObject toJson(bool isForDebugLog) const;
 
+    // Resets auto-detect and unknown options to none and clears the fields of a disabled proxy. An
+    // enabled proxy (HTTP/SOCKS) keeps its settings even when they are invalid (see isValid()).
     void validate();
 
     friend QDataStream& operator <<(QDataStream &stream, const ProxySettings &o);

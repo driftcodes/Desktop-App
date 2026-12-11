@@ -34,6 +34,7 @@ private slots:
 
 private:
     void updateMode();
+    void updateValidityWarning();
 
     ComboBoxItem *comboBoxProxyType_;
     types::ProxySettings settings_;

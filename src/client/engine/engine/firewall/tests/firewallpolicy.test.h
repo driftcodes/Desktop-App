@@ -43,4 +43,6 @@ private slots:
     void testUnresolvedExcludedAppIsNotConfirmed();
     void testChangedVlessIpIsConfirmed();
     void testMissingVlessRouteIsNotConfirmed();
+    void testInvalidProxyKeepsProxiedExceptions();
+    void testSocksProxyExceptions();
 };

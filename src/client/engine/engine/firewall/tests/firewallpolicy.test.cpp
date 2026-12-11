@@ -1494,3 +1494,44 @@ void TestFirewallPolicy::testMissingVlessRouteIsNotConfirmed()
 }
 
 QTEST_MAIN(TestFirewallPolicy)
+
+void TestFirewallPolicy::testInvalidProxyKeepsProxiedExceptions()
+{
+    // A selected proxy whose settings are invalid stays "a proxy is set" for the firewall: the API hosts
+    // and ping targets are not opened as if there were no proxy. Its address (no IP) is not permitted.
+    for (PROXY_OPTION option : {PROXY_OPTION_HTTP, PROXY_OPTION_SOCKS}) {
+        FirewallExceptions exceptions = makeExceptions(false);
+        exceptions.setProxyIP(types::ProxySettings(option, "not-an-ip", 2080, "", ""));
+        QVERIFY(exceptions.isProxySet());
+        const QSet<QString> ips = exceptions.getIPAddressesForNotConnectedState(false, true);
+        QVERIFY(ips.contains("127.0.0.1"));
+        QVERIFY(!ips.contains("not-an-ip"));
+        QVERIFY(!ips.contains(""));
+        QVERIFY(!ips.contains("104.20.0.1"));
+        QVERIFY(!ips.contains("185.1.1.1"));
+        QVERIFY(!exceptions.getIPAddressesForFirewall().contains("not-an-ip"));
+        QVERIFY(!exceptions.getIPAddressesForFirewallForConnectedState().contains("not-an-ip"));
+        QVERIFY(!exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).isEmpty());
+
+        // a valid port but bad credentials: the address is an IP but the proxy is unusable
+        exceptions.setProxyIP(types::ProxySettings(option, "127.0.0.2", 2080, "", QString(300, 'x')));
+        QVERIFY(exceptions.isProxySet());
+        QVERIFY(!exceptions.getIPAddressesForNotConnectedState(false, true).contains("127.0.0.2"));
+
+        // turning the proxy off returns to the upstream list
+        exceptions.setProxyIP(types::ProxySettings());
+        QVERIFY(!exceptions.isProxySet());
+        QCOMPARE(exceptions.getIPAddressesForNotConnectedState(false, true), exceptions.getIPAddressesForFirewall());
+    }
+}
+
+void TestFirewallPolicy::testSocksProxyExceptions()
+{
+    FirewallExceptions exceptions = makeExceptions(false);
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "192.168.1.20", 1080, "", ""));
+    QVERIFY(exceptions.isProxySet());
+    const QSet<QString> ips = exceptions.getIPAddressesForNotConnectedState(false, true);
+    QVERIFY(ips.contains("192.168.1.20"));
+    QVERIFY(!ips.contains("104.20.0.1"));
+    QVERIFY(exceptions.getIPAddressesForFirewallForConnectedState().contains("192.168.1.20"));
+}

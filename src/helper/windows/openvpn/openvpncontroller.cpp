@@ -25,6 +25,8 @@
 
 #include "../../common/ovpn_directive_whitelist.h"
 #include "../../common/ovpn_early_exit_log.h"
+#include "../../common/openvpn_proxy_args.h"
+#include "../network_validation.h"
 
 namespace {
 
@@ -178,7 +180,7 @@ void OpenVPNController::deleteAdapter(bool bestEffort)
 
 ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::wstring &httpProxy,
                                                unsigned int httpPort, const std::wstring &socksProxy, unsigned int socksPort,
-                                               HANDLE clientPipe, unsigned int &outPort, std::string &outDetail)
+                                               bool socksAuth, HANDLE clientPipe, unsigned int &outPort, std::string &outDetail)
 {
     outPort = 0;
     outDetail.clear();
@@ -204,7 +206,7 @@ ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::
 
     std::wstring filename;
     std::wstring extraArgs;
-    if (!writeOVPNFile(config, httpProxy, httpPort, socksProxy, socksPort, userToken.getHandle(), filename, extraArgs)) {
+    if (!writeOVPNFile(config, httpProxy, httpPort, socksProxy, socksPort, socksAuth, userToken.getHandle(), filename, extraArgs)) {
         return ExecuteCmdResult();
     }
 
@@ -389,14 +391,24 @@ bool OpenVPNController::resolveManagementPort(unsigned long pid, unsigned int &o
 }
 
 bool OpenVPNController::writeOVPNFile(std::wstring &config, const std::wstring &httpProxy, unsigned int httpPort,
-                                      const std::wstring &socksProxy, unsigned int socksPort, HANDLE userToken,
+                                      const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, HANDLE userToken,
                                       std::wstring &filename, std::wstring &extraArgs)
 {
+    // A proxy is never dropped: with the DCO adapter prepared (DCO cannot carry a proxy) or invalid
+    // proxy arguments, OpenVPN is not started rather than dialing the server directly.
+    const auto refusal = openvpn_proxy_args::check(httpProxy, httpPort, socksProxy, socksPort, useDCODriver_,
+                                                   [](const std::wstring &ip) { return NetworkValidation::isValidIpAddress(ip); });
+    if (refusal != openvpn_proxy_args::Refusal::kNone) {
+        spdlog::error("writeOVPNFile: refusing to start OpenVPN: {}", openvpn_proxy_args::toString(refusal));
+        return false;
+    }
+
     // Replace the deprecated (as of OpenVPN 2.5) ciphers flag received from the server API with the proper one.
     boost::replace_all(config, L"ncp-ciphers", L"data-ciphers");
 
     if (useDCODriver_) {
-        // DCO driver on Windows will not accept the AES-256-CBC cipher and will drop back to using wintun if it is provided in the ciphers list.
+        // DCO driver on Windows will not accept the AES-256-CBC cipher and will drop back to the
+        // tap-windows6 adapter path if it is provided in the ciphers list.
         // TODO: implement a smarter algorithm for replacement here in case the list of ciphers received from the server API ever changes.
         boost::ireplace_all(config, L":AES-256-CBC:", L":");
     }
@@ -474,7 +486,7 @@ bool OpenVPNController::writeOVPNFile(std::wstring &config, const std::wstring &
     // Port 0 tells OpenVPN to bind an OS-assigned (ephemeral) management port. The helper resolves
     // the actual port from the spawned process and reports it to the engine. This removes the
     // engine-side port pre-selection that left a window for a local process to grab the port first.
-    // --dev-node restricts OpenVPN to the DCO/wintun adapter instance we create, so it cannot bind
+    // --dev-node restricts OpenVPN to the DCO/tap-windows6 adapter instance we create, so it cannot bind
     // an adapter created by other software (e.g. the vanilla OpenVPN client app).
     extraArgs = L" --management 127.0.0.1 0 --management-query-passwords --management-hold --verb 3"
                 L" --dev tun --dev-node " + std::wstring(kOpenVPNAdapterIdentifier);
@@ -486,12 +498,12 @@ bool OpenVPNController::writeOVPNFile(std::wstring &config, const std::wstring &
     if (!useDCODriver_) {
         extraArgs += L" --disable-dco";
 
-        // OpenVPN requires the wintun driver when a proxy is set. The app requests the matching
-        // adapter before it asks us to start the daemon.
-        if (httpProxy.length() > 0) {
-            extraArgs += L" --http-proxy " + httpProxy + L" " + std::to_wstring(httpPort) + L" auto";
-        } else if (socksProxy.length() > 0) {
-            extraArgs += L" --socks-proxy " + socksProxy + L" " + std::to_wstring(socksPort);
+        // OpenVPN disables DCO when a proxy is set, so a proxied session uses the tap-windows6
+        // adapter (wintun is not an OpenVPN driver in this build). The app requests the matching
+        // adapter before it asks us to start the daemon; check() above refused DCO with a proxy.
+        // SOCKS: "stdin" only with a username (see openvpn_proxy_args.h).
+        for (const std::wstring &arg : openvpn_proxy_args::args(httpProxy, httpPort, socksProxy, socksPort, socksAuth)) {
+            extraArgs += L" " + arg;
         }
 
         // Behind a proxy, OpenVPN's "remote" for routing purposes is the proxy address, and
@@ -502,7 +514,7 @@ bool OpenVPNController::writeOVPNFile(std::wstring &config, const std::wstring &
         // It goes on the command line because the config-file allowlists (ours and the patched
         // daemon's) do not include redirect-private.
         const std::wstring &proxyAddress = httpProxy.length() > 0 ? httpProxy : socksProxy;
-        if (proxyAddress.rfind(L"127.", 0) == 0 || proxyAddress == L"::1") {
+        if (openvpn_proxy_args::isLoopbackProxy(proxyAddress)) {
             extraArgs += L" --redirect-private local";
         }
     }

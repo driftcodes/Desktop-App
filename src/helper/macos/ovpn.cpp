@@ -7,12 +7,13 @@
 
 #include "../common/io_posix.h"
 #include "../common/ovpn_directive_whitelist.h"
+#include "../common/openvpn_proxy_args.h"
 
 namespace OVPN
 {
 
 bool writeOVPNFile(const std::string &dnsScript, const std::string &config, const std::string &httpProxy,
-                   unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort,
+                   unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort, bool socksAuth,
                    const std::string &mgmtClientUser, std::vector<std::string> &extraArgs)
 {
     // open()'s mode is ignored on pre-existing files; unlink first to force the intended perms.
@@ -78,18 +79,16 @@ bool writeOVPNFile(const std::string &dnsScript, const std::string &config, cons
         extraArgs.push_back(mgmtClientUser);
     }
 
-    if (httpProxy.length() > 0) {
-        extraArgs.insert(extraArgs.end(), {"--http-proxy", httpProxy, std::to_string(httpPort), "auto"});
-    } else if (socksProxy.length() > 0) {
-        extraArgs.insert(extraArgs.end(), {"--socks-proxy", socksProxy, std::to_string(socksPort)});
-    }
+    // SOCKS: "stdin" only with a username (see openvpn_proxy_args.h).
+    const std::vector<std::string> proxyArgs = openvpn_proxy_args::args(httpProxy, httpPort, socksProxy, socksPort, socksAuth);
+    extraArgs.insert(extraArgs.end(), proxyArgs.begin(), proxyArgs.end());
 
     // Behind a proxy, OpenVPN's "remote" for routing purposes is the proxy address; redirect-gateway
     // would route a loopback proxy via the physical gateway. The "local" flag skips only that host
     // route and enables no redirection itself. On the command line because the config-file
     // allowlists do not include redirect-private.
     const std::string &proxyAddress = httpProxy.length() > 0 ? httpProxy : socksProxy;
-    if (proxyAddress.rfind("127.", 0) == 0 || proxyAddress == "::1") {
+    if (openvpn_proxy_args::isLoopbackProxy(proxyAddress)) {
         extraArgs.insert(extraArgs.end(), {"--redirect-private", "local"});
     }
 

@@ -17,7 +17,7 @@ inline const char *logPath()
 // so a fatal in the file is captured. The parser allowlist trusts the command line and
 // rejects those names when they appear in the file.
 bool writeOVPNFile(const std::string &dnsScript, const std::string &config, const std::string &httpProxy,
-                   unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort,
+                   unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort, bool socksAuth,
                    const std::string &mgmtClientUser, std::vector<std::string> &extraArgs);
 
 void setUseDco(bool useDco);

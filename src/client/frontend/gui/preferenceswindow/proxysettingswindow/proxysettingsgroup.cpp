@@ -10,9 +10,9 @@
 namespace PreferencesWindow {
 
 static bool IsProxyOptionAllowed(int option_number) {
-    // Temporarily hide Auto-detect and SOCKS proxy options in the GUI.
-    return option_number != PROXY_OPTION_AUTODETECT &&
-           option_number != PROXY_OPTION_SOCKS;
+    // Auto-detect stays hidden. SOCKS (SOCKS5) is offered: OpenVPN TCP connects through it, and API
+    // requests go through it with the proxy resolving host names.
+    return option_number != PROXY_OPTION_AUTODETECT;
 }
 
 ProxySettingsGroup::ProxySettingsGroup(ScalableGraphicsObject *parent, const QString &desc, const QString &descUrl)
@@ -53,6 +53,7 @@ void ProxySettingsGroup::onAddressChanged(const QString &text)
     if (settings_.address() != text) {
         if (NetworkingValidation::isIp(text.trimmed())) {
             settings_.setAddress(text);
+            updateValidityWarning();
             emit proxySettingsChanged(settings_);
         } else {
             // Not accepted, revert to previous value
@@ -78,6 +79,7 @@ void ProxySettingsGroup::onPortChanged(const QString &text)
         const uint port = text.toUInt();
         if (NetworkingValidation::isValidPort(static_cast<int>(port))) {
             settings_.setPort(port);
+            updateValidityWarning();
             emit proxySettingsChanged(settings_);
         } else {
             GeneralMessageController::instance().showMessage(
@@ -101,6 +103,7 @@ void ProxySettingsGroup::onUsernameChanged(const QString &text)
     if (settings_.getUsername() != text)
     {
         settings_.setUsername(text);
+        updateValidityWarning();
         emit proxySettingsChanged(settings_);
     }
 }
@@ -110,6 +113,7 @@ void ProxySettingsGroup::onPasswordChanged(const QString &text)
     if (settings_.getPassword() != text)
     {
         settings_.setPassword(text);
+        updateValidityWarning();
         emit proxySettingsChanged(settings_);
     }
 }
@@ -160,14 +164,30 @@ void ProxySettingsGroup::updateMode()
     } else if (settings_.option() == PROXY_OPTION_NONE || settings_.option() == PROXY_OPTION_AUTODETECT) {
         hideItems(indexOf(editBoxAddress_), indexOf(editBoxPassword_));
     }
+    updateValidityWarning();
+}
+
+void ProxySettingsGroup::updateValidityWarning()
+{
+    // A selected proxy with invalid settings is kept (never turned into "no proxy"); it blocks
+    // connections and Windscribe's server requests until it is corrected.
+    if (settings_.isProxyEnabled() && !settings_.isValid()) {
+        setDescription(tr("These proxy settings are not valid. Windscribe will not connect, and will not contact its servers,"
+                          " until you enter a valid IP address and port (or turn the proxy off)."), true);
+    } else {
+        setDescription("", false);
+    }
 }
 
 void ProxySettingsGroup::onLanguageChanged()
 {
     comboBoxProxyType_->setLabelCaption(tr("Proxy"));
     QList<QPair<QString, QVariant>> list;
-    for (const auto p : enumToList<PROXY_OPTION>()) {
+    for (auto p : enumToList<PROXY_OPTION>()) {
         if (IsProxyOptionAllowed(p.second.toInt())) {
+            if (p.second.toInt() == PROXY_OPTION_SOCKS) {
+                p.first = "SOCKS5";   // the only SOCKS version used; the stored name stays "SOCKS"
+            }
             list << p;
         }
     }
@@ -180,6 +200,7 @@ void ProxySettingsGroup::onLanguageChanged()
     editBoxUsername_->setPrompt(tr("Username"));
     editBoxPassword_->setCaption(tr("Password"));
     editBoxPassword_->setPrompt(tr("Password"));
+    updateValidityWarning();
 }
 
 

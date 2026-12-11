@@ -85,4 +85,12 @@ if(IS_BUILD_TESTS)
     )
     set_target_properties(scopedpermits.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(scopedpermits)
+
+    # OpenVPN proxy arguments shared by the helpers: a proxy is refused, never dropped; SOCKS "stdin"
+    # only with a username. Header-only and portable.
+    add_executable(openvpnproxyargs.test
+        openvpnproxyargs.test.cpp
+    )
+    set_target_properties(openvpnproxyargs.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(openvpnproxyargs)
 endif(IS_BUILD_TESTS)

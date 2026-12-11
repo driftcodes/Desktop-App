@@ -26,16 +26,18 @@ public:
     QSet<QString> getIPAddressesForFirewallForConnectedState() const;
 
     // Whether a proxy (HTTP or SOCKS) carries the app's traffic and its OpenVPN TCP connections.
-    bool isProxySet() const { return !proxyIP_.isEmpty(); }
+    // An HTTP/SOCKS proxy is selected, valid or not (an invalid one has no proxy IP but keeps the
+    // proxied exceptions: it must not widen the firewall as if no proxy were set).
+    bool isProxySet() const { return isProxySelected_; }
 
     // The exceptions to use while not connected (disconnected, connecting, reconnecting):
     // - Firewall Always On+: only what the connected state allows (as before);
     // - a proxy is set: the API and the OpenVPN TCP connection go through it, so the API hosts and the
     //   ping targets are left out (they are permitted for every program, and a reconnect would reopen
     //   them while the tunnel is down). Kept: loopback, the proxy, the advanced-parameters remote and
-    //   the DNS servers (incl. ControlD): wsnet resolves every API hostname itself before handing the
-    //   request to curl, even through a proxy, imported hostnames are looked up before dialing, and
-    //   ctrld starts before the tunnel is up. With scopeDnsToWindscribe (Windows) the DNS servers are
+    //   the DNS servers (incl. ControlD): imported hostnames are looked up before dialing, and ctrld
+    //   starts before the tunnel is up (API requests no longer resolve locally through a proxy: see
+    //   cmake/wsnet-patches). With scopeDnsToWindscribe (Windows) the DNS servers are
     //   returned by getWindscribeOnlyIPAddressesForNotConnectedState() instead, so that only
     //   Windscribe's own programs may reach them, not every program;
     // - otherwise: the full list (getIPAddressesForFirewall).
@@ -54,6 +56,7 @@ private:
 
     QSet<QString> hostIPs_;
     QString proxyIP_;
+    bool isProxySelected_ = false;
     QString remoteIP_;
     QStringList locationsPingIPs_;
     QStringList customConfigsPingIPs_;

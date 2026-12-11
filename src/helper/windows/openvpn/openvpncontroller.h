@@ -27,8 +27,9 @@ public:
     // clientPipe is the helper IPC pipe (to derive the logged-in user's token). Must be valid.
     // On failure, outDetail carries the daemon's fatal text when OpenVPN exited before binding its
     // management port. It is empty for every other failure.
+    // socksAuth: pass "stdin" with the SOCKS proxy (a username is set; the engine answers the prompt).
     ExecuteCmdResult runOpenvpn(std::wstring &config, const std::wstring &httpProxy, unsigned int httpPort,
-                                const std::wstring &socksProxy, unsigned int socksPort, HANDLE clientPipe,
+                                const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, HANDLE clientPipe,
                                 unsigned int &outPort, std::string &outDetail);
 
 private:
@@ -45,7 +46,7 @@ private:
     void deleteAdapter(bool bestEffort = false);
 
     bool writeOVPNFile(std::wstring &config, const std::wstring &httpProxy, unsigned int httpPort,
-                       const std::wstring &socksProxy, unsigned int socksPort, HANDLE userToken,
+                       const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, HANDLE userToken,
                        std::wstring &filename, std::wstring &extraArgs);
 
     // Polls the TCP table for the loopback management socket OpenVPN (pid) is listening on.

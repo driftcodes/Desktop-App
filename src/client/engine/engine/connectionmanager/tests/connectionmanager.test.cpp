@@ -535,6 +535,8 @@ void TestConnectionManager::testClassifyConnectErrorMatrix()
     // Proxy refusals arrive through prepareFailed/failWithError; a route failure is fatal in every mode.
     QCOMPARE(classifyConnectError(ConnectError::kProxyUnreachable, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxyRequiresTcp, true, false, false), C::Unknown);
+    QCOMPARE(classifyConnectError(ConnectError::kProxySettingsInvalid, true, false, false), C::Unknown);
+    QCOMPARE(classifyConnectError(ConnectError::kProxyHandshakeFailed, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kRouteSetupFailure, true, false, false), C::ErrorAfterDisconnect);
     QCOMPARE(classifyConnectError(ConnectError::kRouteSetupFailure, false, false, true), C::ErrorAfterDisconnect);
     QCOMPARE(classifyConnectError(ConnectError::kDnsLeakProtectionFailed, true, false, true), C::ErrorAfterDisconnect);
@@ -3026,6 +3028,30 @@ void TestConnectionManager::testProxyWithEmergencyConnectIsExempt()
     QCOMPARE(errorSpy.count(), 0);
 }
 
+void TestConnectionManager::testInvalidProxySettingsRefuseBeforeAnyConnector()
+{
+    // A selected proxy whose settings are invalid is never "no proxy": nothing of the attempt runs,
+    // not even for an OpenVPN TCP node the proxy could otherwise carry.
+    for (PROXY_OPTION option : {PROXY_OPTION_HTTP, PROXY_OPTION_SOCKS}) {
+        CurrentConnectionDescr descr = makeWireGuardDescr();
+        descr.protocol = types::Protocol::OPENVPN_TCP;
+        descr.port = 443;
+        attemptStrategyFactory_->setCurrentConnectionSettings(descr);
+        const int createdBefore = connectionFactory_->createdCount();
+
+        QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+        ConnectRequest req;
+        req.bli = QSharedPointer<FakeLocationInfo>::create();
+        req.proxySettings = types::ProxySettings(option, "not-an-ip", 2080, "", "");
+        cm_->clickConnect(req);
+
+        QTRY_COMPARE(errorSpy.count(), 1);
+        QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxySettingsInvalid);
+        QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+        QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    }
+}
+
 void TestConnectionManager::testErrorQueuedBeforeSleepIgnoredInSleeping()
 {
     platformPolicy_->setNeedsSleepEventAwareDisconnect(true);
@@ -3065,6 +3091,11 @@ void TestConnectionManager::testClassifyPrepareErrorMatrix()
     QCOMPARE(classifyPrepareError(ConnectError::kConfigFetchFailure, false), PrepareErrorRouting::HardStop);
     QCOMPARE(classifyPrepareError(ConnectError::kCustomConfigInvalid, true), PrepareErrorRouting::HardStop);
     QCOMPARE(classifyPrepareError(ConnectError::kCustomConfigInvalid, false), PrepareErrorRouting::HardStop);
+    // A dead proxy, a refused SOCKS5 handshake or bad credentials stop in both modes: no failover
+    // could reach the server without the proxy.
+    QCOMPARE(classifyPrepareError(ConnectError::kProxyUnreachable, true), PrepareErrorRouting::HardStop);
+    QCOMPARE(classifyPrepareError(ConnectError::kProxyHandshakeFailed, true), PrepareErrorRouting::HardStop);
+    QCOMPARE(classifyPrepareError(ConnectError::kProxyHandshakeFailed, false), PrepareErrorRouting::HardStop);
 }
 
 void TestConnectionManager::testContinueWithPasswordForwards()

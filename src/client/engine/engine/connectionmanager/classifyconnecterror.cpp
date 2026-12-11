@@ -54,6 +54,8 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
         case ConnectError::kLocalDnsServerNotAvailable:
         case ConnectError::kProxyUnreachable:
         case ConnectError::kProxyRequiresTcp:
+        case ConnectError::kProxySettingsInvalid:
+        case ConnectError::kProxyHandshakeFailed:
             return ConnectErrorClassification::Unknown;
     }
     return ConnectErrorClassification::Unknown;

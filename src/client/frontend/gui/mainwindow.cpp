@@ -3665,6 +3665,14 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
     } else if (connectState.connectError == ConnectError::kRouteSetupFailure) {
         msg = tr("The VPN connected, but its routes could not be added, so Windscribe disconnected. If you use a proxy on this computer,"
                  " make sure your Advanced Parameters do not add redirect-gateway or conflicting route lines.");
+    } else if (connectState.connectError == ConnectError::kProxySettingsInvalid) {
+        msg = tr("The proxy settings are not valid (address, port or credentials), so Windscribe did not connect: it never connects"
+                 " without the proxy you selected. Correct them in Preferences > Connection > Proxy Settings, or turn off the proxy.");
+    } else if (connectState.connectError == ConnectError::kProxyHandshakeFailed) {
+        const types::ProxySettings &proxy = backend_->getPreferences()->proxySettings();
+        msg = tr("The proxy at %1:%2 answered, but refused the SOCKS5 handshake or the username and password, so Windscribe did not connect."
+                 " Check that this port is a SOCKS5 port (not an HTTP one) and that the credentials are right.")
+                  .arg(proxy.address()).arg(proxy.getPort());
     } else if (connectState.connectError == ConnectError::kSplitTunnelingFailed) {
         msg = tr("Split tunneling could not be started, so Windscribe disconnected: your proxy app (such as Throne) relies on its"
                  " exclusion to reach its server. Your split tunneling settings are kept; try connecting again.");

@@ -139,6 +139,10 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
             return QString("Error: leak protection (DNS or IPv6 firewall rules) could not be set up, so the VPN did not connect. Try again in a moment");
         case ConnectError::kSplitTunnelingFailed:
             return QString("Error: split tunneling could not be started, so the VPN disconnected (your proxy app relies on its exclusion). Your split tunneling settings are kept; try connecting again");
+        case ConnectError::kProxySettingsInvalid:
+            return QString("Error: The proxy settings are not valid (address, port or credentials), so Windscribe did not connect. Correct them or turn off the proxy");
+        case ConnectError::kProxyHandshakeFailed:
+            return QString("Error: The proxy answered but refused the SOCKS5 handshake or the username/password. Check that the port is a SOCKS5 port and the credentials are right");
         default:
             if (!state.connectErrorDetail.isEmpty()) {
                 return QString("Error: %1").arg(static_cast<int>(state.connectError)) + QString(". ") + state.connectErrorDetail;

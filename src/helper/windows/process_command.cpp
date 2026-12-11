@@ -28,6 +28,7 @@
 #include "ikev2ipsec.h"
 #include "ikev2route.h"
 #include "network_validation.h"
+#include "../common/openvpn_proxy_args.h"
 #include "ipv6_firewall.h"
 #include "macaddressspoof.h"
 #include "openvpn/openvpncontroller.h"
@@ -210,24 +211,23 @@ std::string executeOpenVPN(const std::string &pars, HANDLE clientPipe)
 
     std::wstring config, httpProxy, socksProxy;
     unsigned int httpPort, socksPort;
-    deserializePars(pars, config, httpProxy, httpPort, socksProxy, socksPort);
+    bool socksAuth = false;
+    deserializePars(pars, config, httpProxy, httpPort, socksProxy, socksPort, socksAuth);
 
     // The proxy address must be an IP literal: the GUI restricts it to one (NetworkingValidation::
-    // isIp) and no other path sets it. Validate here too rather than trust the client — an invalid
-    // value is dropped so it can't reach the OpenVPN command line the helper builds. The proxy
+    // isIp) and no other path sets it. Validate here too rather than trust the client. An invalid
+    // proxy refuses the start: dropping it would make OpenVPN dial the server directly. The proxy
     // arguments are passed after --config, so they aren't otherwise filtered.
-    if (!httpProxy.empty() && !NetworkValidation::isValidIpAddress(httpProxy)) {
-        spdlog::warn(L"executeOpenVPN: invalid httpProxy, ignoring");
-        httpProxy.clear();
-    }
-    if (!socksProxy.empty() && !NetworkValidation::isValidIpAddress(socksProxy)) {
-        spdlog::warn(L"executeOpenVPN: invalid socksProxy, ignoring");
-        socksProxy.clear();
+    const auto refusal = openvpn_proxy_args::check(httpProxy, httpPort, socksProxy, socksPort, false,
+                                                   [](const std::wstring &ip) { return NetworkValidation::isValidIpAddress(ip); });
+    if (refusal != openvpn_proxy_args::Refusal::kNone) {
+        spdlog::error("executeOpenVPN: refusing to start OpenVPN: {}", openvpn_proxy_args::toString(refusal));
+        return serializeResult(false, 0u, 0ul, std::string());
     }
 
     unsigned int port = 0;
     std::string detail;
-    const auto res = OpenVPNController::instance().runOpenvpn(config, httpProxy, httpPort, socksProxy, socksPort,
+    const auto res = OpenVPNController::instance().runOpenvpn(config, httpProxy, httpPort, socksProxy, socksPort, socksAuth,
                                                               clientPipe, port, detail);
     // Return the OS-assigned management port and the OpenVPN PID so the engine can verify it
     // connects to the genuine, helper-spawned OpenVPN process. detail is set only when OpenVPN

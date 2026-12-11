@@ -31,8 +31,9 @@ public:
     // Windows there is no port to choose or return.
     // outDetail receives the daemon's fatal text when OpenVPN exits before binding its management
     // socket. It is empty for every other failure.
+    // socksAuth: a SOCKS username is set; OpenVPN gets "stdin" and asks the engine for the credentials.
     bool executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
-                        const QString &socksProxy, unsigned int socksPort, QString &outDetail);
+                        const QString &socksProxy, unsigned int socksPort, bool socksAuth, QString &outDetail);
 
     bool executeTaskKill(CmdKillTarget target);
 

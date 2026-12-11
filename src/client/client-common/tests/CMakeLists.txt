@@ -99,6 +99,19 @@ if(IS_BUILD_TESTS)
         ws_add_test(dnsleakparse)
     endif()
 
+    # A selected proxy with invalid settings is kept and blocked, never turned into "no proxy".
+    add_executable(proxysettings.test
+        proxysettings.test.cpp
+        proxysettings.test.h
+    )
+    target_link_libraries(proxysettings.test PRIVATE
+        Qt6::Test Qt6::Network engine client-common spdlog::spdlog ${OS_SPECIFIC_LIBRARIES})
+    target_include_directories(proxysettings.test PRIVATE
+        ${PROJECT_DIRECTORY}/client-common
+    )
+    set_target_properties(proxysettings.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(proxysettings)
+
     add_executable(settingsvalidation.test
         settingsvalidation.test.cpp
         settingsvalidation.test.h

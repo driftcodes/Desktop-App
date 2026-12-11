@@ -14,9 +14,17 @@ void FirewallExceptions::setHostIPs(const QSet<QString> &hostIPs)
 void FirewallExceptions::setProxyIP(const types::ProxySettings &proxySettings)
 {
     if (proxySettings.option() == PROXY_OPTION_NONE) {
+        isProxySelected_ = false;
         proxyIP_.clear();
     } else if (proxySettings.option() == PROXY_OPTION_HTTP || proxySettings.option() == PROXY_OPTION_SOCKS) {
-        proxyIP_ = proxySettings.address();
+        // A selected proxy keeps the proxied (narrower) exceptions even when its settings are invalid;
+        // only an invalid address is not permitted (it is no IP, and the proxy is unusable anyway).
+        isProxySelected_ = true;
+        if (proxySettings.isValid()) {
+            proxyIP_ = proxySettings.address();
+        } else {
+            proxyIP_.clear();
+        }
     } else {
         WS_ASSERT(false);
     }
@@ -150,7 +158,9 @@ QSet<QString> FirewallExceptions::getIPAddressesForNotConnectedState(bool isAlwa
 
     UniqueIpList ipList;
     ipList.add("127.0.0.1");
-    ipList.add(proxyIP_);
+    if (!proxyIP_.isEmpty()) {
+        ipList.add(proxyIP_);
+    }
     if (!remoteIP_.isEmpty()) {
         ipList.add(remoteIP_);
     }

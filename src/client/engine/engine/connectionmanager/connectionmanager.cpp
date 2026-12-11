@@ -703,6 +703,15 @@ void ConnectionManager::onTimerReconnection()
 
 void ConnectionManager::startAttempt()
 {
+    // A selected proxy whose settings are invalid is never treated as "no proxy": nothing of the
+    // attempt may reach the network until the settings are corrected.
+    if (lastRequest_.proxySettings.isProxyEnabled() && !lastRequest_.proxySettings.isValid() &&
+        !lastRequest_.openVpn.isEmergencyConnect) {
+        qCWarning(LOG_CONNECTION) << "The selected proxy's settings are invalid; not connecting";
+        failWithError(ConnectError::kProxySettingsInvalid);
+        return;
+    }
+
     // For automatic strategy, we would have removed IKEv2 from the list for lockdown mode.
     // There is no custom config for IKEv2, so if we get here it is manual mode.
     // We can get here either by:

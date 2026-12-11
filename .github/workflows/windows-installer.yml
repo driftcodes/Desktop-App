@@ -182,8 +182,8 @@ jobs:
 
       # The packaged OpenVPN is patched with Windscribe's own config-file allowlist (fatal for anything
       # unlisted). Start it the way the helper does for an imported TCP profile behind a proxy on this
-      # PC, and fail if any option is rejected. --management-hold parks it right after option parsing,
-      # before any network or adapter work.
+      # PC (HTTP, and SOCKS with and without "stdin"), and fail if any option is rejected.
+      # --management-hold parks it right after option parsing, before any network or adapter work.
       - name: Smoke-test the packaged OpenVPN with proxy options
         shell: pwsh
         run: |
@@ -214,26 +214,37 @@ jobs:
             '</ca>'
             'remote 192.0.2.10 443 tcp'
           ) | Set-Content -Path $config -Encoding ascii
-          $log = Join-Path $dir 'openvpn.log'
-          $ovpnArgs = @('--config', $config, '--management', '127.0.0.1', '0', '--management-query-passwords',
-                    '--management-hold', '--verb', '3', '--dev', 'tun', '--disable-dco',
-                    '--http-proxy', '127.0.0.1', '2080', 'auto', '--redirect-private', 'local')
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList $ovpnArgs -RedirectStandardOutput $log -PassThru -NoNewWindow
-          Start-Sleep -Seconds 8
-          $exited = $p.HasExited
-          if (-not $exited) { Stop-Process -Id $p.Id -Force }
-          $text = Get-Content -Raw -Path $log
-          Write-Output $text
-          if ($text -match 'directive not permitted|Options error|unknown --|Unrecognized option') {
-            throw "The packaged OpenVPN rejected an option (see the log above)."
+          # The proxy arguments the helper passes: HTTP; SOCKS without a username; SOCKS with one ("stdin").
+          $proxyVariants = @(
+            ,@('--http-proxy', '127.0.0.1', '2080', 'auto')
+            ,@('--socks-proxy', '127.0.0.1', '2080')
+            ,@('--socks-proxy', '127.0.0.1', '2080', 'stdin')
+          )
+          $i = 0
+          foreach ($proxyArgs in $proxyVariants) {
+            $i++
+            $log = Join-Path $dir "openvpn-$i.log"
+            $ovpnArgs = @('--config', $config, '--management', '127.0.0.1', '0', '--management-query-passwords',
+                      '--management-hold', '--verb', '3', '--dev', 'tun', '--disable-dco') + $proxyArgs +
+                      @('--redirect-private', 'local')
+            Write-Output "Proxy arguments: $($proxyArgs -join ' ')"
+            $p = Start-Process -FilePath $exe.FullName -ArgumentList $ovpnArgs -RedirectStandardOutput $log -PassThru -NoNewWindow
+            Start-Sleep -Seconds 8
+            $exited = $p.HasExited
+            if (-not $exited) { Stop-Process -Id $p.Id -Force }
+            $text = Get-Content -Raw -Path $log
+            Write-Output $text
+            if ($text -match 'directive not permitted|Options error|unknown --|Unrecognized option') {
+              throw "The packaged OpenVPN rejected an option (see the log above)."
+            }
+            if ($exited -and $text -notmatch 'MANAGEMENT:') {
+              throw "OpenVPN exited before opening its management interface (see the log above)."
+            }
+            if ($text -notmatch 'MANAGEMENT:') {
+              throw "OpenVPN did not reach its management interface within 8 seconds (see the log above)."
+            }
           }
-          if ($exited -and $text -notmatch 'MANAGEMENT:') {
-            throw "OpenVPN exited before opening its management interface (see the log above)."
-          }
-          if ($text -notmatch 'MANAGEMENT:') {
-            throw "OpenVPN did not reach its management interface within 8 seconds (see the log above)."
-          }
-          Write-Output "The packaged OpenVPN accepted the proxy and route options."
+          Write-Output "The packaged OpenVPN accepted the proxy (HTTP and SOCKS) and route options."
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
@@ -251,7 +262,7 @@ jobs:
         run: |
           python tools/build_all.py --build-app --build-tests
           if ($LASTEXITCODE -ne 0) { throw "test build failed" }
-          ctest --test-dir build --output-on-failure -R "^(connectionmanager|connectionattemptstrategy|emergencyconnectionattemptstrategy|openvpnconnection|wireguardconnection|ikev2connection|customconfiglocationinfo|parseovpnconfigline|ovpncredentialinliner|wireguardcustomconfig|ovpndirectivewhitelist|firewallpolicy|scopedpermits)$"
+          ctest --test-dir build --output-on-failure -R "^(connectionmanager|connectionattemptstrategy|emergencyconnectionattemptstrategy|openvpnconnection|wireguardconnection|ikev2connection|customconfiglocationinfo|parseovpnconfigline|ovpncredentialinliner|wireguardcustomconfig|ovpndirectivewhitelist|firewallpolicy|scopedpermits|openvpnproxyargs|proxyprotocols|proxysettings)$"
           if ($LASTEXITCODE -ne 0) { throw "unit tests failed" }
 
       - name: Remove signing certificate

@@ -38,8 +38,9 @@ public:
     // management port and the OpenVPN PID, which the engine uses to verify the management peer.
     // outDetail receives the daemon's fatal text when OpenVPN exits before binding its management
     // port. It is empty for every other failure. outPort and outPid are set only on success.
+    // socksAuth: a SOCKS username is set; OpenVPN gets "stdin" and asks the engine for the credentials.
     bool executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
-                        const QString &socksProxy, unsigned int socksPort, unsigned int &outPort,
+                        const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
                         unsigned long &outPid, QString &outDetail);
 
     bool executeTaskKill(CmdKillTarget target);

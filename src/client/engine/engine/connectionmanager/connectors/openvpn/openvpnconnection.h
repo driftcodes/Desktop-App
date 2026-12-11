@@ -7,6 +7,7 @@
 #include <QTimer>
 
 #include <atomic>
+#include <memory>
 
 #include "engine/connectionmanager/connectors/iconnection.h"
 #include "engine/connectionmanager/connectors/openvpn/openvpnsessionparams.h"
@@ -14,6 +15,7 @@
 #include "engine/connectionmanager/connectors/openvpn/wstunnelmanager.h"
 #include "engine/customconfigs/ovpnroutingpolicy.h"
 #include "engine/helper/helper.h"
+#include "engine/proxy/socks5handshake.h"
 #include "types/protocol.h"
 #include "utils/boost_includes.h"
 
@@ -88,13 +90,20 @@ private:
     bool isProxyForwarded() const;
     bool isLoopbackProxy() const;
     // Final prepare step: when the proxy will be used, confirm it accepts a TCP connection before
-    // OpenVPN is launched, so an unavailable proxy is reported instead of hanging in reconnect.
+    // OpenVPN is launched, so an unavailable proxy is reported instead of hanging in reconnect. A
+    // SOCKS5 proxy must also complete the handshake OpenVPN will use (its one method, and the
+    // username/password when set); the probe connection is closed before OpenVPN starts.
     void finishPrepare();
-    void onProxyProbeFinished(bool reachable, const QString &reason);
+    // err: kNoError when the proxy can be used, else kProxyUnreachable or kProxyHandshakeFailed.
+    void onProxyProbeFinished(ConnectError err, const QString &reason);
+    void onSocksProbeData(QTcpSocket *socket);
+    void closeProxyProbe();
 
     static constexpr int kProxyProbeTimeoutMs = 3000;
     QPointer<QTcpSocket> proxyProbeSocket_;
     QTimer proxyProbeTimer_;
+    std::unique_ptr<socks5::Handshake> socksHandshake_;
+    bool isProxyProbeConnected_ = false;
     // What the final config itself says about default-gateway redirection; combined with the server's
     // push to decide whether the tunnel carries all IPv4 traffic (automatic firewall).
     customconfigs::OvpnRoutingPolicy routingPolicy_;

@@ -177,6 +177,7 @@ private slots:
     void testEmptyWalkUnderProxyFailsWithProxyRequiresTcp();
     void testProxyWithNonTcpProtocolRefusesDirectConnection();
     void testProxyWithEmergencyConnectIsExempt();
+    void testInvalidProxySettingsRefuseBeforeAnyConnector();
     void testErrorQueuedBeforeSleepIgnoredInSleeping();
     void testErrorAfterBlockingDisconnectIgnored();
     void testClassifyPrepareErrorMatrix();

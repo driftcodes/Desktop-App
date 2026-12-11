@@ -18,3 +18,7 @@ elseif(APPLE)
 elseif(UNIX)
     #todo linux
 endif()
+
+if(IS_BUILD_TESTS)
+    add_subdirectory(tests)
+endif(IS_BUILD_TESTS)

@@ -48,11 +48,19 @@ ProxySettings::ProxySettings(const QJsonObject &json) : option_(PROXY_OPTION_NON
 void ProxySettings::fromIni(const QSettings &settings)
 {
     const ProxySettings defaults;
-    option_ = enumFromString<PROXY_OPTION>(settings.value(kIniOptionProp, enumToString(defaults.option_)).toString());
-    address_ = settings.value(kIniAddressProp).toString();
-    port_ = settings.value(kIniPortProp, 0).toUInt();
-    username_ = settings.value(kIniUsernameProp).toString();
-    password_ = settings.value(kIniPasswordProp).toString();
+    ProxySettings edited;
+    edited.option_ = enumFromString<PROXY_OPTION>(settings.value(kIniOptionProp, enumToString(defaults.option_)).toString());
+    edited.address_ = settings.value(kIniAddressProp).toString();
+    edited.port_ = settings.value(kIniPortProp, 0).toUInt();
+    edited.username_ = settings.value(kIniUsernameProp).toString();
+    edited.password_ = settings.value(kIniPasswordProp).toString();
+
+    // An INI edit that selects a proxy with invalid settings is rejected: the previous settings stay.
+    if (edited.isProxyEnabled() && !edited.isValid()) {
+        qCWarning(LOG_BASIC) << "ProxySettings: the proxy settings in the INI file are invalid; keeping the previous settings";
+        return;
+    }
+    *this = edited;
 }
 
 void ProxySettings::toIni(QSettings &settings) const
@@ -92,6 +100,8 @@ void ProxySettings::setOption(PROXY_OPTION option)
 
 QString ProxySettings::curlAddress() const
 {
+    if (isProxyEnabled() && !isValid())
+        return kBlockedCurlAddress;
     if (option_ == PROXY_OPTION_HTTP)
         return "http://" + address_ + ":" + QString::number(port_);
     else if (option_ == PROXY_OPTION_SOCKS)
@@ -184,43 +194,52 @@ bool ProxySettings::isProxyEnabled() const
     return (option_ == PROXY_OPTION_HTTP || option_ == PROXY_OPTION_SOCKS);
 }
 
+ProxySettings::Validity ProxySettings::validity() const
+{
+    if (!isProxyEnabled())
+        return Validity::kValid;
+    if (!NetworkingValidation::isIp(address_))
+        return Validity::kInvalidAddress;
+    if (!NetworkingValidation::isValidPort(static_cast<int>(port_)))
+        return Validity::kInvalidPort;
+    constexpr int kMaxCredentialLen = 255;
+    if (username_.size() > kMaxCredentialLen || username_.contains(QChar(0)) ||
+        password_.size() > kMaxCredentialLen || password_.contains(QChar(0)))
+        return Validity::kInvalidCredentials;
+    return Validity::kValid;
+}
+
 void ProxySettings::validate()
 {
     option_ = enumFromInt<PROXY_OPTION>(static_cast<int>(option_));
-    if (option_ == PROXY_OPTION_AUTODETECT || option_ == PROXY_OPTION_SOCKS) {
+    if (option_ == PROXY_OPTION_AUTODETECT) {
         qCWarning(LOG_BASIC) << "ProxySettings: unsupported proxy option, resetting";
         option_ = PROXY_OPTION_NONE;
     }
 
-    bool needsReset = false;
-    if (option_ == PROXY_OPTION_HTTP) {
-        if (!NetworkingValidation::isIp(address_)) {
-            qCWarning(LOG_BASIC) << "ProxySettings: invalid address, disabling proxy";
-            needsReset = true;
-        } else if (!NetworkingValidation::isValidPort(static_cast<int>(port_))) {
-            qCWarning(LOG_BASIC) << "ProxySettings: invalid port, disabling proxy";
-            needsReset = true;
-        }
-    } else {
+    if (!isProxyEnabled()) {
         address_.clear();
         port_ = 0;
         username_.clear();
         password_.clear();
+        return;
     }
 
-    constexpr int kMaxCredentialLen = 255;
-    if (username_.size() > kMaxCredentialLen || username_.contains(QChar(0)) ||
-        password_.size() > kMaxCredentialLen || password_.contains(QChar(0))) {
-        qCWarning(LOG_BASIC) << "ProxySettings: credentials out of bounds, disabling proxy";
-        needsReset = true;
-    }
-
-    if (needsReset) {
-        option_ = PROXY_OPTION_NONE;
-        address_.clear();
-        port_ = 0;
-        username_.clear();
-        password_.clear();
+    // An invalid selected proxy is kept, never turned into "no proxy": a direct connection is exactly
+    // what a user who selected a proxy does not want. Connections and API requests are blocked with
+    // a clear error until the settings are corrected.
+    switch (validity()) {
+    case Validity::kValid:
+        break;
+    case Validity::kInvalidAddress:
+        qCWarning(LOG_BASIC) << "ProxySettings: invalid address; the proxy stays selected and blocks connections until corrected";
+        break;
+    case Validity::kInvalidPort:
+        qCWarning(LOG_BASIC) << "ProxySettings: invalid port; the proxy stays selected and blocks connections until corrected";
+        break;
+    case Validity::kInvalidCredentials:
+        qCWarning(LOG_BASIC) << "ProxySettings: credentials out of bounds; the proxy stays selected and blocks connections until corrected";
+        break;
     }
 }
 

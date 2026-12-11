@@ -9,6 +9,7 @@
 #include "api_responses/servercredentials.h"
 #include "engine/connectionmanager/connectors/openvpn/makeovpnfile.h"
 #include "engine/connectionmanager/connectors/openvpn/openvpnconnection.h"
+#include "engine/connectionmanager/connectors/openvpn/proxycredentialprompt.h"
 #include "engine/customconfigs/ovpnroutingpolicy.h"
 #include "engine/firewall/firewallpolicy.h"
 #include "extraconfig_mock.h"
@@ -850,6 +851,137 @@ void TestOpenVPNConnection::testPrepareEmergencyTcpIgnoresProxy()
     QCOMPARE(preparedSpy.count(), 1);
     QVERIFY(!conn.isProxyForwarded());
     QVERIFY(!conn.config_.contains("redirect-private"));
+}
+
+namespace {
+
+// A SOCKS5 proxy on 127.0.0.1 that answers with fixed replies: after it has received `waitFor[i]`
+// bytes in total it sends `replies[i]`. An empty reply closes the connection. Records what it got.
+class ScriptedSocksServer
+{
+public:
+    ScriptedSocksServer(QList<int> waitFor, QList<QByteArray> replies) : waitFor_(waitFor), replies_(replies)
+    {
+        QObject::connect(&server_, &QTcpServer::newConnection, &server_, [this]() {
+            QTcpSocket *socket = server_.nextPendingConnection();
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket]() {
+                received_ += socket->readAll();
+                while (step_ < waitFor_.size() && received_.size() >= waitFor_[step_]) {
+                    const QByteArray reply = replies_[step_++];
+                    if (reply.isEmpty()) {
+                        socket->close();
+                        return;
+                    }
+                    socket->write(reply);
+                }
+            });
+        });
+    }
+    bool listen() { return server_.listen(QHostAddress::LocalHost, 0); }
+    quint16 port() const { return server_.serverPort(); }
+    QByteArray received() const { return received_; }
+
+private:
+    QTcpServer server_;
+    QList<int> waitFor_;
+    QList<QByteArray> replies_;
+    QByteArray received_;
+    int step_ = 0;
+};
+
+OpenVpnSessionParams makeSocksSessionParams(quint16 port, const QString &username, const QString &password)
+{
+    OpenVpnSessionParams params = makeSessionParams();
+    params.proxySettings = types::ProxySettings(PROXY_OPTION_SOCKS, "127.0.0.1", port, password, username);
+    return params;
+}
+
+CurrentConnectionDescr makeTcpDescr()
+{
+    CurrentConnectionDescr descr = makeUdpDescr();
+    descr.protocol = types::Protocol::OPENVPN_TCP;
+    return descr;
+}
+
+} // namespace
+
+void TestOpenVPNConnection::testPrepareTcpWithSocksProxyNoAuth()
+{
+    // Only "no authentication" is offered without a username, as OpenVPN will do.
+    ScriptedSocksServer proxy({3}, {QByteArray::fromHex("0500")});
+    QVERIFY(proxy.listen());
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_TCP, makeSocksSessionParams(proxy.port(), "", ""));
+    QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+    QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+
+    conn.prepare(makeTcpDescr(), makeEnv());
+
+    QVERIFY(preparedSpy.wait(5000));
+    QCOMPARE(failedSpy.count(), 0);
+    QCOMPARE(proxy.received(), QByteArray::fromHex("050100"));
+    QVERIFY(conn.isProxyForwarded());
+}
+
+void TestOpenVPNConnection::testPrepareTcpWithSocksProxyUserPass()
+{
+    // With a username only "username/password" is offered, then RFC 1929 authentication.
+    ScriptedSocksServer proxy({3, 3 + 11}, {QByteArray::fromHex("0502"), QByteArray::fromHex("0100")});
+    QVERIFY(proxy.listen());
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_TCP, makeSocksSessionParams(proxy.port(), "user", "pass"));
+    QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+    QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+
+    conn.prepare(makeTcpDescr(), makeEnv());
+
+    QVERIFY(preparedSpy.wait(5000));
+    QCOMPARE(failedSpy.count(), 0);
+    QCOMPARE(proxy.received(), QByteArray::fromHex("050102") + QByteArray::fromHex("0104") + "user" +
+                                   QByteArray::fromHex("04") + "pass");
+}
+
+void TestOpenVPNConnection::testPrepareTcpWithSocksProxyRefusals_data()
+{
+    QTest::addColumn<QString>("username");
+    QTest::addColumn<QList<int>>("waitFor");
+    QTest::addColumn<QList<QByteArray>>("replies");
+
+    QTest::newRow("no acceptable method") << QString() << QList<int>{3} << QList<QByteArray>{QByteArray::fromHex("05ff")};
+    QTest::newRow("login wanted, none set") << QString() << QList<int>{3} << QList<QByteArray>{QByteArray::fromHex("0502")};
+    QTest::newRow("wrong credentials") << QString("user") << QList<int>{3, 14}
+                                       << QList<QByteArray>{QByteArray::fromHex("0502"), QByteArray::fromHex("0101")};
+    QTest::newRow("HTTP-only port") << QString() << QList<int>{3}
+                                    << QList<QByteArray>{QByteArray("HTTP/1.1 400 Bad Request\r\n\r\n")};
+    QTest::newRow("closed during handshake") << QString() << QList<int>{3} << QList<QByteArray>{QByteArray()};
+}
+
+void TestOpenVPNConnection::testPrepareTcpWithSocksProxyRefusals()
+{
+    QFETCH(QString, username);
+    QFETCH(QList<int>, waitFor);
+    QFETCH(QList<QByteArray>, replies);
+
+    ScriptedSocksServer proxy(waitFor, replies);
+    QVERIFY(proxy.listen());
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_TCP, makeSocksSessionParams(proxy.port(), username, "pass"));
+    QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+    QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+
+    conn.prepare(makeTcpDescr(), makeEnv());
+
+    QVERIFY(failedSpy.wait(5000));
+    QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kProxyHandshakeFailed);
+    QCOMPARE(preparedSpy.count(), 0);
+}
+
+void TestOpenVPNConnection::testSocksCredentialPromptAnswered()
+{
+    // The management prompt OpenVPN sends when the helper passed "stdin" (a username is set).
+    QCOMPARE(proxy_credential_prompt::reply(">PASSWORD:Need 'SOCKS Proxy' username/password", "user", "p\"w"),
+             QString("username \"SOCKS Proxy\" \"user\"\n"));
+    QCOMPARE(proxy_credential_prompt::reply("SUCCESS: 'SOCKS Proxy' username entered, but not yet verified", "user", "p\"w"),
+             QString("password \"SOCKS Proxy\" \"p\\\"w\"\n"));
+    // the password is never logged: the management echo masks it, and the username of the Auth realm is redacted
+    QCOMPARE(OpenVPNConnection::sanitizeString("a\"b"), proxy_credential_prompt::sanitize("a\"b"));
 }
 
 QTEST_MAIN(TestOpenVPNConnection)

@@ -78,6 +78,9 @@ enum class ConnectError {
     kDnsLeakProtectionFailed = 23,      // Windows, proxy set: the DNS leak filter could not be installed; terminal
     kSplitTunnelingFailed = 24,         // Windows, proxy set, Exclusive split tunneling: the connected split
                                         // tunneling settings were not applied; terminal, the settings kept
+    kProxySettingsInvalid = 25,         // the selected proxy's settings are invalid (address/port/credentials); terminal
+    kProxyHandshakeFailed = 26,         // the proxy accepted the connection but refused the SOCKS5 handshake or
+                                        // credentials (wrong proxy type, method or login); terminal
 };
 
 enum PROXY_SHARING_TYPE {

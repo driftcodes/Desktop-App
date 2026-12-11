@@ -1,4 +1,5 @@
 #include "process_command.h"
+#include "../common/openvpn_proxy_args.h"
 
 #include <copyfile.h>
 #include <cstdio>
@@ -132,21 +133,20 @@ std::string executeOpenVPN(const std::string &pars, uid_t clientUid)
 {
     std::string config, httpProxy, socksProxy;
     unsigned int httpPort, socksPort;
+    bool socksAuth = false;
     CmdDnsManager dnsManager;
-    deserializePars(pars, config, httpProxy, httpPort, socksProxy, socksPort, dnsManager);
+    deserializePars(pars, config, httpProxy, httpPort, socksProxy, socksPort, socksAuth, dnsManager);
 
     // The proxy address must be an IP literal: the GUI restricts it to one (NetworkingValidation::
-    // isIp) and no other path sets it. Validate here too rather than trust the client — an invalid
-    // value is dropped so it can't reach the OpenVPN config the helper writes as root. The proxy
+    // isIp) and no other path sets it. Validate here too rather than trust the client. An invalid
+    // proxy refuses the start: dropping it would make OpenVPN dial the server directly. The proxy
     // lines are passed on the OpenVPN command line after --config, so they aren't otherwise
-    // filtered. isValidIpAddress also rejects whitespace, subsuming the previous whitespace guard.
-    if (!httpProxy.empty() && !Validation::isValidIpAddress(httpProxy)) {
-        spdlog::warn("executeOpenVPN: invalid httpProxy, ignoring");
-        httpProxy = "";
-    }
-    if (!socksProxy.empty() && !Validation::isValidIpAddress(socksProxy)) {
-        spdlog::warn("executeOpenVPN: invalid socksProxy, ignoring");
-        socksProxy = "";
+    // filtered. isValidIpAddress also rejects whitespace.
+    const auto refusal = openvpn_proxy_args::check(httpProxy, httpPort, socksProxy, socksPort, false,
+                                                   [](const std::string &ip) { return Validation::isValidIpAddress(ip); });
+    if (refusal != openvpn_proxy_args::Refusal::kNone) {
+        spdlog::error("executeOpenVPN: refusing to start OpenVPN: {}", openvpn_proxy_args::toString(refusal));
+        return serializeResult(false, std::string());
     }
 
     // The management socket is locked to the client's user (chown + 0600, plus OpenVPN's
@@ -164,7 +164,7 @@ std::string executeOpenVPN(const std::string &pars, uid_t clientUid)
     OvpnMgmt::killOpenVPN();
 
     std::vector<std::string> extraArgs;
-    if (!OVPN::writeOVPNFile(std::string(Utils::kHelperBinDir) + "/dns.sh", config, httpProxy, httpPort, socksProxy, socksPort, mgmtClientUser, extraArgs)) {
+    if (!OVPN::writeOVPNFile(std::string(Utils::kHelperBinDir) + "/dns.sh", config, httpProxy, httpPort, socksProxy, socksPort, socksAuth, mgmtClientUser, extraArgs)) {
         spdlog::error("Could not write OpenVPN config");
         return serializeResult(false, std::string());
     }

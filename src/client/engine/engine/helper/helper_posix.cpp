@@ -78,7 +78,7 @@ void Helper_posix::changeMtu(const QString &adapter, int mtu)
     sendCommand(HelperCommand::changeMtu, adapter.toStdString(), mtu);
 }
 
-bool Helper_posix::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort, const QString &socksProxy, unsigned int socksPort, QString &outDetail)
+bool Helper_posix::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort, const QString &socksProxy, unsigned int socksPort, bool socksAuth, QString &outDetail)
 {
     outDetail.clear();
     CmdDnsManager dnsManager;
@@ -97,7 +97,7 @@ bool Helper_posix::executeOpenVPN(const QString &config, const QString &httpProx
     }
 #endif
     auto result = sendCommand(HelperCommand::executeOpenVPN, config.toStdString(), httpProxy.toStdString(), httpPort,
-                              socksProxy.toStdString(), socksPort, dnsManager);
+                              socksProxy.toStdString(), socksPort, socksAuth, dnsManager);
     bool success = false;
     std::string detail;
     deserializeAnswer(result, success, detail);

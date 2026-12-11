@@ -15,7 +15,7 @@ inline const char *logPath()
 // and must be passed on the openvpn command line after --config. --log is the exception:
 // executeOpenVPN places it before --config so a fatal in the file is captured.
 bool writeOVPNFile(const std::string &dnsScript, const std::string &config, const std::string &httpProxy,
-                   unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort,
+                   unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort, bool socksAuth,
                    const std::string &mgmtClientUser, std::vector<std::string> &extraArgs);
 
 } //namespace OVPN

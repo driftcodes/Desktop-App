@@ -130,12 +130,12 @@ bool Helper_win::executeTaskKill(CmdKillTarget target)
 }
 
 bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
-                                const QString &socksProxy, unsigned int socksPort, unsigned int &outPort, unsigned long &outPid,
-                                QString &outDetail)
+                                const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
+                                unsigned long &outPid, QString &outDetail)
 {
     outDetail.clear();
     auto result = sendCommand(HelperCommand::executeOpenVPN, config.toStdWString(), httpProxy.toStdWString(), httpPort,
-                              socksProxy.toStdWString(), socksPort);
+                              socksProxy.toStdWString(), socksPort, socksAuth);
     bool success = false;
     unsigned int port = 0;
     unsigned long pid = 0;
