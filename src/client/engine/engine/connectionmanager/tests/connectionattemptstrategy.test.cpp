@@ -243,6 +243,55 @@ void TestConnectionAttemptStrategy::testAutoProxyEnabledKeepsOnlyOpenVpnTcp()
     QCOMPARE(noTcp.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::UNINITIALIZED));
 }
 
+void TestConnectionAttemptStrategy::testAutoSocksUdpWalkKeepsUdpThenTcp()
+{
+    auto li = makeLocationInfo();
+    auto portMap = makePortMap({types::Protocol::WIREGUARD, types::Protocol::OPENVPN_UDP, types::Protocol::OPENVPN_TCP,
+                                types::Protocol::STUNNEL});
+
+    // A SOCKS5 proxy with OpenVPN UDP through it enabled: UDP and TCP, nothing else.
+    AutoConnectionAttemptStrategy strategy(li, portMap, true, false, false, "", true);
+    const QVector<types::Protocol> expected = {types::Protocol::OPENVPN_UDP, types::Protocol::OPENVPN_UDP,
+                                               types::Protocol::OPENVPN_TCP, types::Protocol::OPENVPN_TCP};
+    for (const auto &protocol : expected) {
+        QVERIFY(!strategy.isFailed());
+        QCOMPARE(strategy.getCurrentConnectionSettings().protocol, protocol);
+        strategy.putFailedConnection();
+    }
+    QVERIFY(strategy.isFailed());
+}
+
+void TestConnectionAttemptStrategy::testAutoSocksUdpDropMovesToTcp()
+{
+    auto li = makeLocationInfo();
+    auto portMap = makePortMap({types::Protocol::OPENVPN_UDP, types::Protocol::OPENVPN_TCP});
+
+    AutoConnectionAttemptStrategy strategy(li, portMap, true, false, false, "", true);
+    QCOMPARE(strategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::OPENVPN_UDP));
+    QVERIFY(strategy.hasTcpAttemptAfterUdp());
+
+    // The relay failed: the second UDP attempt (another node) is skipped.
+    strategy.dropRemainingUdpAttempts();
+    strategy.putFailedConnection();
+    QVERIFY(!strategy.isFailed());
+    QCOMPARE(strategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::OPENVPN_TCP));
+    QVERIFY(!strategy.hasTcpAttemptAfterUdp());
+    strategy.dropRemainingUdpAttempts();   // nothing to drop on TCP
+    strategy.putFailedConnection();
+    QCOMPARE(strategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::OPENVPN_TCP));
+    strategy.putFailedConnection();
+    QVERIFY(strategy.isFailed());
+
+    // Without TCP in the walk there is nothing to move on to.
+    AutoConnectionAttemptStrategy udpOnly(li, makePortMap({types::Protocol::OPENVPN_UDP}), true, false, false, "", true);
+    QVERIFY(!udpOnly.hasTcpAttemptAfterUdp());
+
+    // The same walk without UDP carriage (the default) is TCP only.
+    AutoConnectionAttemptStrategy tcpOnly(li, portMap, true, false, false, "");
+    QCOMPARE(tcpOnly.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::OPENVPN_TCP));
+    QVERIFY(!tcpOnly.hasTcpAttemptAfterUdp());
+}
+
 void TestConnectionAttemptStrategy::testAutoSkipWireguardProtocol()
 {
     auto li = makeLocationInfo();
@@ -684,6 +733,85 @@ void TestConnectionAttemptStrategy::testCustomConfigUnderProxyWithoutTcpRemoteRe
     wgStrategy.resolveHostnames();
     QCOMPARE(wgResolvedSpy.count(), 1);
     QCOMPARE(wgStrategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::WIREGUARD));
+}
+
+void TestConnectionAttemptStrategy::testCustomConfigUnderSocksUdpDropsToTcpRemotes()
+{
+    auto li = makeOvpnCustomConfigLocationInfo(
+        "dev tun\nauth-user-pass\nremote 1.2.3.4 1194 udp\nremote 5.6.7.8 443 tcp\nremote 9.9.9.9 1195 udp\n");
+    QVERIFY(!li.isNull());
+
+    // SOCKS5 with OpenVPN UDP through it: the remotes in file order, UDP included.
+    CustomConfigConnectionAttemptStrategy strategy(li, true, true);
+    QSignalSpy resolvedSpy(&strategy, &IConnectionAttemptStrategy::hostnamesResolved);
+    strategy.resolveHostnames();
+    QCOMPARE(resolvedSpy.count(), 1);
+    QCOMPARE(strategy.getCurrentConnectionSettings().ip, QString("1.2.3.4"));
+    QCOMPARE(strategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::OPENVPN_UDP));
+    QVERIFY(strategy.hasTcpAttemptAfterUdp());
+
+    // The relay failed: the next TCP remote in file order, and only TCP remotes from then on.
+    strategy.dropRemainingUdpAttempts();
+    QVERIFY(!strategy.hasTcpAttemptAfterUdp());
+    for (int i = 0; i < 3; ++i) {
+        strategy.putFailedConnection();
+        const CurrentConnectionDescr descr = strategy.getCurrentConnectionSettings();
+        QCOMPARE(descr.ip, QString("5.6.7.8"));
+        QCOMPARE(descr.protocol, types::Protocol(types::Protocol::OPENVPN_TCP));
+    }
+}
+
+void TestConnectionAttemptStrategy::testCustomConfigUnderSocksUdpOnlyUdpRemote()
+{
+    auto li = makeOvpnCustomConfigLocationInfo("dev tun\nauth-user-pass\nremote 1.2.3.4 1194 udp\n");
+    QVERIFY(!li.isNull());
+
+    // With UDP carriage a UDP-only profile is dialed through the proxy; there is no TCP to move on to.
+    CustomConfigConnectionAttemptStrategy strategy(li, true, true);
+    QSignalSpy resolvedSpy(&strategy, &IConnectionAttemptStrategy::hostnamesResolved);
+    strategy.resolveHostnames();
+    QCOMPARE(resolvedSpy.count(), 1);
+    QCOMPARE(strategy.getCurrentConnectionSettings().ip, QString("1.2.3.4"));
+    QCOMPARE(strategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::OPENVPN_UDP));
+    QVERIFY(!strategy.hasTcpAttemptAfterUdp());
+
+    // Without it (the default), the same profile has nothing the proxy can carry.
+    CustomConfigConnectionAttemptStrategy tcpOnly(li, true);
+    QSignalSpy tcpOnlyResolvedSpy(&tcpOnly, &IConnectionAttemptStrategy::hostnamesResolved);
+    tcpOnly.resolveHostnames();
+    QVERIFY(tcpOnly.getCurrentConnectionSettings().ip.isEmpty());
+
+    // WireGuard never goes through a proxy, UDP carriage or not.
+    auto wg = makeWireGuardCustomConfigLocationInfo("vpn.example.com:51820");
+    QVERIFY(!wg.isNull());
+    CustomConfigConnectionAttemptStrategy wgStrategy(wg, true, true);
+    QSignalSpy wgResolvedSpy(&wgStrategy, &IConnectionAttemptStrategy::hostnamesResolved);
+    wgStrategy.resolveHostnames();
+    QCOMPARE(wgResolvedSpy.count(), 1);
+    QCOMPARE(wgStrategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::WIREGUARD));
+    QVERIFY(wgStrategy.getCurrentConnectionSettings().ip.isEmpty());
+}
+
+void TestConnectionAttemptStrategy::testFactorySocksUdpWalk()
+{
+    auto li = makeLocationInfo();
+    ConnectionAttemptStrategyFactory factory;
+    const auto portMap = makePortMap({types::Protocol::OPENVPN_UDP, types::Protocol::OPENVPN_TCP});
+    const types::ConnectionSettings automatic(types::Protocol::OPENVPN_UDP, 443, true);
+
+    auto firstProtocol = [&](const types::ProxySettings &proxy, bool isSocksUdpEnabled) {
+        QScopedPointer<IConnectionAttemptStrategy> strategy(
+            factory.createStrategy(li, automatic, portMap, proxy, "", false, false, false, isSocksUdpEnabled));
+        return strategy->getCurrentConnectionSettings().protocol;
+    };
+    const types::ProxySettings socks(PROXY_OPTION_SOCKS, "127.0.0.1", 2080, "", "");
+    const types::ProxySettings socksV6(PROXY_OPTION_SOCKS, "::1", 2080, "", "");
+    const types::ProxySettings http(PROXY_OPTION_HTTP, "127.0.0.1", 2080, "", "");
+    QCOMPARE(firstProtocol(socks, true), types::Protocol(types::Protocol::OPENVPN_UDP));
+    QCOMPARE(firstProtocol(socks, false), types::Protocol(types::Protocol::OPENVPN_TCP));
+    QCOMPARE(firstProtocol(http, true), types::Protocol(types::Protocol::OPENVPN_TCP));
+    QCOMPARE(firstProtocol(socksV6, true), types::Protocol(types::Protocol::OPENVPN_TCP));   // IPv4 relays only
+    QCOMPARE(firstProtocol(types::ProxySettings(), true), types::Protocol(types::Protocol::OPENVPN_UDP));
 }
 
 void TestConnectionAttemptStrategy::testCustomConfigWireGuardDescriptor()

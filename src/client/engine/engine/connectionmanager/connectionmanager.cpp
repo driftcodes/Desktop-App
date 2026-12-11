@@ -5,6 +5,7 @@
 
 #include "attemptstrategy/iconnectionattemptstrategyfactory.h"
 #include "classifyconnecterror.h"
+#include "engine/proxy/proxycarriage.h"
 #include "engine/connectionmanager/connectors/iconnectionfactory.h"
 #include "engine/connectionmanager/connectors/iconnectionplatformpolicy.h"
 #include "engine/dns/idnsconfigurator.h"
@@ -463,6 +464,10 @@ void ConnectionManager::onConnectionError(ConnectError err)
 
     clearCachedConfigIfExhausted(err == ConnectError::kTunnelEstablishmentFailure);
 
+    if (handleSocksUdpFailure(err, true)) {
+        return;
+    }
+
     switch (classifyConnectError(err, attemptStrategy_->isAutomaticMode(), lastRequest_.bEmitAuthError,
                                  attemptStrategy_->shouldRetryOnAttemptFailure())) {
         case ConnectErrorClassification::ErrorAfterDisconnect:
@@ -803,15 +808,18 @@ void ConnectionManager::onHostnamesResolved()
         return;
     }
 
-    // Only OpenVPN TCP can be carried through the configured proxy. Anything else would dial the server
+    // Only what the configured proxy carries may be dialed: OpenVPN TCP, and OpenVPN UDP through a
+    // SOCKS5 proxy when that is enabled (proxy_carriage::canCarry). Anything else would dial the server
     // directly, which is exactly what a user who configured a proxy (often because direct connections
     // are blocked or must not be made) does not want; refuse with a clear error instead. Emergency
     // connect is exempt: it is a last-resort path with its own fixed endpoints.
     if (lastRequest_.proxySettings.isProxyEnabled() && !lastRequest_.openVpn.isEmergencyConnect &&
-        currentConnectionDescr_.protocol != types::Protocol::OPENVPN_TCP) {
+        !proxy_carriage::canCarry(lastRequest_.proxySettings.option(), currentConnectionDescr_.protocol,
+                                  lastRequest_.openVpn.isSocksUdpEnabled,
+                                  proxy_carriage::isIpv4Address(lastRequest_.proxySettings.address()))) {
         qCWarning(LOG_CONNECTION) << "A proxy is configured but the connection protocol is"
                                   << currentConnectionDescr_.protocol.toLongString()
-                                  << "- refusing to connect directly; only OpenVPN TCP can use the proxy.";
+                                  << "- refusing to connect directly; the proxy cannot carry it.";
         failWithError(ConnectError::kProxyRequiresTcp);
         return;
     }
@@ -923,6 +931,10 @@ void ConnectionManager::onConnectionPrepareFailed(ConnectError err)
 
     qCInfo(LOG_CONNECTION) << "ConnectionManager::onConnectionPrepareFailed(), state_ =" << state_ << ", error =" << (int)err;
 
+    if (handleSocksUdpFailure(err, false)) {
+        return;
+    }
+
     if (classifyPrepareError(err, attemptStrategy_->isAutomaticMode()) == PrepareErrorRouting::Failover) {
         startFailoverReconnect();
         return;
@@ -930,6 +942,39 @@ void ConnectionManager::onConnectionPrepareFailed(ConnectError err)
 
     // A live connector exists when prep fails under early creation; retire it before surfacing the error.
     failWithError(err);
+}
+
+bool ConnectionManager::isSocksUdpAttempt() const
+{
+    return lastRequest_.proxySettings.option() == PROXY_OPTION_SOCKS && !lastRequest_.openVpn.isEmergencyConnect &&
+           currentConnectionDescr_.protocol == types::Protocol::OPENVPN_UDP;
+}
+
+bool ConnectionManager::handleSocksUdpFailure(ConnectError err, bool isRuntime)
+{
+    if (!proxy_carriage::isSocksUdpFailure(err)) {
+        return false;
+    }
+    const bool hasTcpFallback = attemptStrategy_->hasTcpAttemptAfterUdp();
+    if (classifyPrepareError(err, attemptStrategy_->isAutomaticMode(), hasTcpFallback) == PrepareErrorRouting::Failover) {
+        qCInfo(LOG_CONNECTION) << "OpenVPN UDP through the SOCKS5 proxy is not usable (error" << (int)err << ")"
+                               << (hasTcpFallback ? "- moving on to OpenVPN TCP through the same proxy" : "- moving on");
+        // The relay, not the node, failed: the second UDP attempt would fail the same way.
+        attemptStrategy_->dropRemainingUdpAttempts();
+        if (isRuntime && bIgnoreConnectionErrors_) {
+            return true;    // the attempt is already being retired
+        }
+        startFailoverReconnect();
+        return true;
+    }
+    qCWarning(LOG_CONNECTION) << "OpenVPN UDP through the SOCKS5 proxy is not usable and there is no OpenVPN TCP to move on to";
+    if (isRuntime && connector_) {
+        stopWithError(err, QString());
+        connector_->startDisconnect();
+    } else {
+        failWithError(err);
+    }
+    return true;
 }
 
 void ConnectionManager::startFailoverReconnect()
@@ -1192,7 +1237,8 @@ void ConnectionManager::recreateAttemptStrategy(const types::ConnectionSettings 
                                                                        proxySettings, lastRequest_.preferredNodeHostname,
                                                                        isFirewallAlwaysOnPlusEnabled_,
                                                                        hasUsableCachedConfig,
-                                                                       platformPolicy_->isLockdownMode()));
+                                                                       platformPolicy_->isLockdownMode(),
+                                                                       lastRequest_.openVpn.isSocksUdpEnabled));
     connect(attemptStrategy_.data(), &IConnectionAttemptStrategy::hostnamesResolved, this, &ConnectionManager::onHostnamesResolved);
     connect(attemptStrategy_.data(), &IConnectionAttemptStrategy::protocolStatusChanged, this, &ConnectionManager::protocolStatusChanged);
 }
@@ -1297,5 +1343,9 @@ void ConnectionManager::onConnectingTimeout()
     // handshake, so the failure lands here rather than in onConnectionError(). Run the exhaustion
     // check before the reconnect logic below can reset the attempt counter.
     clearCachedConfigIfExhausted(true);
+    // OpenVPN UDP through SOCKS5 that never got an answer: the relay is the suspect, not the node.
+    if (isSocksUdpAttempt() && handleSocksUdpFailure(ConnectError::kSocksUdpNoResponse, true)) {
+        return;
+    }
     startFailoverReconnect();
 }

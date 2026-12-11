@@ -1,6 +1,8 @@
 target_sources(engine PRIVATE
+    proxycarriage.h
     proxyservercontroller.cpp
     proxyservercontroller.h
+    socks5handshake.h
 )
 
 if (WIN32)

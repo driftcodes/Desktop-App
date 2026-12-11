@@ -1,11 +1,13 @@
 #include "autoconnectionattemptstrategy.h"
 
 #include "engine/connectionmanager/connectors/iconnectionplatformpolicy.h"
+#include "engine/proxy/proxycarriage.h"
 #include "utils/log/categories.h"
 #include "utils/ws_assert.h"
 
 AutoConnectionAttemptStrategy::AutoConnectionAttemptStrategy(QSharedPointer<locationsmodel::BaseLocationInfo> bli, const api_responses::PortMap &portMap,
-                                               bool isProxyEnabled, bool isLockdownMode, bool skipWireguardProtocol, const QString &preferredNodeHostname)
+                                               bool isProxyEnabled, bool isLockdownMode, bool skipWireguardProtocol, const QString &preferredNodeHostname,
+                                               bool proxyCarriesUdp)
     : locationInfo_(qSharedPointerDynamicCast<locationsmodel::MutableLocationInfo>(bli)), portMap_(portMap),
       preferredNodeHostname_(preferredNodeHostname)
 {
@@ -15,9 +17,9 @@ AutoConnectionAttemptStrategy::AutoConnectionAttemptStrategy(QSharedPointer<loca
     for (int portMapInd = 0; portMapInd < portMap_.const_items().count(); ++portMapInd) {
         const auto protocol = portMap_.const_items()[portMapInd].protocol;
 
-        // Only OpenVPN TCP can be carried through the configured proxy; every other protocol would
-        // connect directly and bypass it.
-        if (isProxyEnabled && protocol != types::Protocol::OPENVPN_TCP) {
+        // Only what the configured proxy carries (OpenVPN TCP; OpenVPN UDP through SOCKS5 when enabled);
+        // every other protocol would connect directly and bypass it.
+        if (!proxy_carriage::keepsInWalk(isProxyEnabled, proxyCarriesUdp, protocol)) {
             continue;
         }
 
@@ -137,4 +139,32 @@ QVector<types::ProtocolStatus> AutoConnectionAttemptStrategy::protocolStatus()
 bool AutoConnectionAttemptStrategy::hasProtocolChanged()
 {
     return (curAttempt_ % 2 == 0);
+}
+
+std::vector<types::Protocol> AutoConnectionAttemptStrategy::walk() const
+{
+    std::vector<types::Protocol> protocols;
+    protocols.reserve(attempts_.size());
+    for (const AttemptInfo &attempt : attempts_) {
+        protocols.push_back(attempt.protocol);
+    }
+    return protocols;
+}
+
+bool AutoConnectionAttemptStrategy::hasTcpAttemptAfterUdp() const
+{
+    if (bIsAllFailed_ || attempts_.value(curAttempt_).protocol != types::Protocol::OPENVPN_UDP) {
+        return false;
+    }
+    return proxy_carriage::hasTcpAfter(walk(), static_cast<std::size_t>(curAttempt_));
+}
+
+void AutoConnectionAttemptStrategy::dropRemainingUdpAttempts()
+{
+    if (!hasTcpAttemptAfterUdp()) {
+        return;
+    }
+    // The next putFailedConnection() lands on the first OpenVPN TCP attempt (an even index: a new
+    // protocol, announced as usual).
+    curAttempt_ = static_cast<int>(proxy_carriage::positionBeforeNextTcp(walk(), static_cast<std::size_t>(curAttempt_)));
 }

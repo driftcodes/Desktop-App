@@ -24,5 +24,7 @@ public:
                                                  const QString &preferredNodeHostname,
                                                  bool isFirewallAlwaysOnPlusEnabled,
                                                  bool hasUsableCachedWgConfig,
-                                                 bool isLockdownMode) = 0;
+                                                 bool isLockdownMode,
+                                                 // OpenVPN UDP may go through a SOCKS5 proxy (OpenVpnSessionParams)
+                                                 bool isSocksUdpEnabled = false) = 0;
 };

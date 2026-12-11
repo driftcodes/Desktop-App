@@ -16,4 +16,7 @@ enum class PrepareErrorRouting {
     HardStop // retire the connector and surface the error
 };
 
-PrepareErrorRouting classifyPrepareError(ConnectError err, bool isAutomaticMode);
+// hasTcpFallback: for the OpenVPN UDP through SOCKS5 errors (kSocksUdpUnavailable, kSocksUdpNoResponse),
+// whether the strategy has an OpenVPN TCP attempt to move on to (IConnectionAttemptStrategy::
+// hasTcpAttemptAfterUdp); an imported profile walks to its TCP remotes although it is not automatic.
+PrepareErrorRouting classifyPrepareError(ConnectError err, bool isAutomaticMode, bool hasTcpFallback = false);

@@ -56,6 +56,10 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
         case ConnectError::kProxyRequiresTcp:
         case ConnectError::kProxySettingsInvalid:
         case ConnectError::kProxyHandshakeFailed:
+        // OpenVPN UDP through SOCKS5: ConnectionManager routes these itself (classifyPrepareError with
+        // the strategy's TCP fallback) before this classifier is consulted.
+        case ConnectError::kSocksUdpUnavailable:
+        case ConnectError::kSocksUdpNoResponse:
             return ConnectErrorClassification::Unknown;
     }
     return ConnectErrorClassification::Unknown;
@@ -65,8 +69,14 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
 // Config-acquisition failures route to failover rather than a hard stop: kLocalConfigGenerationFailure
 // in both modes; API-exhausted (kConfigFetchFailure) only when automatic mode has a next option to
 // advance to.
-PrepareErrorRouting classifyPrepareError(ConnectError err, bool isAutomaticMode)
+PrepareErrorRouting classifyPrepareError(ConnectError err, bool isAutomaticMode, bool hasTcpFallback)
 {
+    // The SOCKS5 proxy cannot carry OpenVPN UDP (its relay, not the node): an automatic walk moves on
+    // (to OpenVPN TCP through the same proxy when one follows), an imported profile to its TCP
+    // remotes; a manually chosen UDP or a UDP-only profile stops with the error.
+    if (err == ConnectError::kSocksUdpUnavailable || err == ConnectError::kSocksUdpNoResponse) {
+        return (isAutomaticMode || hasTcpFallback) ? PrepareErrorRouting::Failover : PrepareErrorRouting::HardStop;
+    }
     if (err == ConnectError::kLocalConfigGenerationFailure ||
         (err == ConnectError::kConfigFetchFailure && isAutomaticMode)) {
         return PrepareErrorRouting::Failover;

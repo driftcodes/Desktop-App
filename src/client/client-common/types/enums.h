@@ -81,6 +81,10 @@ enum class ConnectError {
     kProxySettingsInvalid = 25,         // the selected proxy's settings are invalid (address/port/credentials); terminal
     kProxyHandshakeFailed = 26,         // the proxy accepted the connection but refused the SOCKS5 handshake or
                                         // credentials (wrong proxy type, method or login); terminal
+    kSocksUdpUnavailable = 27,          // OpenVPN UDP through SOCKS5: the proxy refused UDP ASSOCIATE or gave an
+                                        // unusable relay; the walk moves on to OpenVPN TCP, else terminal
+    kSocksUdpNoResponse = 28,           // OpenVPN UDP through SOCKS5: associated, but no answer from the VPN server
+                                        // through the relay; the walk moves on to OpenVPN TCP, else terminal
 };
 
 enum PROXY_SHARING_TYPE {

@@ -59,6 +59,10 @@ private slots:
     void testPrepareTcpWithSocksProxyRefusals_data();
     void testPrepareTcpWithSocksProxyRefusals();
     void testSocksCredentialPromptAnswered();
+    void testPrepareUdpWithSocksFlagOffDoesNotUseIt();
+    void testPrepareUdpWithSocksProbesUdpAssociate();
+    void testPrepareUdpWithSocksUdpRefused_data();
+    void testPrepareUdpWithSocksUdpRefused();
 private:
     Helper *helper_ = nullptr;
 

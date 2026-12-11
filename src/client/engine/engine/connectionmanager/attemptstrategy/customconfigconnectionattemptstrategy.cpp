@@ -3,9 +3,9 @@
 #include "utils/log/logger.h"
 
 CustomConfigConnectionAttemptStrategy::CustomConfigConnectionAttemptStrategy(
-    QSharedPointer<locationsmodel::BaseLocationInfo> bli, bool tcpOnly) :
+    QSharedPointer<locationsmodel::BaseLocationInfo> bli, bool isProxied, bool proxyCarriesUdp) :
         locationInfo_(qSharedPointerDynamicCast<locationsmodel::CustomConfigLocationInfo>(bli)),
-        tcpOnly_(tcpOnly)
+        isProxied_(isProxied), proxyCarriesUdp_(proxyCarriesUdp)
 {
     WS_ASSERT(!locationInfo_.isNull());
     WS_ASSERT(locationInfo_->locationId().isCustomConfigsLocation());
@@ -20,7 +20,7 @@ void CustomConfigConnectionAttemptStrategy::onLocationHostnamesResolved()
 
 void CustomConfigConnectionAttemptStrategy::skipToTcpNodeIfRequired()
 {
-    if (!tcpOnly_ || locationInfo_->configType() != CUSTOM_CONFIG_OPENVPN) {
+    if (!isTcpOnly() || locationInfo_->configType() != CUSTOM_CONFIG_OPENVPN) {
         return;
     }
     // When no remote is TCP the selection stays on a UDP node, and ConnectionManager refuses the
@@ -57,7 +57,32 @@ bool CustomConfigConnectionAttemptStrategy::isFailed() const
 
 bool CustomConfigConnectionAttemptStrategy::hasNoProxyUsableRemote() const
 {
-    return tcpOnly_ && !locationInfo_->hasRemoteWithProtocol("tcp");
+    if (!isProxied_) {
+        return false;
+    }
+    if (locationInfo_->configType() != CUSTOM_CONFIG_OPENVPN) {
+        return true;    // WireGuard cannot go through a proxy
+    }
+    if (locationInfo_->hasRemoteWithProtocol("tcp")) {
+        return false;
+    }
+    return isTcpOnly() || !locationInfo_->hasRemoteWithProtocol("udp");
+}
+
+bool CustomConfigConnectionAttemptStrategy::hasTcpAttemptAfterUdp() const
+{
+    // An imported profile with UDP and TCP remotes: its TCP remotes, through the same proxy.
+    return isProxied_ && proxyCarriesUdp_ && !isUdpDropped_ && locationInfo_->configType() == CUSTOM_CONFIG_OPENVPN &&
+           locationInfo_->hasRemoteWithProtocol("tcp");
+}
+
+void CustomConfigConnectionAttemptStrategy::dropRemainingUdpAttempts()
+{
+    if (!hasTcpAttemptAfterUdp()) {
+        return;
+    }
+    qCInfo(LOG_CONNECTION) << "The SOCKS5 proxy cannot carry OpenVPN UDP; only this profile's TCP remotes are dialed now";
+    isUdpDropped_ = true;
 }
 
 CurrentConnectionDescr CustomConfigConnectionAttemptStrategy::getCurrentConnectionSettings() const
@@ -103,8 +128,9 @@ void CustomConfigConnectionAttemptStrategy::resolveHostnames()
         emit hostnamesResolved();
         return;
     }
-    // Under a proxy only the TCP remotes are kept and looked up.
-    locationInfo_->resolveHostnames(tcpOnly_ ? QString("tcp") : QString());
+    // Under a proxy only the remotes it carries are kept and looked up (TCP; all OpenVPN remotes when
+    // it carries UDP too, the filter being on TCP and UDP alike).
+    locationInfo_->resolveHostnames(isTcpOnly() ? QString("tcp") : QString());
 }
 
 types::Protocol CustomConfigConnectionAttemptStrategy::preResolveProtocol() const

@@ -8,9 +8,12 @@ class CustomConfigConnectionAttemptStrategy : public IConnectionAttemptStrategy
 {
     Q_OBJECT
 public:
-    // tcpOnly: a proxy is configured, so only the profile's TCP remotes may be dialed (OpenVPN can
-    // carry only TCP through a proxy). UDP remotes are skipped; a profile with none is refused later.
-    explicit CustomConfigConnectionAttemptStrategy(QSharedPointer<locationsmodel::BaseLocationInfo> bli, bool tcpOnly = false);
+    // isProxied: a proxy is configured, so only the profile's remotes the proxy carries may be dialed:
+    // TCP, and UDP too when proxyCarriesUdp (SOCKS5 with OpenVPN UDP through it enabled). Other remotes
+    // are skipped; a profile with none is refused later. After the SOCKS5 proxy turned out unable to
+    // carry UDP (dropRemainingUdpAttempts), only TCP remotes are dialed, in file order.
+    explicit CustomConfigConnectionAttemptStrategy(QSharedPointer<locationsmodel::BaseLocationInfo> bli, bool isProxied = false,
+                                                   bool proxyCarriesUdp = false);
 
 
     void reset() override;
@@ -23,14 +26,20 @@ public:
     types::Protocol preResolveProtocol() const override;
     bool usesConnectTimeout() const override { return false; }
     bool surfacesTunnelTestFailure() const override { return true; }
+    bool hasTcpAttemptAfterUdp() const override;
+    void dropRemainingUdpAttempts() override;
 
 private slots:
     void onLocationHostnamesResolved();
 
 private:
     QSharedPointer<locationsmodel::CustomConfigLocationInfo> locationInfo_;
-    const bool tcpOnly_;
+    const bool isProxied_;
+    const bool proxyCarriesUdp_;
+    bool isUdpDropped_ = false;
 
+    // Only TCP remotes may be dialed: proxied without UDP carriage, or UDP dropped.
+    bool isTcpOnly() const { return isProxied_ && (!proxyCarriesUdp_ || isUdpDropped_); }
     void skipToTcpNodeIfRequired();
     bool hasNoProxyUsableRemote() const;
 };

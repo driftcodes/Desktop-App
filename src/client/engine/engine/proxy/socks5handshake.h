@@ -6,7 +6,9 @@
 //
 // It offers exactly the one method OpenVPN will use (OpenVPN socks.c): "no authentication" when no
 // username is set (OpenVPN then gets no authfile), "username/password" (RFC 1929) when one is set
-// (OpenVPN then gets "stdin" and asks the engine for the credentials). Pure: bytes in, bytes out.
+// (OpenVPN then gets "stdin" and asks the engine for the credentials). For an OpenVPN UDP attempt it
+// then asks for a UDP association and checks the relay the way OpenVPN does (IPv4, not 0.0.0.0).
+// Pure: bytes in, bytes out.
 
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,10 @@ constexpr std::uint8_t kMethodUserPass = 0x02;
 constexpr std::uint8_t kMethodNoneAcceptable = 0xFF;
 constexpr std::uint8_t kUserPassVersion = 0x01;
 constexpr std::size_t kMaxCredentialLength = 255;
+constexpr std::uint8_t kCmdUdpAssociate = 0x03;
+constexpr std::uint8_t kAtypIpv4 = 0x01;
+constexpr std::uint8_t kAtypDomain = 0x03;
+constexpr std::uint8_t kAtypIpv6 = 0x04;
 
 enum class Outcome {
     kPending,           // more bytes are needed
@@ -31,6 +37,15 @@ enum class Outcome {
     kMethodRejected,    // the proxy does not accept the one method offered
     kAuthFailed,        // the proxy rejected the username/password
     kBadCredentials,    // the configured credentials cannot be sent (too long)
+    kUdpRefused,        // UDP ASSOCIATE was refused (or the reply is malformed)
+    kUdpRelayUnusable,  // the relay is not an IPv4 address OpenVPN can send to (0.0.0.0, IPv6, a name, port 0)
+};
+
+// The relay address and port from a UDP ASSOCIATE reply (host byte order).
+struct UdpRelay
+{
+    std::uint32_t ipv4 = 0;
+    std::uint16_t port = 0;
 };
 
 inline const char *toString(Outcome o)
@@ -42,6 +57,8 @@ inline const char *toString(Outcome o)
     case Outcome::kMethodRejected: return "the proxy does not accept the offered authentication method";
     case Outcome::kAuthFailed: return "the proxy rejected the username/password";
     case Outcome::kBadCredentials: return "the username or password is longer than 255 bytes";
+    case Outcome::kUdpRefused: return "the proxy refused UDP ASSOCIATE";
+    case Outcome::kUdpRelayUnusable: return "the proxy's UDP relay is not a usable IPv4 address";
     }
     return "unknown";
 }
@@ -94,12 +111,45 @@ inline Outcome parseUserPassReply(const Bytes &reply)
     return Outcome::kOk;
 }
 
+// UDP ASSOCIATE request: VER, CMD=3, RSV, ATYP=IPv4, DST.ADDR=0.0.0.0, DST.PORT=0 (the client does not
+// know its sending address yet), as OpenVPN sends it.
+inline Bytes udpAssociateRequest()
+{
+    return Bytes{kVersion, kCmdUdpAssociate, 0x00, kAtypIpv4, 0, 0, 0, 0, 0, 0};
+}
+
+// UDP ASSOCIATE reply: VER, REP, RSV, ATYP, BND.ADDR, BND.PORT. Same rules as OpenVPN (socks.c): the
+// reply must succeed and name an IPv4 relay; 0.0.0.0 is rejected. Port 0 cannot be sent to either.
+inline Outcome parseUdpAssociateReply(const Bytes &reply, UdpRelay *relay = nullptr)
+{
+    if (reply.size() < 4)
+        return Outcome::kPending;
+    if (reply[0] != kVersion || reply[1] != 0x00)
+        return Outcome::kUdpRefused;
+    if (reply[3] != kAtypIpv4)
+        return (reply[3] == kAtypDomain || reply[3] == kAtypIpv6) ? Outcome::kUdpRelayUnusable : Outcome::kUdpRefused;
+    if (reply.size() < 10)
+        return Outcome::kPending;
+    const std::uint32_t ip = (std::uint32_t(reply[4]) << 24) | (std::uint32_t(reply[5]) << 16) |
+                             (std::uint32_t(reply[6]) << 8) | std::uint32_t(reply[7]);
+    const std::uint16_t port = static_cast<std::uint16_t>((reply[8] << 8) | reply[9]);
+    if (ip == 0 || port == 0)
+        return Outcome::kUdpRelayUnusable;
+    if (relay) {
+        relay->ipv4 = ip;
+        relay->port = port;
+    }
+    return Outcome::kOk;
+}
+
 // Drives the exchange: feed it every received byte; it says what to send next and when it is done.
 class Handshake
 {
 public:
-    Handshake(const std::string &username, const std::string &password)
-        : username_(username), password_(password), method_(methodFor(!username.empty()))
+    // probeUdp: after the method (and authentication) step, ask for a UDP association, as OpenVPN
+    // does for a UDP connection through the proxy.
+    Handshake(const std::string &username, const std::string &password, bool probeUdp = false)
+        : username_(username), password_(password), method_(methodFor(!username.empty())), probeUdp_(probeUdp)
     {
     }
 
@@ -127,8 +177,7 @@ public:
                 return Bytes();
             }
             if (method_ == kMethodNoAuth) {
-                outcome_ = Outcome::kOk;
-                return Bytes();
+                return afterAuthentication();
             }
             Bytes request = userPassRequest(username_, password_);
             if (request.empty()) {
@@ -144,7 +193,17 @@ public:
             if (o == Outcome::kPending)
                 return Bytes();
             buffer_.erase(buffer_.begin(), buffer_.begin() + 2);
-            outcome_ = o;
+            if (o != Outcome::kOk) {
+                outcome_ = o;
+                return Bytes();
+            }
+            return afterAuthentication();
+        }
+
+        if (step_ == Step::kAwaitUdpReply) {
+            const Outcome o = parseUdpAssociateReply(buffer_, &relay_);
+            if (o != Outcome::kPending)
+                outcome_ = o;
             return Bytes();
         }
         return Bytes();
@@ -152,12 +211,28 @@ public:
 
     Outcome outcome() const { return outcome_; }
     bool isDone() const { return outcome_ != Outcome::kPending; }
+    // The relay of a successful UDP probe (OpenVPN asks for its own association, which may differ).
+    UdpRelay udpRelay() const { return relay_; }
 
 private:
-    enum class Step { kIdle, kAwaitMethod, kAwaitAuth };
+    enum class Step { kIdle, kAwaitMethod, kAwaitAuth, kAwaitUdpReply };
+
+    Bytes afterAuthentication()
+    {
+        if (!probeUdp_) {
+            outcome_ = Outcome::kOk;
+            return Bytes();
+        }
+        step_ = Step::kAwaitUdpReply;
+        buffer_.clear();   // nothing may precede the reply to a request not yet sent
+        return udpAssociateRequest();
+    }
+
     std::string username_;
     std::string password_;
     std::uint8_t method_;
+    bool probeUdp_;
+    UdpRelay relay_;
     Step step_ = Step::kIdle;
     Outcome outcome_ = Outcome::kPending;
     Bytes buffer_;

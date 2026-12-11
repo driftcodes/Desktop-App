@@ -18,6 +18,9 @@ struct OpenVpnSessionParams
     // express anti-censorship through amneziawgPreset instead.
     bool isEmergencyConnect = false;
     bool isAntiCensorship = false;
+    // OpenVPN UDP may go through a SOCKS5 proxy (ExtraConfig::isOpenVpnUdpOverSocksEnabled, read once
+    // per connect request so the strategy, ConnectionManager and the connector agree).
+    bool isSocksUdpEnabled = false;
 };
 
 // Single definition point for the connector ctor and the test fake.

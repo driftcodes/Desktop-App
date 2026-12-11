@@ -9,8 +9,11 @@ class AutoConnectionAttemptStrategy : public IConnectionAttemptStrategy
 {
     Q_OBJECT
 public:
+    // isProxyEnabled: only what the proxy carries enters the walk: OpenVPN TCP, and OpenVPN UDP when
+    // proxyCarriesUdp (SOCKS5 with OpenVPN UDP through it enabled; see engine/proxy/proxycarriage.h).
     AutoConnectionAttemptStrategy(QSharedPointer<locationsmodel::BaseLocationInfo> bli, const api_responses::PortMap &portMap,
-                           bool isProxyEnabled, bool isLockdownMode, bool skipWireguardProtocol, const QString &preferredNodeHostname);
+                           bool isProxyEnabled, bool isLockdownMode, bool skipWireguardProtocol, const QString &preferredNodeHostname,
+                           bool proxyCarriesUdp = false);
 
     void reset() override;
     void debugLocationInfoToLog() const override;
@@ -20,6 +23,8 @@ public:
     bool isAutomaticMode() override;
     bool hasProtocolChanged() override;
     types::Protocol preResolveProtocol() const override { return attempts_.value(curAttempt_).protocol; }
+    bool hasTcpAttemptAfterUdp() const override;
+    void dropRemainingUdpAttempts() override;
 
 private:
     struct AttemptInfo
@@ -38,4 +43,5 @@ private:
     QString preferredNodeHostname_;
 
     QVector<types::ProtocolStatus> protocolStatus();
+    std::vector<types::Protocol> walk() const;
 };

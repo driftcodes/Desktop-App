@@ -537,6 +537,8 @@ void TestConnectionManager::testClassifyConnectErrorMatrix()
     QCOMPARE(classifyConnectError(ConnectError::kProxyRequiresTcp, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxySettingsInvalid, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxyHandshakeFailed, true, false, false), C::Unknown);
+    QCOMPARE(classifyConnectError(ConnectError::kSocksUdpUnavailable, true, false, false), C::Unknown);
+    QCOMPARE(classifyConnectError(ConnectError::kSocksUdpNoResponse, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kRouteSetupFailure, true, false, false), C::ErrorAfterDisconnect);
     QCOMPARE(classifyConnectError(ConnectError::kRouteSetupFailure, false, false, true), C::ErrorAfterDisconnect);
     QCOMPARE(classifyConnectError(ConnectError::kDnsLeakProtectionFailed, true, false, true), C::ErrorAfterDisconnect);
@@ -3052,6 +3054,142 @@ void TestConnectionManager::testInvalidProxySettingsRefuseBeforeAnyConnector()
     }
 }
 
+namespace {
+CurrentConnectionDescr makeOpenVpnUdpDescr()
+{
+    CurrentConnectionDescr d;
+    d.connectionNodeType = CONNECTION_NODE_DEFAULT;
+    d.protocol = types::Protocol::OPENVPN_UDP;
+    d.ip = "10.0.0.4";
+    d.port = 443;
+    return d;
+}
+
+ConnectRequest makeSocksUdpRequest(PROXY_OPTION option, bool isSocksUdpEnabled)
+{
+    ConnectRequest req;
+    req.bli = QSharedPointer<FakeLocationInfo>::create();
+    req.proxySettings = types::ProxySettings(option, "127.0.0.1", 2080, "", "");
+    req.openVpn.proxySettings = req.proxySettings;
+    req.openVpn.isSocksUdpEnabled = isSocksUdpEnabled;
+    return req;
+}
+} // namespace
+
+void TestConnectionManager::testUdpThroughSocksNeedsTheFlag()
+{
+    // Off (the default): a SOCKS5 proxy carries OpenVPN TCP only, as in phase 2.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    {
+        QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+        cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, false));
+        QTRY_COMPARE(errorSpy.count(), 1);
+        QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyRequiresTcp);
+        QCOMPARE(attemptStrategyFactory_->lastSocksUdpEnabled(), false);
+    }
+    // On: the attempt proceeds to the connector (which runs the SOCKS5 UDP probe).
+    {
+        QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+        cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+        FakeConnection *conn = connectionFactory_->lastCreated();
+        QVERIFY(conn != nullptr);
+        QTRY_VERIFY(conn->prepareCount() > 0);
+        QCOMPARE(errorSpy.count(), 0);
+        QCOMPARE(attemptStrategyFactory_->lastSocksUdpEnabled(), true);
+    }
+}
+
+void TestConnectionManager::testUdpThroughHttpProxyIsRefused()
+{
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_HTTP, true));
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyRequiresTcp);
+}
+
+void TestConnectionManager::testSocksUdpUnavailableMovesOnToTcp_data()
+{
+    QTest::addColumn<bool>("automatic");
+    QTest::newRow("automatic walk") << true;
+    QTest::newRow("imported profile with a TCP remote") << false;
+}
+
+void TestConnectionManager::testSocksUdpUnavailableMovesOnToTcp()
+{
+    // The remaining UDP attempts are dropped and the walk moves on, without surfacing an error.
+    QFETCH(bool, automatic);
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    attemptStrategyFactory_->setAutomaticMode(automatic);
+    attemptStrategyFactory_->setHasTcpAttemptAfterUdp(true);
+    connectionFactory_->setPrepareBehavior(FakeConnection::PrepareBehavior::EmitPrepareFailed);
+    connectionFactory_->setPrepareFailure(ConnectError::kSocksUdpUnavailable);
+    QSignalSpy reconnectingSpy(cm_, &ConnectionManager::reconnecting);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+
+    QTRY_VERIFY(reconnectingSpy.count() >= 1);
+    QVERIFY(attemptStrategyFactory_->dropUdpTotal() >= 1);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void TestConnectionManager::testSocksUdpUnavailableWithoutTcpStops()
+{
+    // A manually chosen UDP or a UDP-only imported profile: a clear error, no direct connection.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    attemptStrategyFactory_->setAutomaticMode(false);
+    attemptStrategyFactory_->setHasTcpAttemptAfterUdp(false);
+    connectionFactory_->setPrepareBehavior(FakeConnection::PrepareBehavior::EmitPrepareFailed);
+    connectionFactory_->setPrepareFailure(ConnectError::kSocksUdpUnavailable);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kSocksUdpUnavailable);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QCOMPARE(attemptStrategyFactory_->dropUdpTotal(), 0);
+}
+
+void TestConnectionManager::testSocksUdpNoResponseMovesOnToTcp()
+{
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    attemptStrategyFactory_->setAutomaticMode(true);
+    attemptStrategyFactory_->setHasTcpAttemptAfterUdp(true);
+    QSignalSpy reconnectingSpy(cm_, &ConnectionManager::reconnecting);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    FakeConnection *conn = connectionFactory_->lastCreated();
+    QVERIFY(conn != nullptr);
+    QTRY_VERIFY(conn->startConnectCount() > 0);
+
+    conn->driveError(ConnectError::kSocksUdpNoResponse);
+
+    QTRY_VERIFY(reconnectingSpy.count() >= 1);
+    QCOMPARE(attemptStrategyFactory_->dropUdpTotal(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void TestConnectionManager::testSocksUdpNoResponseWithoutTcpStops()
+{
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    attemptStrategyFactory_->setAutomaticMode(false);
+    attemptStrategyFactory_->setHasTcpAttemptAfterUdp(false);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    FakeConnection *conn = connectionFactory_->lastCreated();
+    QVERIFY(conn != nullptr);
+    QTRY_VERIFY(conn->startConnectCount() > 0);
+
+    conn->driveError(ConnectError::kSocksUdpNoResponse);
+
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kSocksUdpNoResponse);
+}
+
 void TestConnectionManager::testErrorQueuedBeforeSleepIgnoredInSleeping()
 {
     platformPolicy_->setNeedsSleepEventAwareDisconnect(true);
@@ -3096,6 +3234,17 @@ void TestConnectionManager::testClassifyPrepareErrorMatrix()
     QCOMPARE(classifyPrepareError(ConnectError::kProxyUnreachable, true), PrepareErrorRouting::HardStop);
     QCOMPARE(classifyPrepareError(ConnectError::kProxyHandshakeFailed, true), PrepareErrorRouting::HardStop);
     QCOMPARE(classifyPrepareError(ConnectError::kProxyHandshakeFailed, false), PrepareErrorRouting::HardStop);
+    // OpenVPN UDP through SOCKS5: move on in automatic mode or when a TCP attempt follows (an imported
+    // profile's TCP remote); stop for a manual UDP choice or a UDP-only profile.
+    for (ConnectError err : {ConnectError::kSocksUdpUnavailable, ConnectError::kSocksUdpNoResponse}) {
+        QCOMPARE(classifyPrepareError(err, true), PrepareErrorRouting::Failover);
+        QCOMPARE(classifyPrepareError(err, true, true), PrepareErrorRouting::Failover);
+        QCOMPARE(classifyPrepareError(err, false, true), PrepareErrorRouting::Failover);
+        QCOMPARE(classifyPrepareError(err, false, false), PrepareErrorRouting::HardStop);
+    }
+    // The TCP fallback flag changes nothing for other errors.
+    QCOMPARE(classifyPrepareError(ConnectError::kProxyUnreachable, false, true), PrepareErrorRouting::HardStop);
+    QCOMPARE(classifyPrepareError(ConnectError::kProxyHandshakeFailed, true, true), PrepareErrorRouting::HardStop);
 }
 
 void TestConnectionManager::testContinueWithPasswordForwards()

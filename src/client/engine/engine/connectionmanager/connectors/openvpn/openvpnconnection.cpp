@@ -8,6 +8,7 @@
 
 #include "makeovpnfile.h"
 #include "proxycredentialprompt.h"
+#include "engine/proxy/proxycarriage.h"
 #include "types/enums.h"
 #include "types/global_consts.h"
 #include "utils/crashhandler.h"
@@ -167,11 +168,18 @@ void OpenVPNConnection::prepareImpl()
 
 bool OpenVPNConnection::isProxyForwarded() const
 {
-    if (sessionParams_.isEmergencyConnect || descr_.protocol != types::Protocol::OPENVPN_TCP) {
+    if (sessionParams_.isEmergencyConnect) {
         return false;
     }
-    const PROXY_OPTION option = sessionParams_.proxySettings.option();
-    return option == PROXY_OPTION_HTTP || option == PROXY_OPTION_SOCKS;
+    // OpenVPN TCP through HTTP or SOCKS5; OpenVPN UDP through SOCKS5 when that is enabled for this
+    // request (the same decision ConnectionManager's gate and the attempt walk use).
+    return proxy_carriage::canCarry(sessionParams_.proxySettings.option(), descr_.protocol, sessionParams_.isSocksUdpEnabled,
+                                    proxy_carriage::isIpv4Address(sessionParams_.proxySettings.address()));
+}
+
+bool OpenVPNConnection::isSocksUdpForwarded() const
+{
+    return isProxyForwarded() && descr_.protocol == types::Protocol::OPENVPN_UDP;
 }
 
 bool OpenVPNConnection::isLoopbackProxy() const
@@ -195,9 +203,11 @@ void OpenVPNConnection::finishPrepare()
                            << (isSocks ? "and the SOCKS5 handshake" : "");
 
     if (isSocks) {
-        // The same single method (and credentials) OpenVPN will use; see socks5handshake.h.
+        // The same single method (and credentials) OpenVPN will use; see socks5handshake.h. For OpenVPN
+        // UDP also a UDP association, whose relay must be usable the way OpenVPN requires.
         socksHandshake_ = std::make_unique<socks5::Handshake>(sessionParams_.proxySettings.getUsername().toStdString(),
-                                                              sessionParams_.proxySettings.getPassword().toStdString());
+                                                              sessionParams_.proxySettings.getPassword().toStdString(),
+                                                              isSocksUdpForwarded());
     }
 
     QTcpSocket *socket = new QTcpSocket(this);
@@ -248,7 +258,22 @@ void OpenVPNConnection::onSocksProbeData(QTcpSocket *socket)
     }
     const socks5::Outcome outcome = socksHandshake_->outcome();
     if (outcome == socks5::Outcome::kOk) {
+        if (isSocksUdpForwarded()) {
+            const socks5::UdpRelay relay = socksHandshake_->udpRelay();
+            // OpenVPN asks for its own association (its relay port may differ) and logs
+            // "SOCKS proxy wants us to send UDP to <addr>".
+            qCInfo(LOG_CONNECTION) << "The SOCKS5 proxy offers a UDP relay at"
+                                   << QHostAddress(relay.ipv4).toString() + ":" + QString::number(relay.port);
+            // TODO(fork, phase 3 firewall permit): under the Always On firewall, OpenVPN's UDP packets to
+            // the relay (the proxy machine's own address, often a NIC address, not 127.0.0.1) need a
+            // permit: windscribeopenvpn.exe only, outbound UDP IPv4, loopback-flagged
+            // (FWP_CONDITION_FLAG_IS_LOOPBACK), ALE_AUTH_CONNECT_V4, only during a SOCKS UDP session,
+            // removed with it. Not implemented until the VM trace (relay address, pktmon, WFP drops)
+            // shows exactly what is blocked; see docs/fork-handoff.md.
+        }
         onProxyProbeFinished(ConnectError::kNoError, QString());
+    } else if (outcome == socks5::Outcome::kUdpRefused || outcome == socks5::Outcome::kUdpRelayUnusable) {
+        onProxyProbeFinished(ConnectError::kSocksUdpUnavailable, QString::fromLatin1(socks5::toString(outcome)));
     } else {
         onProxyProbeFinished(ConnectError::kProxyHandshakeFailed, QString::fromLatin1(socks5::toString(outcome)));
     }
@@ -280,6 +305,10 @@ void OpenVPNConnection::onProxyProbeFinished(ConnectError err, const QString &re
         qCWarning(LOG_CONNECTION) << "The proxy at" << sessionParams_.proxySettings.address() << "port"
                                   << sessionParams_.proxySettings.getPort() << "refused the SOCKS5 handshake:" << reason;
         emit prepareFailed(ConnectError::kProxyHandshakeFailed);
+    } else if (err == ConnectError::kSocksUdpUnavailable) {
+        qCWarning(LOG_CONNECTION) << "The SOCKS5 proxy at" << sessionParams_.proxySettings.address() << "port"
+                                  << sessionParams_.proxySettings.getPort() << "cannot carry OpenVPN UDP:" << reason;
+        emit prepareFailed(ConnectError::kSocksUdpUnavailable);
     } else {
         qCWarning(LOG_CONNECTION) << "The proxy at" << sessionParams_.proxySettings.address() << "port"
                                   << sessionParams_.proxySettings.getPort() << "is not reachable:" << reason;
@@ -438,9 +467,9 @@ bool OpenVPNConnection::runOpenVPN()
     // asks for it over the management interface), otherwise no authentication.
     bool socksAuth = false;
 
-    // OpenVPN will only allow use of the proxy settings if the protocol is TCP.  Only send them to the helper
-    // if they can be used, to avoid it inadvertently applying them to an unsupported protocol.
-    // Imported (custom) configs use the proxy too; the emergency session never does.
+    // OpenVPN uses an HTTP proxy for TCP only, a SOCKS5 proxy for TCP and UDP. Only send the proxy to the
+    // helper when this attempt goes through it (isProxyForwarded: OpenVPN UDP only through SOCKS5 and
+    // only when enabled). Imported (custom) configs use the proxy too; the emergency session never does.
     if (isProxyForwarded()) {
         if (sessionParams_.proxySettings.option() == PROXY_OPTION_HTTP) {
             httpProxy = sessionParams_.proxySettings.address();
@@ -1013,6 +1042,15 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
             else if (serverReply.contains("Initialization Sequence Completed With Errors", Qt::CaseInsensitive))
             {
                 emit error(ConnectError::kTransientTunnelFailure);
+            }
+            else if (isSocksUdpForwarded() && getCurrentState() != STATUS_CONNECTED &&
+                     (serverReply.contains("TLS key negotiation failed to occur", Qt::CaseInsensitive) ||
+                      serverReply.contains("TLS handshake failed", Qt::CaseInsensitive)))
+            {
+                // OpenVPN UDP through the SOCKS5 relay got no answer from the server: the relay (or the
+                // proxy's upstream) does not carry UDP. ConnectionManager moves on to OpenVPN TCP.
+                qCWarning(LOG_CONNECTION) << "No answer from the server through the SOCKS5 proxy over UDP";
+                emit error(ConnectError::kSocksUdpNoResponse);
             }
 #if defined (Q_OS_MACOS)
             else if (serverReply.contains("Opened") && serverReply.contains("device"))

@@ -262,6 +262,11 @@ private:
     void clearCachedConfigIfExhausted(bool isCachedConfigFailure);
     void startFailoverReconnect();
     void failWithError(ConnectError err);
+    // OpenVPN UDP through a SOCKS5 proxy failed (kSocksUdpUnavailable before dialing, kSocksUdpNoResponse
+    // after): move on to OpenVPN TCP through the same proxy when the walk has it, else stop with the
+    // error. Returns false for any other error.
+    bool handleSocksUdpFailure(ConnectError err, bool isRuntime);
+    bool isSocksUdpAttempt() const;
 
     void disconnect();
 };

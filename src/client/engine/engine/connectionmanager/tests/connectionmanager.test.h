@@ -178,6 +178,13 @@ private slots:
     void testProxyWithNonTcpProtocolRefusesDirectConnection();
     void testProxyWithEmergencyConnectIsExempt();
     void testInvalidProxySettingsRefuseBeforeAnyConnector();
+    void testUdpThroughSocksNeedsTheFlag();
+    void testUdpThroughHttpProxyIsRefused();
+    void testSocksUdpUnavailableMovesOnToTcp_data();
+    void testSocksUdpUnavailableMovesOnToTcp();
+    void testSocksUdpUnavailableWithoutTcpStops();
+    void testSocksUdpNoResponseMovesOnToTcp();
+    void testSocksUdpNoResponseWithoutTcpStops();
     void testErrorQueuedBeforeSleepIgnoredInSleeping();
     void testErrorAfterBlockingDisconnectIgnored();
     void testClassifyPrepareErrorMatrix();

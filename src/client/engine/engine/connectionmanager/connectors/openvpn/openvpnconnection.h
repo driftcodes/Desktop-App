@@ -85,16 +85,20 @@ private:
     bool runOpenVPN();
     ConnectError launchFailureError() const;
 
-    // Whether this attempt is dialed through the user's HTTP/SOCKS proxy: OpenVPN TCP only, never for
-    // the emergency session. Imported (custom) configs are included.
+    // Whether this attempt is dialed through the user's HTTP/SOCKS proxy: OpenVPN TCP, or OpenVPN UDP
+    // through SOCKS5 when enabled (proxy_carriage::canCarry); never for the emergency session.
+    // Imported (custom) configs are included.
     bool isProxyForwarded() const;
+    // OpenVPN UDP through the SOCKS5 proxy (isProxyForwarded() for a UDP attempt).
+    bool isSocksUdpForwarded() const;
     bool isLoopbackProxy() const;
     // Final prepare step: when the proxy will be used, confirm it accepts a TCP connection before
     // OpenVPN is launched, so an unavailable proxy is reported instead of hanging in reconnect. A
     // SOCKS5 proxy must also complete the handshake OpenVPN will use (its one method, and the
     // username/password when set); the probe connection is closed before OpenVPN starts.
     void finishPrepare();
-    // err: kNoError when the proxy can be used, else kProxyUnreachable or kProxyHandshakeFailed.
+    // err: kNoError when the proxy can be used, else kProxyUnreachable, kProxyHandshakeFailed or
+    // kSocksUdpUnavailable (UDP attempt: UDP ASSOCIATE refused or the relay unusable).
     void onProxyProbeFinished(ConnectError err, const QString &reason);
     void onSocksProbeData(QTcpSocket *socket);
     void closeProxyProbe();

@@ -39,6 +39,7 @@ const QString WS_LOG_CTRLD = WS_PREFIX + "log-ctrld";
 const QString WS_LOG_PINGS = WS_PREFIX + "log-pings";
 const QString WS_LOG_SPLITTUNNELEXTENSION = WS_PREFIX + "log-splittunnelextension";
 const QString WS_NO_PINGS = WS_PREFIX + "no-pings";
+const QString WS_OPENVPN_UDP_OVER_SOCKS = WS_PREFIX + "openvpn-udp-over-socks";
 // The Windows helper parses this flag itself (see log/debug_trace.cpp); keep the two in sync.
 const QString WS_DEBUG_TRACE = WS_PREFIX + "debug-trace";
 
@@ -214,6 +215,15 @@ bool ExtraConfig::getSuppressApiToken()
 bool ExtraConfig::getNoPings()
 {
     return getFlag(WS_NO_PINGS);
+}
+
+bool ExtraConfig::isOpenVpnUdpOverSocksEnabled()
+{
+#if defined(Q_OS_WIN)
+    return getFlag(WS_OPENVPN_UDP_OVER_SOCKS);
+#else
+    return false;
+#endif
 }
 
 bool ExtraConfig::getDebugTrace()

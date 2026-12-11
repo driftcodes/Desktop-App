@@ -355,6 +355,13 @@ public:
     bool hasProtocolChanged() override { return hasProtocolChanged_; }
     bool shouldWaitForNetwork() const override { return waitForNetwork_; }
     bool shouldRetryOnAttemptFailure() const override { return retryOnAttemptFailure_; }
+    bool hasTcpAttemptAfterUdp() const override { return hasTcpAttemptAfterUdp_; }
+    void dropRemainingUdpAttempts() override
+    {
+        if (dropUdpTotal_) {
+            (*dropUdpTotal_)++;
+        }
+    }
 
     void setCurrentConnectionSettings(const CurrentConnectionDescr &descr) { currentConnectionDescr_ = descr; }
     void setFailed(bool failed) { isFailed_ = failed; }
@@ -364,6 +371,8 @@ public:
     void setAutoResolveHostnames(bool value) { autoResolveHostnames_ = value; }
     void setWaitForNetwork(bool value) { waitForNetwork_ = value; }
     void setRetryOnAttemptFailure(bool value) { retryOnAttemptFailure_ = value; }
+    void setHasTcpAttemptAfterUdp(bool value) { hasTcpAttemptAfterUdp_ = value; }
+    void setDropUdpTotal(int *total) { dropUdpTotal_ = total; }
     void driveProtocolStatusChanged() { emit protocolStatusChanged({}, isAutomaticMode_); }
     // Bounded so a budget-accounting regression fails assertions instead of hanging the suite.
     void exhaustCachedConfigBudget()
@@ -384,6 +393,8 @@ private:
     bool autoResolveHostnames_ = true;
     bool waitForNetwork_ = true;
     bool retryOnAttemptFailure_ = false;
+    bool hasTcpAttemptAfterUdp_ = false;
+    int *dropUdpTotal_ = nullptr;
     int resetCount_ = 0;
     int putFailedConnectionCount_ = 0;
 };
@@ -398,7 +409,8 @@ public:
                                          const QString & /*preferredNodeHostname*/,
                                          bool /*isFirewallAlwaysOnPlusEnabled*/,
                                          bool hasUsableCachedWgConfig,
-                                         bool /*isLockdownMode*/) override
+                                         bool /*isLockdownMode*/,
+                                         bool isSocksUdpEnabled) override
     {
         // Preserve the caller-configured strategy across CM's repeated recreateAttemptStrategy()
         // calls (clickConnect + every failover recreates one). Tests seed template_ and read back the
@@ -412,6 +424,9 @@ public:
         lastCreated_->setAutoResolveHostnames(autoResolveHostnames_);
         lastCreated_->setWaitForNetwork(waitForNetwork_);
         lastCreated_->setRetryOnAttemptFailure(retryOnAttemptFailure_);
+        lastCreated_->setHasTcpAttemptAfterUdp(hasTcpAttemptAfterUdp_);
+        lastCreated_->setDropUdpTotal(&dropUdpTotal_);
+        lastSocksUdpEnabled_ = isSocksUdpEnabled;
         // Mirror the production factory: the fresh strategy receives the availability snapshot.
         lastCreated_->setCachedConfigAvailability(hasUsableCachedWgConfig);
         return lastCreated_;
@@ -428,9 +443,16 @@ public:
     void setAutoResolveHostnames(bool value) { autoResolveHostnames_ = value; }
     void setWaitForNetwork(bool value) { waitForNetwork_ = value; }
     void setRetryOnAttemptFailure(bool value) { retryOnAttemptFailure_ = value; }
+    void setHasTcpAttemptAfterUdp(bool value) { hasTcpAttemptAfterUdp_ = value; }
+    // Across every strategy handed out (CM recreates them).
+    int dropUdpTotal() const { return dropUdpTotal_; }
+    bool lastSocksUdpEnabled() const { return lastSocksUdpEnabled_; }
 
 private:
     QPointer<FakeConnectionAttemptStrategy> lastCreated_;
+    bool hasTcpAttemptAfterUdp_ = false;
+    int dropUdpTotal_ = 0;
+    bool lastSocksUdpEnabled_ = false;
     CurrentConnectionDescr templateDescr_;
     bool isAutomaticMode_ = false;
     bool isCustomConfig_ = false;

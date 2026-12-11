@@ -12,5 +12,6 @@ public:
                                          const QString &preferredNodeHostname,
                                          bool isFirewallAlwaysOnPlusEnabled,
                                          bool hasUsableCachedWgConfig,
-                                         bool isLockdownMode) override;
+                                         bool isLockdownMode,
+                                         bool isSocksUdpEnabled = false) override;
 };

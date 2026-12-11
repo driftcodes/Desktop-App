@@ -94,6 +94,13 @@ public:
     // config has no alternatives to fail over to.
     virtual bool surfacesTunnelTestFailure() const { return false; }
 
+    // OpenVPN UDP through a SOCKS5 proxy failed in a way that is the proxy's, not the node's
+    // (kSocksUdpUnavailable, kSocksUdpNoResponse): whether an OpenVPN TCP attempt follows the current
+    // (UDP) one, and dropping the remaining UDP attempts so that the next attempt is that TCP one,
+    // through the same proxy. Strategies without such a walk (manual mode) have no TCP to go to.
+    virtual bool hasTcpAttemptAfterUdp() const { return false; }
+    virtual void dropRemainingUdpAttempts() {}
+
     // Records the failed attempt and decides whether the caller should try the next attempt or give
     // up. An exhausted walk restarts from the top (with a fresh cached-config budget) instead of
     // giving up when a connection succeeded this session; the caller owns that session fact.

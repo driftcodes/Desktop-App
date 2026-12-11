@@ -3673,6 +3673,12 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
         msg = tr("The proxy at %1:%2 answered, but refused the SOCKS5 handshake or the username and password, so Windscribe did not connect."
                  " Check that this port is a SOCKS5 port (not an HTTP one) and that the credentials are right.")
                   .arg(proxy.address()).arg(proxy.getPort());
+    } else if (connectState.connectError == ConnectError::kSocksUdpUnavailable) {
+        msg = tr("The SOCKS5 proxy does not offer a usable UDP relay, so OpenVPN UDP cannot go through it, and Windscribe did not connect."
+                 " Choose OpenVPN TCP (for a custom config, one with a TCP remote).");
+    } else if (connectState.connectError == ConnectError::kSocksUdpNoResponse) {
+        msg = tr("The VPN server did not answer through the SOCKS5 proxy over UDP (the proxy, or the server it forwards to, may not carry UDP),"
+                 " so Windscribe did not connect. Choose OpenVPN TCP (for a custom config, one with a TCP remote).");
     } else if (connectState.connectError == ConnectError::kSplitTunnelingFailed) {
         msg = tr("Split tunneling could not be started, so Windscribe disconnected: your proxy app (such as Throne) relies on its"
                  " exclusion to reach its server. Your split tunneling settings are kept; try connecting again.");

@@ -3,6 +3,7 @@
 #include "autoconnectionattemptstrategy.h"
 #include "customconfigconnectionattemptstrategy.h"
 #include "engine/connectionmanager/connectors/iconnectionplatformpolicy.h"
+#include "engine/proxy/proxycarriage.h"
 #include "manualconnectionattemptstrategy.h"
 
 IConnectionAttemptStrategy *ConnectionAttemptStrategyFactory::createStrategy(QSharedPointer<locationsmodel::BaseLocationInfo> bli,
@@ -12,15 +13,20 @@ IConnectionAttemptStrategy *ConnectionAttemptStrategyFactory::createStrategy(QSh
                                                                 const QString &preferredNodeHostname,
                                                                 bool isFirewallAlwaysOnPlusEnabled,
                                                                 bool hasUsableCachedWgConfig,
-                                                                bool isLockdownMode)
+                                                                bool isLockdownMode,
+                                                                bool isSocksUdpEnabled)
 {
+    // What the proxy can carry besides OpenVPN TCP: OpenVPN UDP through SOCKS5, when enabled.
+    const bool proxyCarriesUdp = proxySettings.isProxyEnabled() &&
+                                 proxy_carriage::carriesUdp(proxySettings.option(), proxySettings.address(), isSocksUdpEnabled);
     IConnectionAttemptStrategy *strategy = nullptr;
     if (bli->locationId().isCustomConfigsLocation()) {
-        strategy = new CustomConfigConnectionAttemptStrategy(bli, proxySettings.isProxyEnabled());
+        strategy = new CustomConfigConnectionAttemptStrategy(bli, proxySettings.isProxyEnabled(), proxyCarriesUdp);
     } else if (connectionSettings.isAutomatic()) {
         // Under Always On+ we can only attempt WireGuard from a usable cached config; otherwise skip it.
         const bool skipWireguardProtocol = isFirewallAlwaysOnPlusEnabled && !hasUsableCachedWgConfig;
-        strategy = new AutoConnectionAttemptStrategy(bli, portMap, proxySettings.isProxyEnabled(), isLockdownMode, skipWireguardProtocol, preferredNodeHostname);
+        strategy = new AutoConnectionAttemptStrategy(bli, portMap, proxySettings.isProxyEnabled(), isLockdownMode, skipWireguardProtocol,
+                                                     preferredNodeHostname, proxyCarriesUdp);
     } else {
         // Manual mode is not a fallback chain: substitute WG (->IKEv2/OpenVPN UDP) only when it can't
         // be attempted at all (no usable cached config under Always On+); otherwise attempt WG as-is.

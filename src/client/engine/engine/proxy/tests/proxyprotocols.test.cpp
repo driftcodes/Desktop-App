@@ -2,7 +2,8 @@
 //   - the SOCKS5 handshake the engine runs before OpenVPN starts (engine/proxy/socks5handshake.h)
 //   - the answers to OpenVPN's proxy credential prompts
 //     (engine/connectionmanager/connectors/openvpn/proxycredentialprompt.h)
-// No external test framework (QtCore only for QString); returns the number of failed checks.
+//   - which proxy carries which protocol, and the move from OpenVPN UDP to TCP (engine/proxy/proxycarriage.h)
+// No external test framework (QtCore/QtNetwork for QString/QHostAddress); returns the number of failed checks.
 // Portable: runs on Linux too (see docs/fork-handoff.md, section 7).
 
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "engine/connectionmanager/connectors/openvpn/proxycredentialprompt.h"
+#include "engine/proxy/proxycarriage.h"
 #include "engine/proxy/socks5handshake.h"
 
 namespace
@@ -149,6 +151,163 @@ void testHandshakeFailures()
     }
 }
 
+// ---- SOCKS5 UDP ASSOCIATE (OpenVPN UDP through the proxy) ----------------------------------------
+
+void testUdpAssociateRequest()
+{
+    VERIFY(socks5::udpAssociateRequest() == bytes({0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}));
+}
+
+void testUdpAssociateReply()
+{
+    socks5::UdpRelay relay;
+    // a valid IPv4 relay (the proxy machine's own address, as Throne answers)
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00, 0x01, 192, 168, 31, 155, 0x1F, 0x90}), &relay) == Outcome::kOk);
+    VERIFY(relay.ipv4 == ((192u << 24) | (168u << 16) | (31u << 8) | 155u));
+    VERIFY(relay.port == 8080);
+    // partial replies wait for more
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00})) == Outcome::kPending);
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00, 0x01, 127, 0, 0})) == Outcome::kPending);
+    // refused (REP != 0): "command not supported", "not allowed by ruleset"
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})) == Outcome::kUdpRefused);
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x02, 0x00, 0x01, 1, 2, 3, 4, 0, 53})) == Outcome::kUdpRefused);
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x04, 0x00, 0x00, 0x01, 1, 2, 3, 4, 0, 53})) == Outcome::kUdpRefused);
+    // relays OpenVPN cannot use: 0.0.0.0, port 0, IPv6, a host name
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x1F, 0x90})) == Outcome::kUdpRelayUnusable);
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})) == Outcome::kUdpRelayUnusable);
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1F, 0x90})) ==
+           Outcome::kUdpRelayUnusable);
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00, 0x03, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1F, 0x90})) ==
+           Outcome::kUdpRelayUnusable);
+    VERIFY(socks5::parseUdpAssociateReply(bytes({0x05, 0x00, 0x00, 0x09, 0, 0})) == Outcome::kUdpRefused);   // unknown ATYP
+}
+
+void testHandshakeWithUdpProbe()
+{
+    {
+        socks5::Handshake h("", "", true);
+        VERIFY(h.start() == bytes({0x05, 0x01, 0x00}));
+        // method accepted: the UDP association is asked for next
+        VERIFY(h.onReceived(bytes({0x05, 0x00})) == socks5::udpAssociateRequest());
+        VERIFY(!h.isDone());
+        VERIFY(h.onReceived(bytes({0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1})).empty());
+        VERIFY(!h.isDone());
+        h.onReceived(bytes({0x04, 0x38}));
+        VERIFY(h.outcome() == Outcome::kOk);
+        VERIFY(h.udpRelay().port == 1080);
+    }
+    {
+        // with credentials: greeting, RFC 1929, then UDP ASSOCIATE
+        socks5::Handshake h("u", "p", true);
+        h.start();
+        VERIFY(h.onReceived(bytes({0x05, 0x02})) == bytes({0x01, 0x01, 'u', 0x01, 'p'}));
+        VERIFY(h.onReceived(bytes({0x01, 0x00})) == socks5::udpAssociateRequest());
+        h.onReceived(bytes({0x05, 0x00, 0x00, 0x01, 10, 0, 0, 1, 0x30, 0x39}));
+        VERIFY(h.outcome() == Outcome::kOk);
+    }
+    {
+        socks5::Handshake h("", "", true);
+        h.start();
+        h.onReceived(bytes({0x05, 0x00}));
+        h.onReceived(bytes({0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0}));
+        VERIFY(h.outcome() == Outcome::kUdpRefused);
+    }
+    {
+        socks5::Handshake h("", "", true);
+        h.start();
+        h.onReceived(bytes({0x05, 0x00}));
+        h.onReceived(bytes({0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x1F, 0x90}));
+        VERIFY(h.outcome() == Outcome::kUdpRelayUnusable);
+    }
+    {
+        // a failed login never reaches the UDP step
+        socks5::Handshake h("u", "p", true);
+        h.start();
+        h.onReceived(bytes({0x05, 0x02}));
+        VERIFY(h.onReceived(bytes({0x01, 0x01})).empty());
+        VERIFY(h.outcome() == Outcome::kAuthFailed);
+    }
+    {
+        // without the UDP probe (TCP attempts) the handshake ends after the method step
+        socks5::Handshake h("", "", false);
+        h.start();
+        VERIFY(h.onReceived(bytes({0x05, 0x00})).empty());
+        VERIFY(h.outcome() == Outcome::kOk);
+    }
+}
+
+// ---- Which proxy carries which protocol ---------------------------------------------------------
+
+void testCanCarry()
+{
+    using proxy_carriage::canCarry;
+    using P = types::Protocol;
+    const P tcp(P::OPENVPN_TCP), udp(P::OPENVPN_UDP);
+    for (bool flag : {false, true}) {
+        VERIFY(canCarry(PROXY_OPTION_HTTP, tcp, flag, true));
+        VERIFY(canCarry(PROXY_OPTION_SOCKS, tcp, flag, true));
+        VERIFY(canCarry(PROXY_OPTION_SOCKS, tcp, flag, false));       // TCP over an IPv6 proxy is fine
+        VERIFY(!canCarry(PROXY_OPTION_HTTP, udp, flag, true));        // HTTP proxies are TCP only
+        VERIFY(!canCarry(PROXY_OPTION_NONE, tcp, flag, true));
+        VERIFY(!canCarry(PROXY_OPTION_AUTODETECT, tcp, flag, true));
+        for (P other : {P(P::WIREGUARD), P(P::IKEV2), P(P::STUNNEL), P(P::WSTUNNEL)}) {
+            VERIFY(!canCarry(PROXY_OPTION_SOCKS, other, flag, true));
+            VERIFY(!canCarry(PROXY_OPTION_HTTP, other, flag, true));
+        }
+    }
+    VERIFY(canCarry(PROXY_OPTION_SOCKS, udp, true, true));
+    VERIFY(!canCarry(PROXY_OPTION_SOCKS, udp, false, true));          // off by default
+    VERIFY(!canCarry(PROXY_OPTION_SOCKS, udp, true, false));          // IPv4 relays only
+}
+
+void testCarriesUdpAndWalk()
+{
+    using proxy_carriage::carriesUdp;
+    using proxy_carriage::keepsInWalk;
+    using P = types::Protocol;
+    VERIFY(carriesUdp(PROXY_OPTION_SOCKS, "127.0.0.1", true));
+    VERIFY(carriesUdp(PROXY_OPTION_SOCKS, "192.168.1.20", true));
+    VERIFY(!carriesUdp(PROXY_OPTION_SOCKS, "::1", true));
+    VERIFY(!carriesUdp(PROXY_OPTION_SOCKS, "not-an-ip", true));
+    VERIFY(!carriesUdp(PROXY_OPTION_SOCKS, "127.0.0.1", false));
+    VERIFY(!carriesUdp(PROXY_OPTION_HTTP, "127.0.0.1", true));
+
+    for (P p : {P(P::WIREGUARD), P(P::IKEV2), P(P::OPENVPN_UDP), P(P::OPENVPN_TCP), P(P::STUNNEL)}) {
+        VERIFY(keepsInWalk(false, false, p));   // no proxy: everything
+    }
+    VERIFY(keepsInWalk(true, false, P(P::OPENVPN_TCP)));
+    VERIFY(!keepsInWalk(true, false, P(P::OPENVPN_UDP)));
+    VERIFY(keepsInWalk(true, true, P(P::OPENVPN_UDP)));
+    VERIFY(!keepsInWalk(true, true, P(P::WIREGUARD)));
+    VERIFY(!keepsInWalk(true, true, P(P::STUNNEL)));
+}
+
+void testUdpToTcpPositions()
+{
+    using proxy_carriage::hasTcpAfter;
+    using proxy_carriage::positionBeforeNextTcp;
+    using P = types::Protocol;
+    const P u(P::OPENVPN_UDP), t(P::OPENVPN_TCP);
+    const std::vector<P> walk = {u, u, t, t};
+    VERIFY(hasTcpAfter(walk, 0));
+    VERIFY(hasTcpAfter(walk, 1));
+    VERIFY(hasTcpAfter(walk, 2));
+    VERIFY(!hasTcpAfter(walk, 3));
+    VERIFY(positionBeforeNextTcp(walk, 0) == 1);   // advancing once reaches index 2 (TCP), the second UDP skipped
+    VERIFY(positionBeforeNextTcp(walk, 1) == 1);
+    VERIFY(positionBeforeNextTcp(walk, 3) == 3);
+    const std::vector<P> udpOnly = {u, u};
+    VERIFY(!hasTcpAfter(udpOnly, 0));
+    VERIFY(positionBeforeNextTcp(udpOnly, 0) == 0);
+    const std::vector<P> tcpFirst = {t, t, u, u};
+    VERIFY(!hasTcpAfter(tcpFirst, 2));
+
+    VERIFY(proxy_carriage::isSocksUdpFailure(ConnectError::kSocksUdpUnavailable));
+    VERIFY(proxy_carriage::isSocksUdpFailure(ConnectError::kSocksUdpNoResponse));
+    VERIFY(!proxy_carriage::isSocksUdpFailure(ConnectError::kProxyUnreachable));
+    VERIFY(!proxy_carriage::isSocksUdpFailure(ConnectError::kProxyHandshakeFailed));
+}
+
 // ---- OpenVPN proxy credential prompts -----------------------------------------------------------
 
 void testCredentialPrompts()
@@ -195,6 +354,12 @@ int main()
     testHandshakeFailures();
     testCredentialPrompts();
     testSanitize();
+    testUdpAssociateRequest();
+    testUdpAssociateReply();
+    testHandshakeWithUdpProbe();
+    testCanCarry();
+    testCarriesUdpAndWalk();
+    testUdpToTcpPositions();
 
     if (g_failures == 0) {
         printf("All proxy protocol tests passed.\n");

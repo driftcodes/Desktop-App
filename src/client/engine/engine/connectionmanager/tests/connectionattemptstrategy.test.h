@@ -20,6 +20,11 @@ private slots:
     void testAutoRetryReadsOverrideLive();
     void testAutoWalkTwoAttemptsPerProtocolInOrder();
     void testAutoProxyEnabledKeepsOnlyOpenVpnTcp();
+    void testAutoSocksUdpWalkKeepsUdpThenTcp();
+    void testAutoSocksUdpDropMovesToTcp();
+    void testCustomConfigUnderSocksUdpDropsToTcpRemotes();
+    void testCustomConfigUnderSocksUdpOnlyUdpRemote();
+    void testFactorySocksUdpWalk();
     void testAutoSkipWireguardProtocol();
     void testAutoLockdownSkipsIkev2();
     void testAutoHasProtocolChangedOnEvenAttemptsOnly();

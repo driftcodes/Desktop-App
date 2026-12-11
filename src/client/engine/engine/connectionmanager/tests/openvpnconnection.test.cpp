@@ -984,4 +984,59 @@ void TestOpenVPNConnection::testSocksCredentialPromptAnswered()
     QCOMPARE(OpenVPNConnection::sanitizeString("a\"b"), proxy_credential_prompt::sanitize("a\"b"));
 }
 
+void TestOpenVPNConnection::testPrepareUdpWithSocksFlagOffDoesNotUseIt()
+{
+    // Off (the default): OpenVPN UDP is not forwarded through SOCKS5 (ConnectionManager refuses it first).
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, makeSocksSessionParams(9, "", ""));
+    QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+    conn.prepare(makeUdpDescr(), makeEnv());
+    QCOMPARE(preparedSpy.count(), 1);
+    QVERIFY(!conn.isProxyForwarded());
+}
+
+void TestOpenVPNConnection::testPrepareUdpWithSocksProbesUdpAssociate()
+{
+    // greeting (3 bytes) -> 05 00; UDP ASSOCIATE (10 bytes) -> success with an IPv4 relay
+    ScriptedSocksServer proxy({3, 13}, {QByteArray::fromHex("0500"), QByteArray::fromHex("05000001c0a81f9b1f90")});
+    QVERIFY(proxy.listen());
+    OpenVpnSessionParams params = makeSocksSessionParams(proxy.port(), "", "");
+    params.isSocksUdpEnabled = true;
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, params);
+    QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+    QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+
+    conn.prepare(makeUdpDescr(), makeEnv());
+
+    QVERIFY(preparedSpy.wait(5000));
+    QCOMPARE(failedSpy.count(), 0);
+    QVERIFY(conn.isProxyForwarded());
+    QCOMPARE(proxy.received(), QByteArray::fromHex("050100") + QByteArray::fromHex("05030001000000000000"));
+}
+
+void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefused_data()
+{
+    QTest::addColumn<QByteArray>("reply");
+    QTest::newRow("command not supported") << QByteArray::fromHex("05070001000000000000");
+    QTest::newRow("relay 0.0.0.0") << QByteArray::fromHex("05000001000000001f90");
+    QTest::newRow("IPv6 relay") << QByteArray::fromHex("0500000400000000000000000000000000000001" "1f90");
+}
+
+void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefused()
+{
+    QFETCH(QByteArray, reply);
+    ScriptedSocksServer proxy({3, 13}, {QByteArray::fromHex("0500"), reply});
+    QVERIFY(proxy.listen());
+    OpenVpnSessionParams params = makeSocksSessionParams(proxy.port(), "", "");
+    params.isSocksUdpEnabled = true;
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, params);
+    QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+    QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+
+    conn.prepare(makeUdpDescr(), makeEnv());
+
+    QVERIFY(failedSpy.wait(5000));
+    QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kSocksUdpUnavailable);
+    QCOMPARE(preparedSpy.count(), 0);
+}
+
 QTEST_MAIN(TestOpenVPNConnection)
