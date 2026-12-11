@@ -95,7 +95,8 @@ QString ProxySettings::curlAddress() const
     if (option_ == PROXY_OPTION_HTTP)
         return "http://" + address_ + ":" + QString::number(port_);
     else if (option_ == PROXY_OPTION_SOCKS)
-        return "socks5://" + address_ + ":" + QString::number(port_);
+        // socks5h: the proxy resolves the target name; curl must not look it up locally
+        return "socks5h://" + address_ + ":" + QString::number(port_);
     else
         return "";
 }

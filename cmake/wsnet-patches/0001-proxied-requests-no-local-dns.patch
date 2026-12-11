@@ -1,0 +1,473 @@
+diff --git a/src/httpnetworkmanager/curlnetworkmanager.cpp b/src/httpnetworkmanager/curlnetworkmanager.cpp
+index 6e95db5..c3db323 100644
+--- a/src/httpnetworkmanager/curlnetworkmanager.cpp
++++ b/src/httpnetworkmanager/curlnetworkmanager.cpp
+@@ -76,7 +76,8 @@ bool CurlNetworkManager::init()
+     return true;
+ }
+ 
+-void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs)
++void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs,
++                                        const proxy_policy::ProxySnapshot &proxy)
+ {
+     RequestInfo *requestInfo = new RequestInfo();
+     requestInfo->id = requestId;
+@@ -96,7 +97,7 @@ void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shar
+ 
+     if (requestInfo->curlEasyHandle)  {
+         std::lock_guard locker(mutex_);
+-        if (setupOptions(requestInfo, request, ips, timeoutMs)) {
++        if (setupOptions(requestInfo, request, ips, timeoutMs, proxy)) {
+             activeRequests_[requestId] = requestInfo;
+             condition_.notify_all();
+             curl_multi_wakeup(multiHandle_);
+@@ -116,14 +117,6 @@ void CurlNetworkManager::cancelRequest(std::uint64_t requestId)
+         it->second->isNeedRemoveFromMultiHandle = true;
+ }
+ 
+-void CurlNetworkManager::setProxySettings(const std::string &address, const std::string &username, const std::string &password)
+-{
+-    std::lock_guard locker(mutex_);
+-    proxySettings_.address = address;
+-    proxySettings_.username = username;
+-    proxySettings_.password = password;
+-}
+-
+ void CurlNetworkManager::setWhitelistSocketsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > callback)
+ {
+     std::lock_guard locker(mutexForWhiteListSockets_);
+@@ -325,7 +318,8 @@ int CurlNetworkManager::curlTrace(CURL *handle, curl_infotype type, char *data,
+     return 0;
+ }
+ 
+-bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs)
++bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs,
++                                      const proxy_policy::ProxySnapshot &proxy)
+ {
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_WRITEFUNCTION, writeDataCallback) != CURLE_OK) return false;
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_WRITEDATA, requestInfo) != CURLE_OK) return false;
+@@ -352,8 +346,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+ 
+     // timeout for the connect phase, this timeout only limits the connection phase, it has no impact once libcurl has connected
+     // I noticed that this time curl distributes equally between all IP addresses of the domain,
+-    // so we have to multiply 5000 ms by the number of IP addresses
+-    if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_CONNECTTIMEOUT_MS , 5000 * ips.size()) != CURLE_OK) return false;
++    // so we have to multiply 5000 ms by the number of IP addresses.
++    // A proxied request without a pinned IP connects to the proxy only: a fixed timeout, capped by the request's.
++    if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_CONNECTTIMEOUT_MS,
++                         static_cast<long>(proxy_policy::connectTimeoutMs(ips.size(), proxy.isProxied(), timeoutMs))) != CURLE_OK) return false;
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_TIMEOUT_MS , timeoutMs) != CURLE_OK) return false;
+ 
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_XFERINFOFUNCTION, progressCallback) != CURLE_OK) return false;
+@@ -392,9 +388,9 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     requestInfo->curlLists.push_back(list);
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_HTTPHEADER, list) != CURLE_OK) return false;
+ 
+-    if (!setupResolveHosts(requestInfo, request, ips)) return false;
++    if (!setupResolveHosts(requestInfo, request, ips, proxy)) return false;
+     if (!setupSslVerification(requestInfo, request)) return false;
+-    if (!setupProxy(requestInfo)) return false;
++    if (!setupProxy(requestInfo, proxy)) return false;
+ 
+     if (!request->echConfig().empty()) {
+         std::string tempStr = "ecl:" + request->echConfig();
+@@ -435,9 +431,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     return true;
+ }
+ 
+-bool CurlNetworkManager::setupResolveHosts(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips)
++bool CurlNetworkManager::setupResolveHosts(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips,
++                                           const proxy_policy::ProxySnapshot &proxy)
+ {
+-    if (!ips.empty()) {
++    if (proxy_policy::shouldPinResolve(ips.size())) {
+         std::uint16_t port = request->port();
+         if (port == 0) //  use 443 by default
+             port = 443;
+@@ -461,7 +458,8 @@ bool CurlNetworkManager::setupResolveHosts(RequestInfo *requestInfo, const std::
+         if (hosts == NULL) return false;
+         requestInfo->curlLists.push_back(hosts);
+         if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_RESOLVE, hosts) != CURLE_OK) return false;
+-    } else {
++    } else if (!proxy.isProxied()) {
++        // only a proxied request may come without IPs (the proxy resolves the name)
+         assert(false);
+     }
+     return true;
+@@ -482,28 +480,29 @@ bool CurlNetworkManager::setupSslVerification(RequestInfo *requestInfo, const st
+     return true;
+ }
+ 
+-bool CurlNetworkManager::setupProxy(RequestInfo *requestInfo)
++bool CurlNetworkManager::setupProxy(RequestInfo *requestInfo, const proxy_policy::ProxySnapshot &proxy)
+ {
+-    std::string proxyString;
+-
+-    if (proxySettings_.address.empty())
++    if (!proxy.isProxied())
+         return true;    //nothing todo
+ 
+-    proxyString = proxySettings_.address;
++    // remote-resolving form (socks5h): the proxy resolves the target name, curl never looks it up
++    if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXY, proxy.address.c_str()) != CURLE_OK)
++        return false;
+ 
+-    if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXY, proxyString.c_str()) != CURLE_OK)
++    // no host bypasses the proxy, whatever NO_PROXY/no_proxy the process inherited
++    if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_NOPROXY, "") != CURLE_OK)
+         return false;
+ 
+     // an https proxy handshake must also verify against the app-supplied bundle
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXY_CAINFO_BLOB, &caBundleBlob_) != CURLE_OK)
+         return false;
+ 
+-    if (!proxySettings_.username.empty())  {
+-        if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXYUSERNAME, proxySettings_.username.c_str()) != CURLE_OK)
++    if (!proxy.username.empty())  {
++        if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXYUSERNAME, proxy.username.c_str()) != CURLE_OK)
+             return false;
+     }
+-    if (!proxySettings_.password.empty()) {
+-        if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXYPASSWORD, proxySettings_.password.c_str()) != CURLE_OK)
++    if (!proxy.password.empty()) {
++        if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXYPASSWORD, proxy.password.c_str()) != CURLE_OK)
+             return false;
+     }
+     return true;
+diff --git a/src/httpnetworkmanager/curlnetworkmanager.h b/src/httpnetworkmanager/curlnetworkmanager.h
+index 534b8d6..aa40e37 100644
+--- a/src/httpnetworkmanager/curlnetworkmanager.h
++++ b/src/httpnetworkmanager/curlnetworkmanager.h
+@@ -10,6 +10,7 @@
+ #include "WSNetHttpNetworkManager.h"
+ #include "WSNetRequestError.h"
+ #include "utils/cancelablecallback.h"
++#include "proxypolicy.h"
+ 
+ namespace wsnet {
+ 
+@@ -27,11 +28,11 @@ public:
+     bool init();
+ 
+     // the calling party must take care that the requestId's are unique
+-    void executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs);
++    // proxy: the request's own proxy decision (see proxypolicy.h); an empty ips list is allowed only for a proxied request
++    void executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs,
++                        const proxy_policy::ProxySnapshot &proxy);
+     void cancelRequest(std::uint64_t requestId);
+ 
+-    void setProxySettings(const std::string &address, const std::string &username, const std::string &password);
+-
+     void setWhitelistSocketsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > callback);
+ 
+ private:
+@@ -51,13 +52,6 @@ private:
+     std::thread thread_;
+     std::atomic<bool> finish_;
+ 
+-    struct ProxySettings {
+-        std::string address;
+-        std::string username;
+-        std::string password;
+-    };
+-    ProxySettings proxySettings_;
+-
+     struct RequestInfo {
+         std::uint64_t id;
+         CurlNetworkManager *curlNetworkManager;
+@@ -99,10 +93,12 @@ private:
+     static int curlCloseSocketCallback(void *clientp, curl_socket_t curlfd);
+     static int curlTrace(CURL *handle, curl_infotype type, char *data, size_t size, void *clientp);
+ 
+-    bool setupOptions(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs);
+-    bool setupResolveHosts(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips);
++    bool setupOptions(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs,
++                      const proxy_policy::ProxySnapshot &proxy);
++    bool setupResolveHosts(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips,
++                           const proxy_policy::ProxySnapshot &proxy);
+     bool setupSslVerification(RequestInfo *requestInfo, const std::shared_ptr<WSNetHttpRequest> &request);
+-    bool setupProxy(RequestInfo *requestInfo);
++    bool setupProxy(RequestInfo *requestInfo, const proxy_policy::ProxySnapshot &proxy);
+ };
+ 
+ } // namespace wsnet
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+index 8696b0c..fabecb3 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+@@ -35,13 +35,25 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+         return;
+     }
+ 
+-    requestsMap_[curRequestId_] = RequestData { request, id, callbacks, std::chrono::steady_clock::now() };
++    // One proxy decision per request, taken now and carried to curl, so a proxy change while the
++    // request is in flight cannot mix "no lookup" with "no proxy".
++    const proxy_policy::ProxySnapshot proxy = proxy_;
++    if (proxy.isRefused()) {
++        g_logger->error("HttpNetworkManager: the proxy settings are not usable; refusing the request instead of connecting directly");
++        callbacks->callFinished(id, 0, RequestError::createProxyRefused(), std::string());
++        return;
++    }
++
++    requestsMap_[curRequestId_] = RequestData { request, id, callbacks, std::chrono::steady_clock::now(), {}, {}, proxy };
+ 
+     // skip DNS-resolution if the overrideIp is settled
+     if (!request->overrideIp().empty()) {
+         std::vector<std::string> ips;
+         ips.push_back(request->overrideIp());
+         onDnsResolvedImpl( DnsCacheResult { curRequestId_, true, ips, 0, RequestError::createCaresSuccess() });
++    } else if (!proxy_policy::shouldResolveLocally(proxy, false)) {
++        // proxied: no local lookup, the proxy resolves the name (HTTP CONNECT by name, socks5h)
++        onDnsResolvedImpl( DnsCacheResult { curRequestId_, true, {}, 0, RequestError::createCaresSuccess() });
+     } else {
+         DnsCacheResult result;
+         // take into account that a SNI domain can be specified
+@@ -60,7 +72,9 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+ 
+ void HttpNetworkManager_impl::setProxySettings(const std::string &address, const std::string &username, const std::string &password)
+ {
+-    curlNetworkManager_.setProxySettings(address, username, password);
++    proxy_ = proxy_policy::makeSnapshot(address, username, password);
++    if (proxy_.isRefused())
++        g_logger->error("HttpNetworkManager: unusable proxy settings; requests are refused until they are corrected");
+ }
+ 
+ void HttpNetworkManager_impl::setWhitelistIpsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback>> callback)
+@@ -113,7 +127,7 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+     if (request->second.request->isWhiteListIps())
+         whitelistIps(result.ips);
+ 
+-    curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs);
++    curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs, request->second.proxy);
+ }
+ 
+ void HttpNetworkManager_impl::onCurlFinishedCallback(std::uint64_t requestId, std::shared_ptr<WSNetRequestError> error)
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.h b/src/httpnetworkmanager/httpnetworkmanager_impl.h
+index 67ea691..d88ae09 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.h
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.h
+@@ -6,6 +6,7 @@
+ #include "WSNetDnsResolver.h"
+ #include "curlnetworkmanager.h"
+ #include "dnscache.h"
++#include "proxypolicy.h"
+ #include "utils/cancelablecallback.h"
+ 
+ namespace wsnet {
+@@ -47,8 +48,13 @@ private:
+         std::chrono::steady_clock::time_point startTime;
+         std::vector<std::string> ips;
+         std::string data;
++        // the proxy decision taken when the request started; used for DNS handling and by curl
++        proxy_policy::ProxySnapshot proxy;
+     };
+ 
++    // the proxy for requests started from now on (set on the io_context thread, like executeRequest)
++    proxy_policy::ProxySnapshot proxy_;
++
+     std::map<std::uint64_t, RequestData> requestsMap_;
+     std::uint64_t curRequestId_ = 0;
+ 
+diff --git a/src/httpnetworkmanager/proxypolicy.h b/src/httpnetworkmanager/proxypolicy.h
+new file mode 100644
+index 0000000..3e286f8
+--- /dev/null
++++ b/src/httpnetworkmanager/proxypolicy.h
+@@ -0,0 +1,167 @@
++#pragma once
++
++// Decisions for HTTP requests that go through a proxy (Windscribe desktop fork patch).
++//
++// A request assigned to a proxy is never resolved with local DNS: the proxy resolves the name
++// (HTTP CONNECT by hostname, SOCKS5 with remote resolution). The decision is taken once, when the
++// request starts, and carried with the request, so a proxy change while the request is in flight
++// cannot mix "no lookup" with "no proxy". A proxy that is set but unusable refuses the request
++// instead of letting it go direct.
++//
++// Pure: no curl, no asio, so it can be unit-tested on its own.
++
++#include <algorithm>
++#include <cctype>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace wsnet {
++namespace proxy_policy {
++
++enum class ProxyState {
++    kNone,      // no proxy: requests resolve locally and connect directly (upstream behaviour)
++    kUsable,    // "scheme://host:port": requests go through the proxy, no local lookup
++    kUnusable   // set but malformed: requests are refused, never sent direct
++};
++
++// Connect-phase timeout for a proxied request with no pinned IP (curl connects to one proxy).
++static constexpr std::uint32_t kProxiedConnectTimeoutMs = 5000;
++// Upstream: curl splits the connect timeout across the IPs of the name, 5 s each.
++static constexpr std::uint32_t kConnectTimeoutPerIpMs = 5000;
++
++namespace detail {
++
++inline std::string toLower(std::string s)
++{
++    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    return s;
++}
++
++inline bool isKnownScheme(const std::string &scheme)
++{
++    return scheme == "http" || scheme == "https" || scheme == "socks4" || scheme == "socks4a" ||
++           scheme == "socks5" || scheme == "socks5h";
++}
++
++inline bool isValidPort(const std::string &port)
++{
++    if (port.empty() || port.size() > 5)
++        return false;
++    for (char c : port) {
++        if (c < '0' || c > '9')
++            return false;
++    }
++    const long value = std::stol(port);
++    return value >= 1 && value <= 65535;
++}
++
++inline bool isValidHost(const std::string &host)
++{
++    if (host.empty())
++        return false;
++    if (host.front() == '[') {
++        // an IPv6 literal: "[...]" with only hex digits, ':' and '.' inside
++        if (host.size() < 4 || host.back() != ']')
++            return false;
++        for (std::size_t i = 1; i + 1 < host.size(); ++i) {
++            const char c = host[i];
++            if (!(std::isxdigit(static_cast<unsigned char>(c)) || c == ':' || c == '.'))
++                return false;
++        }
++        return true;
++    }
++    for (char c : host) {
++        // no credentials, path, query, port separators or whitespace in the host part
++        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_'))
++            return false;
++    }
++    return true;
++}
++
++} // namespace detail
++
++// "scheme://host:port" with a known scheme, a host without credentials or path, and a port 1-65535.
++inline ProxyState classifyProxyAddress(const std::string &address)
++{
++    if (address.empty())
++        return ProxyState::kNone;
++    const auto schemeEnd = address.find("://");
++    if (schemeEnd == std::string::npos || schemeEnd == 0)
++        return ProxyState::kUnusable;
++    if (!detail::isKnownScheme(detail::toLower(address.substr(0, schemeEnd))))
++        return ProxyState::kUnusable;
++    const std::string hostPort = address.substr(schemeEnd + 3);
++    const auto portSep = hostPort.rfind(':');
++    if (portSep == std::string::npos)
++        return ProxyState::kUnusable;
++    const std::string host = hostPort.substr(0, portSep);
++    // "[::1]:1080" has its port separator after the closing bracket; "::1:1080" is ambiguous
++    if (host.find(':') != std::string::npos && host.front() != '[')
++        return ProxyState::kUnusable;
++    if (!detail::isValidHost(host) || !detail::isValidPort(hostPort.substr(portSep + 1)))
++        return ProxyState::kUnusable;
++    return ProxyState::kUsable;
++}
++
++// The address curl gets: SOCKS schemes that would resolve the target locally are switched to their
++// remote-resolving form (socks5 -> socks5h, socks4 -> socks4a). Others are returned unchanged.
++inline std::string remoteResolvingAddress(const std::string &address)
++{
++    const auto schemeEnd = address.find("://");
++    if (schemeEnd == std::string::npos)
++        return address;
++    const std::string scheme = detail::toLower(address.substr(0, schemeEnd));
++    if (scheme == "socks5")
++        return "socks5h" + address.substr(schemeEnd);
++    if (scheme == "socks4")
++        return "socks4a" + address.substr(schemeEnd);
++    return address;
++}
++
++// The proxy as one request sees it, from start to finish.
++struct ProxySnapshot
++{
++    ProxyState state = ProxyState::kNone;
++    std::string address;    // for curl (remote-resolving form); empty unless kUsable
++    std::string username;
++    std::string password;
++
++    bool isProxied() const { return state == ProxyState::kUsable; }
++    bool isRefused() const { return state == ProxyState::kUnusable; }
++};
++
++inline ProxySnapshot makeSnapshot(const std::string &address, const std::string &username, const std::string &password)
++{
++    ProxySnapshot s;
++    s.state = classifyProxyAddress(address);
++    if (s.state == ProxyState::kUsable) {
++        s.address = remoteResolvingAddress(address);
++        s.username = username;
++        s.password = password;
++    }
++    return s;
++}
++
++// Local DNS lookup: only for a request that is not proxied and has no pinned IP.
++inline bool shouldResolveLocally(const ProxySnapshot &proxy, bool hasOverrideIp)
++{
++    return !hasOverrideIp && !proxy.isProxied() && !proxy.isRefused();
++}
++
++// curl's --resolve entry pins the name to the IPs we know; a proxied request without a pinned IP
++// has none and must not get an (empty) entry.
++inline bool shouldPinResolve(std::size_t ipCount)
++{
++    return ipCount > 0;
++}
++
++inline std::uint32_t connectTimeoutMs(std::size_t ipCount, bool isProxied, std::uint32_t requestTimeoutMs)
++{
++    if (ipCount == 0 && isProxied)
++        return std::min(kProxiedConnectTimeoutMs, requestTimeoutMs);
++    return static_cast<std::uint32_t>(kConnectTimeoutPerIpMs * ipCount);
++}
++
++} // namespace proxy_policy
++} // namespace wsnet
+diff --git a/src/utils/requesterror.cpp b/src/utils/requesterror.cpp
+index f8330ea..e2de5a9 100644
+--- a/src/utils/requesterror.cpp
++++ b/src/utils/requesterror.cpp
+@@ -98,6 +98,12 @@ std::shared_ptr<WSNetRequestError> RequestError::createCurlUrlError()
+     return std::make_shared<RequestError>(CURLE_URL_MALFORMAT, RequestErrorType::kCurl);
+ }
+ 
++std::shared_ptr<WSNetRequestError> RequestError::createProxyRefused()
++{
++    // a set but unusable proxy: reported as a proxy error, never retried direct
++    return std::make_shared<RequestError>(CURLE_COULDNT_RESOLVE_PROXY, RequestErrorType::kCurl);
++}
++
+ 
+ } // namespace wsnet
+ 
+diff --git a/src/utils/requesterror.h b/src/utils/requesterror.h
+index 819f941..6f47349 100644
+--- a/src/utils/requesterror.h
++++ b/src/utils/requesterror.h
+@@ -25,6 +25,8 @@ public:
+     static std::shared_ptr<WSNetRequestError> createCaresSuccess();
+     static std::shared_ptr<WSNetRequestError> createCaresTimeout();
+     static std::shared_ptr<WSNetRequestError> createCurlUrlError();
++    // the proxy settings are set but unusable: the request is refused, not sent direct
++    static std::shared_ptr<WSNetRequestError> createProxyRefused();
+ 
+ private:
+     int errorCode_;
