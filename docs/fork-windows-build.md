@@ -1,6 +1,6 @@
 # Fork: proxy for imported OpenVPN profiles (Windows)
 
-This fork is Windscribe 2.25.8 (stable) with one feature added: the HTTP proxy from
+This fork is Windscribe 2.25.8 (stable) with one feature added: the HTTP or SOCKS5 proxy from
 **Preferences > Connection > Proxy Settings** is also used by imported OpenVPN TCP profiles, not only
 by Windscribe's own servers.
 
@@ -11,8 +11,30 @@ by Windscribe's own servers.
 - **Windscribe servers** connect only with OpenVPN TCP. In Automatic mode the other protocols are
   skipped; a manually chosen WireGuard, IKEv2, Stealth or WSTunnel is refused with a message. Nothing
   connects directly while a proxy is set.
+- **HTTP or SOCKS5.** Proxy Settings offers HTTP and SOCKS5 (Throne's port 2080 answers both). With
+  SOCKS5, OpenVPN TCP goes through it, and Windscribe's own API requests go through it with the proxy
+  resolving host names. Fill in Username and Password only if your SOCKS5 proxy asks for them (Throne's
+  local port does not): OpenVPN offers a SOCKS5 proxy exactly one login method, "none" without a
+  username and "username/password" with one.
 - **Proxy check.** Before OpenVPN starts, the app checks that the proxy accepts a connection (3 seconds).
-  If not, it stops with "Windscribe could not reach the proxy at …" instead of retrying forever.
+  If not, it stops with "Windscribe could not reach the proxy at …" instead of retrying forever. For
+  SOCKS5 it also runs the same SOCKS5 handshake OpenVPN will (and the login, if set), then closes that
+  test connection. A port that is not SOCKS5 (an HTTP-only port), a proxy that wants a login you did
+  not set, or a wrong username/password stops with "The proxy … refused the SOCKS5 handshake or the
+  username and password".
+- **Invalid proxy settings never mean "no proxy".** If the selected proxy's address (not an IP address),
+  port (not 1-65535) or username/password (over 255 characters) is invalid, for example in settings
+  saved by an older version or edited by hand, the proxy stays selected and Proxy Settings shows a
+  warning. Until you correct it (or turn the proxy off) Windscribe does not connect ("The proxy
+  settings are not valid …") and does not contact its servers. It never falls back to a direct
+  connection. Logging out still works (the app does it locally; only the request telling the server is
+  not sent). The address and port boxes in Proxy Settings refuse invalid input as before.
+- **Windscribe's API requests do not use your DNS while a proxy is set.** Login, server list, session
+  checks and the other API requests go to the proxy by host name (HTTP `CONNECT api.…:443`, or SOCKS5
+  with the name), so the proxy (Throne) resolves it, not your router or 1.1.1.1. Where Throne resolves
+  it (through the VLESS server or locally) depends on Throne's own DNS settings. A `NO_PROXY`
+  environment variable cannot make them bypass the proxy. A request that started before you changed
+  the proxy finishes the way it started.
 - **Proxy on this PC (127.x.x.x).** OpenVPN normally adds a route sending its "remote" through your
   physical gateway; behind a proxy that remote is 127.0.0.1, which Windows refuses
   (`CONNECTED,ROUTE_ERROR`). The helper starts OpenVPN with `--redirect-private local`, whose `local`
@@ -43,8 +65,10 @@ Emergency Connect is unchanged and never uses the proxy.
 
 - When you connect to an imported profile whose TCP `remote` is a hostname, the app looks it up with
   your normal DNS before handing the resulting IP to OpenVPN. Use IP addresses in `remote` lines to
-  avoid this lookup. With the proxy on, UDP remotes are never looked up, and a profile with no TCP
-  remote is refused without any lookup.
+  avoid this lookup. With the proxy on, UDP remotes are never looked up (unless OpenVPN UDP through
+  SOCKS5 is enabled, see below), and a profile with no TCP remote is refused without any lookup.
+- Windscribe's API requests no longer look up the API host with your DNS while a proxy is set (see
+  above). Without a proxy they use your DNS as in the official app.
 - While connecting and connected, the server's IP is on the firewall's allowed list (as in the official
   app). That permits traffic to it but does not send any. Only OpenVPN and Windows system services may
   use it, and it is removed when the connection ends, including after a `CONNECTED,ROUTE_ERROR`.
@@ -222,6 +246,42 @@ Emergency Connect is unchanged and never uses the proxy.
   block an earlier run left behind. A pending lift is not turned back into a block by a split
   tunneling change.
 
+### OpenVPN UDP through SOCKS5 (optional, off by default)
+
+OpenVPN can send UDP through a SOCKS5 proxy (never through an HTTP proxy). That avoids running TCP
+inside TCP (OpenVPN TCP over the proxy's own TCP connection), which can be slow on a lossy link. It is
+**off by default**; with it off, a SOCKS5 proxy carries OpenVPN TCP only, exactly as above.
+
+To turn it on, add this line in **Preferences > Advanced Options > Advanced Parameters** (it is stored in
+`%LOCALAPPDATA%\Windscribe\Windscribe2\windscribe_extra.conf`) and connect again:
+
+```
+ws-openvpn-udp-over-socks
+```
+
+Then, with a SOCKS5 proxy whose address is an IPv4 address (127.0.0.1 is fine):
+- **Automatic mode** tries OpenVPN UDP first and OpenVPN TCP after it, both through the proxy.
+- **Imported profiles** may use their UDP `remote` lines too, in file order.
+- **Manual mode** allows OpenVPN UDP. Everything else is as before: WireGuard, IKEv2, Stealth and WSTunnel
+  are refused, and an HTTP proxy still carries OpenVPN TCP only.
+- Before OpenVPN starts, the proxy check also asks the proxy for a UDP relay (SOCKS5 "UDP ASSOCIATE") and
+  checks it the way OpenVPN does: an IPv4 address, not 0.0.0.0. If the proxy refuses, Automatic mode
+  skips the remaining UDP attempts and goes on with OpenVPN TCP through the same proxy, and an imported
+  profile goes on with its next TCP remote. A manually chosen UDP, or a profile with only UDP remotes,
+  stops with "The SOCKS5 proxy does not offer a usable UDP relay".
+- If the relay is granted but the VPN server never answers through it (the proxy, or the VLESS server
+  behind it, does not carry UDP), the same happens with "The VPN server did not answer through the
+  SOCKS5 proxy over UDP".
+- A dead proxy, a wrong port or a wrong login stops at once, as for TCP.
+- The DCO driver stays off with a proxy, as for TCP.
+
+**Known limit (not finished yet):** with the Windscribe firewall on (Always On, or Before Connection),
+OpenVPN's UDP packets to the proxy's relay may be blocked: the relay is usually this PC's own network
+address (Throne answered `192.168.x.x`), not 127.0.0.1, and the firewall has no permit for it yet. That
+permit will be added after a test on your PC shows exactly what is blocked. Until then expect the
+"did not answer … over UDP" case, which in Automatic mode moves on to OpenVPN TCP after the connect
+timeout. Leave the option off for everyday use.
+
 ### Reconnecting
 
 When the tunnel drops and the app reconnects, Windscribe's own API requests go through the proxy again
@@ -285,6 +345,12 @@ adapter** with Wireshark (filter: `udp.port == 53 || tcp.port == 53`). Find your
    should stay on; the lookups must still not appear on the capture. Start Throne and connect again.
 5. Disconnect and reconnect from the app, and check the same while it connects.
 6. Do this with the firewall in Automatic / Before Connection and in Always On.
+7. **Windscribe's own API lookups.** Disconnect (proxy still set), then capture DNS on the Wi-Fi adapter
+   while you make the app contact its servers (log out and in, or refresh the server list). There must
+   be no DNS query for a Windscribe domain (`windscribe.com`, `totallyacdn.com`, …) on the Wi-Fi
+   capture. In an elevated Command Prompt `pktmon` works too:
+   `pktmon filter add -p 53` then `pktmon start --capture --comp nics`, reproduce, `pktmon stop`,
+   `pktmon etl2txt PktMon.etl`, and search the text for the domain.
 
 Your router's web page, printers and file shares should keep working throughout.
 

@@ -1,4 +1,4 @@
-# Hand-off: Windscribe Windows fork (proxy for OpenVPN TCP, DNS/IPv6 leak protection)
+# Hand-off: Windscribe Windows fork (HTTP/SOCKS5 proxy for OpenVPN, DNS/IPv6 leak protection)
 
 Paste this whole file into a new session as its first message. It describes the project, what is
 built, how it is tested and built, the working rules agreed with the user, and what is still open.
@@ -39,11 +39,13 @@ with "read, verify and change the code if needed". For each review:
 
 - **OS:** Windows 10/11, on Wi-Fi. PC address `192.168.31.155`, router/gateway and router DNS
   `192.168.31.1`.
-- **Throne** (a proxy client) runs locally and exposes an **HTTP proxy at `127.0.0.1:2080`**. Throne's
-  core (`sing-box.exe`, or whichever core Throne uses) reaches a **VLESS server at a fixed IPv4
-  address**.
+- **Throne** (a proxy client) runs locally and exposes a mixed **HTTP/SOCKS5 proxy at
+  `127.0.0.1:2080`** (no login). Throne's core (`sing-box.exe`, or whichever core Throne uses) reaches
+  a **VLESS server at a fixed IPv4 address**. Its SOCKS5 port answers UDP ASSOCIATE with a relay on the
+  PC's own NIC address (`192.168.31.155`), not 127.0.0.1.
 - **Windscribe (this fork)** is set to:
-  - **Proxy:** Preferences > Connection > Proxy Settings: HTTP `127.0.0.1:2080`.
+  - **Proxy:** Preferences > Connection > Proxy Settings: HTTP `127.0.0.1:2080` (SOCKS5 is offered since
+    the phase 2 commit; the user may switch to it after the VM test).
   - **Protocol:** OpenVPN TCP. This covers built-in Windscribe servers and **imported OpenVPN TCP
     profiles** (custom configs).
   - **Split tunneling:** **Exclusive** mode, excluding `throne.exe`, `sing-box.exe` and the **VLESS
@@ -73,8 +75,10 @@ during an outage test. They were asked to report whether the returned IP was the
 - **Development branch:** `claude/adoring-fermi-qyxwb9`. Push with
   `git push -u origin claude/adoring-fermi-qyxwb9`, retrying network errors with backoff.
 - **Base:** `9376c39` = upstream tag **v2.25.8** (stable).
-- **Head at hand-off:** `c2d353c` ("Split tunneling routes: an unclassified adapter is no answer;
-  loopback prefix"). 45 commits on top of the base; about 98 files changed, +10,100 / −635 lines.
+- **Head at hand-off:** the docs commit after `4240a5b`. This session (2026-12-11) added, on top of
+  `244496d`: `9aa1c5e` (phase 1, API DNS through the proxy), `ae7f864` (phase 2, SOCKS5 with OpenVPN
+  TCP), `4240a5b` (phase 3, OpenVPN UDP through SOCKS5, off by default), then docs and the Linux test
+  runner. The last build-tested and VM-tested commit is still `c2d353c`.
 - **Commit message trailers** (end every commit message with exactly these two lines):
   ```
   Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -89,6 +93,16 @@ during an outage test. They were asked to report whether the returned IP was the
 ---
 
 ## 4. Status at hand-off
+
+**Current (2026-12-11):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
+yet**. All portable and Qt tests pass on Linux (`tools/fork-linux-tests/run_all.sh`, section 7),
+including the connection-manager (201), attempt-strategy (49) and OpenVPN connector (51) suites, which
+before only the Windows CI ran, and the wsnet patch tests (12). Next step on the user's side: say
+"start the build"; then install on the VM and run the checklist in section 11.1. The VM finding that
+started this work (after a disconnect with a proxy set, wsnet resolved `api.windscribe.com` in
+plaintext via 1.1.1.1) is what phase 1 fixes.
+
+Earlier status (kept for history):
 
 - **Latest build: GitHub Actions run #27**, id `45967608005`, on commit `c2d353c`:
   **success** (finished 2026-11-27 09:09 UTC). App and installer built; packaged OpenVPN proxy smoke
@@ -251,7 +265,73 @@ during an outage test. They were asked to report whether the returned IP was the
   checks firewall completeness (DNS baseline included) before connecting, before each attempt and
   before reporting Connected; failures disconnect with `kDnsLeakProtectionFailed`.
 
-macOS and Linux keep upstream behaviour for all of the Windows-specific protection.
+### 5.11 API requests through the proxy without local DNS (phase 1)
+- wsnet is fetched at the exact 1.5.43 commit (`544a5365…`) and patched at configure time:
+  `cmake/fetch_wsnet.cmake` (`GIT_CONFIG core.autocrlf=false core.eol=lf`, `UPDATE_DISCONNECTED`,
+  `PATCH_COMMAND` → `cmake/apply_wsnet_patches.cmake`, idempotent: an applied patch is skipped, one that
+  neither applies nor is applied stops the build). Patch: `cmake/wsnet-patches/0001-proxied-requests-no-local-dns.patch`
+  (details in `cmake/wsnet-patches/README.md`).
+- In wsnet: one proxy decision per request (`RequestData::proxy`, snapshot at `executeRequest()`), proxied
+  requests skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
+  socks5→socks5h / socks4→socks4a, connect timeout 5 s capped by the request's; a set but malformed
+  proxy address refuses the request (`CURLE_COULDNT_RESOLVE_PROXY`). Pure rules in the patch's
+  `src/httpnetworkmanager/proxypolicy.h`. Fronting (`sniUrl()` + `Host:`) and ECH unchanged.
+- Engine: `ProxySettings::curlAddress()` gives `socks5h://` for SOCKS and `blocked:invalid-proxy-settings`
+  for an enabled but invalid proxy.
+- `overrideIp` callers: wsnet `pingmethod_http.cpp` (HTTP ping) and engine `httpprobes.cpp` (diagnostic
+  probes); through a proxy both go by host name. Neither relies on the pinned IP for security (TLS
+  verifies the name). Unchanged.
+- Tests: `tools/wsnet-patch-tests/` (12 Google Test tests: real libcurl, fake resolver, fake HTTP/SOCKS5
+  proxies on 127.0.0.1). wsnet's own suite is not public (its `src/private` is missing from the public
+  repo), so the plan's "wsnet tests" live here. Not run by the Windows CI (POSIX sockets); the CI build
+  compiles the patched wsnet with MSVC.
+
+### 5.12 SOCKS5 with OpenVPN TCP; an invalid proxy is never "no proxy" (phase 2)
+- GUI offers "SOCKS5" (stored name stays "SOCKS"); Auto-detect hidden. Proxy Settings shows a warning
+  while the selected proxy is invalid.
+- `ProxySettings::validity()` (`kInvalidAddress/Port/Credentials`); `validate()` keeps an invalid HTTP/SOCKS
+  proxy (resets only Auto-detect and unknown enum values; clears a disabled proxy's fields).
+  `ProxyServerController` keeps it too. `ConnectionManager::startAttempt` fails with
+  `kProxySettingsInvalid` (25) before anything runs; API requests are refused by wsnet (marker above).
+  INI edits (Linux CLI, `fromIni`) with invalid settings keep the previous ones.
+  `FirewallExceptions`: `isProxySet()` now means "a proxy is selected" (`isProxySelected_`), so an invalid
+  proxy keeps the proxied (narrower) not-connected exceptions; its non-IP address is not permitted.
+- Credentials: `executeOpenVPN` IPC gets `bool socksAuth` after `socksPort` (all three helpers; macOS
+  helper `CFBundleVersion` 179). The helper passes `--socks-proxy addr port stdin` only with a username
+  (`src/helper/common/openvpn_proxy_args.h`); the engine answers `'SOCKS Proxy'` prompts like HTTP ones
+  (`connectors/openvpn/proxycredentialprompt.h`; password never logged).
+- Probe (`OpenVPNConnection::finishPrepare`): for SOCKS the pure `engine/proxy/socks5handshake.h` runs the
+  one method OpenVPN will use (`05 01 00`, or `05 01 02` + RFC 1929 with a username); refusal →
+  `kProxyHandshakeFailed` (26), hard stop; closed before OpenVPN starts.
+- Helpers refuse to start OpenVPN for an invalid proxy (was: dropped it silently → direct), and the
+  Windows helper refuses DCO with a proxy (`openvpn_proxy_args::check`). Stale "wintun" comments fixed.
+- CI: the OpenVPN smoke test also starts the packaged OpenVPN with `--socks-proxy … [stdin]`.
+
+### 5.13 OpenVPN UDP through SOCKS5, off by default (phase 3)
+- Flag: line `ws-openvpn-udp-over-socks` in Advanced Parameters (`windscribe_extra.conf`), read by
+  `ExtraConfig::isOpenVpnUdpOverSocksEnabled()` (Windows only, false elsewhere), once per connect request
+  into `OpenVpnSessionParams::isSocksUdpEnabled`. Flag off: identical to phase 2.
+- Pure policy `engine/proxy/proxycarriage.h`: `canCarry` (HTTP → TCP; SOCKS5 → TCP, + UDP with the flag
+  and an IPv4 proxy address), `keepsInWalk`, `hasTcpAfter`, `positionBeforeNextTcp`. Used by the auto
+  walk (new ctor arg `proxyCarriesUdp`), the custom-config walk (`isProxied`, `proxyCarriesUdp`,
+  `isUdpDropped_`), the factory (new trailing `isSocksUdpEnabled = false` on the interface), the CM gate
+  and `OpenVPNConnection::isProxyForwarded`. HTTP + UDP stays `kProxyRequiresTcp`.
+- UDP probe: after the handshake `05 03 00 01 00 00 00 00 00 00`; reply must be REP 0 with an IPv4 relay,
+  not 0.0.0.0, port ≠ 0 → else `kSocksUdpUnavailable` (27).
+- No answer through the relay: OpenVPN's TLS negotiation failure line, or the connect timeout of a SOCKS
+  UDP attempt → `kSocksUdpNoResponse` (28).
+- Fallback (`ConnectionManager::handleSocksUdpFailure`, `classifyPrepareError(err, auto, hasTcpFallback)`):
+  drop the remaining UDP attempts (`IConnectionAttemptStrategy::dropRemainingUdpAttempts`) and move on to
+  OpenVPN TCP through the same proxy (auto walk; imported profile: next TCP remote in file order);
+  manual UDP or a UDP-only profile → the error; dead proxy / wrong method / bad login → hard stop.
+- **Not implemented: the firewall permit** for OpenVPN's UDP to the relay (plan 5.3.6). TODO in
+  `OpenVPNConnection::onSocksProbeData`. Planned shape: only the `windscribeopenvpn.exe` app id, outbound
+  UDP IPv4, `FWP_CONDITION_FLAG_IS_LOOPBACK`, `ALE_AUTH_CONNECT_V4`, only during a SOCKS UDP session, with
+  lifecycle tracking. Waits for the VM trace (section 11.1, phase 3). Do not copy the connecting-IP permit
+  (`firewallfilter.cpp` permits `svchost.exe` and `System` too).
+
+macOS and Linux keep upstream behaviour for all of the Windows-specific protection (the SOCKS
+credentials, helper refusals and the INI rule apply to them too).
 
 ---
 
@@ -264,13 +344,29 @@ macOS and Linux keep upstream behaviour for all of the Windows-specific protecti
 | Helper common | `src/helper/common/helper_commands.h` (serialization), `ovpn_directive_whitelist.h` |
 | Engine | `src/client/engine/engine/engine.{h,cpp}`, `requestproxysettings.h`, `firewall/firewallpolicy.{h,cpp}`, `firewall/firewallcontroller*.{h,cpp}`, `firewall/firewallexceptions.{h,cpp}`, `helper/helper_win.{h,cpp}` (note: includes `"../firewall/firewallpolicy.h"`), `connectionmanager/*` (attempt gate, `classifyconnecterror.cpp`, connectors), `customconfigs/ovpnroutingpolicy.*`, `locationsmodel/*`, `ping/pingmanager.*` |
 | Enums / messages | `src/client/client-common/types/enums.h` (ConnectError 20–24), `src/client/frontend/gui/mainwindow.cpp`, `src/windscribe-cli/strings.cpp` |
-| Tests | `src/helper/windows/tests/scopedpermits.test.cpp` (portable, VERIFY-style, ~43 tests), `src/client/engine/engine/firewall/tests/firewallpolicy.test.{h,cpp}` (Qt Test, 38 tests), `connectionmanager/tests/*`, `customconfigs/tests/*`, `locationsmodel/tests/*` |
+| Proxy (phases 1-3) | `cmake/fetch_wsnet.cmake`, `cmake/apply_wsnet_patches.cmake`, `cmake/wsnet-patches/*`, `src/client/client-common/types/proxysettings.{h,cpp}`, `src/client/engine/engine/proxy/{socks5handshake,proxycarriage}.h`, `connectors/openvpn/proxycredentialprompt.h`, `connectors/openvpn/openvpnconnection.cpp` (probe, gate), `connectionmanager.cpp` (`handleSocksUdpFailure`), `attemptstrategy/*`, `src/helper/common/openvpn_proxy_args.h`, `utils/extraconfig.{h,cpp}` |
+| Tests | `src/helper/windows/tests/scopedpermits.test.cpp` (portable, VERIFY-style, ~43 tests), `src/helper/windows/tests/openvpnproxyargs.test.cpp` (portable), `src/client/engine/engine/proxy/tests/proxyprotocols.test.cpp` (portable + QtCore/Network), `src/client/client-common/tests/proxysettings.test.{h,cpp}` (Qt Test, 18; 21 with `CLI_ONLY`), `src/client/engine/engine/firewall/tests/firewallpolicy.test.{h,cpp}` (Qt Test, 40 tests), `connectionmanager/tests/*`, `customconfigs/tests/*`, `locationsmodel/tests/*`, `tools/wsnet-patch-tests/` (Google Test, Linux only) |
 | CI | `.github/workflows/windows-installer.yml` |
 | Docs | `docs/fork-windows-build.md` (user guide), this file |
 
 ---
 
 ## 7. Running the tests on Linux
+
+**Everything at once (preferred):** `tools/fork-linux-tests/run_all.sh [work-dir]` builds and runs the
+portable tests, firewallpolicy, proxysettings (also with `CLI_ONLY`), and the connection-manager,
+attempt-strategy and OpenVPN connector suites (stubs in `tools/fork-linux-tests/stubs/` stand in for
+what they reference but never use on Linux; the CM tests that need the real connector factory are
+skipped). It clones wsnet's headers at the pinned commit. Packages (Ubuntu 24.04): `qt6-base-dev
+qt6-base-dev-tools libspdlog-dev libboost-dev libboost-serialization-dev libssl-dev`. Expected at
+hand-off: every line "ok" (connectionmanager 201, connectionattemptstrategy 49, openvpnconnection 51).
+With `CURL_PREFIX=<libcurl >= 8.14>` it also runs `tools/wsnet-patch-tests/run_tests.sh` (12 tests;
+also needs `libgtest-dev libc-ares-dev`). Ubuntu's libcurl 8.5 lacks `CURLOPT_SSL_SIGNATURE_ALGORITHMS`;
+build curl from source once (e.g. tag `curl-8_17_0`, `-DCURL_USE_OPENSSL=ON -DUSE_ECH=OFF`, about 2
+minutes). The test harness keeps each HTTP manager alive: upstream `~CurlNetworkManager` can miss its
+wake-up and hang in `join()` (a pre-existing wsnet race, not fixed by the patch).
+
+The manual steps below still work for single suites.
 
 **Helper tests (portable, no Qt):** from the repo root:
 ```bash
@@ -315,7 +411,7 @@ directory `$F`:
    ```bash
    E=src/client/engine/engine; Q=/usr/include/x86_64-linux-gnu/qt6; g++ -std=c++17 -fPIC -w -I$F/stub -I$E -Isrc/client/client-common -Isrc/client/engine -I$Q -I$Q/QtCore -I$Q/QtTest -I$Q/QtNetwork $F/main.cpp $F/moc_fc.cpp $F/stubs.cpp $E/firewall/firewallcontroller.cpp $E/firewall/firewallexceptions.cpp $E/firewall/firewallpolicy.cpp $E/firewall/uniqueiplist.cpp src/client/client-common/utils/hardcodedsettings.cpp src/client/client-common/types/proxysettings.cpp src/client/client-common/utils/networkingvalidation.cpp -lQt6Test -lQt6Core -lQt6Network -o $F/fwt && $F/fwt | grep -E "FAIL|Totals"
    ```
-   Expected at hand-off: `Totals: 38 passed, 0 failed`. Regenerate `moc_test.cpp` whenever
+   Expected at hand-off: `Totals: 40 passed, 0 failed`. Regenerate `moc_test.cpp` whenever
    `firewallpolicy.test.h` gets a new slot.
 
 **Mutation checks:** copy the header to a backup, apply one edit with a small Python replace, rebuild
@@ -338,8 +434,10 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   `C:\wsvcpkg`; vcpkg binary cache (`C:\vcpkg-bincache`, actions/cache); `tools/deps/install_openvpn_dco.py`,
   `install_wintun.py`, `install_wstunnel.py`; `python tools/build_all.py --build-app --build-installer
   --dev-mode` (or `--sign-app --sign-installer`); signature check (signed only); OpenVPN proxy smoke
-  test; upload installer artifact; build and run unit tests via ctest (regex includes
-  `firewallpolicy|scopedpermits` and the connection-manager suites).
+  test (HTTP, SOCKS, SOCKS + `stdin`); upload installer artifact; build and run unit tests via ctest
+  (regex includes `firewallpolicy|scopedpermits|openvpnproxyargs|proxyprotocols|proxysettings` and the
+  connection-manager suites). The wsnet patch is applied during configure (a patch that does not apply
+  fails the build early).
 - With the cache warm a full run takes about 28 minutes (build ~15 min, tests ~11 min).
 - The "Run workflow" button does not appear because the workflow file is not on the default branch.
   **Start it through the API, and only when the user says "start the build":**
@@ -390,10 +488,36 @@ Roughly in order, each review's findings were verified and fixed with tests:
 11. Split-tunnel routes: confirm manual IP routes; retry failed deletions; no gateway is not success;
     "already exists" must match the next hop; cleanup while disabled; on-link only off the tunnel;
     unreadable table; loopback; unclassified adapter = no answer; loopback prefix length.
+12. Proxy plan rev. 2 (audited by ChatGPT, every audit point verified): phase 1 (API DNS through the
+    proxy, wsnet patch), phase 2 (SOCKS5 with OpenVPN TCP, invalid proxy never "no proxy"), phase 3
+    (OpenVPN UDP through SOCKS5 behind a flag, without the firewall permit). Plan claims checked against
+    the code: all correct; one adaptation: wsnet's test suite is not public (see 5.11). Found on the
+    way: the helpers silently dropped an invalid proxy address (OpenVPN then dialed directly): now a
+    refusal.
 
 ---
 
 ## 10. Deliberate decisions and known limits (tell the user before changing)
+
+Proxy plan (this session):
+- **Proxy decision fixed at request start, in-flight requests not cancelled** on a proxy change (open
+  question 1). The snapshot already guarantees a request never mixes "no lookup" with "no proxy";
+  cancelling would add failures without closing a leak. A request started without a proxy finishes
+  direct (it was allowed to when it started).
+- **`overrideIp` callers unchanged** (question 2): HTTP pings and diagnostic probes; nothing relies on
+  the pinned IP for security.
+- **Logout while the proxy is invalid** (question 3): allowed; it is local. The server-side session
+  delete is refused like every API request, so the session expires on the server instead.
+- **"SOCKS UDP unavailable" skips both queued UDP attempts** (question 4), no retry: the relay (the
+  proxy's property) failed, not the node. The same for "no response through the relay".
+- **Invalid proxy = blocked, not reset**, also for HTTP (was reset to none, i.e. direct). The GUI's
+  address/port boxes still refuse invalid input; a warning shows for invalid saved settings.
+- **UDP through SOCKS5 needs an IPv4 proxy address** (OpenVPN uses only IPv4 relays) and is Windows
+  only (the flag reads false elsewhere).
+- **The firewall permit for the UDP relay is deliberately missing** until the VM trace; with the
+  firewall on, UDP through SOCKS5 is expected to time out and fall back to TCP.
+- **wsnet unproxied requests still honour `HTTPS_PROXY`/`ALL_PROXY` from the environment** (upstream
+  curl behaviour, untouched; only proxied requests set `CURLOPT_NOPROXY ""`).
 
 - **A missing excluded program is skipped**, not a failure (a stale path in Preferences would
   otherwise block every proxied connection, and a missing program cannot run). If Throne moves or
@@ -415,6 +539,48 @@ Roughly in order, each review's findings were verified and fixed with tests:
 ---
 
 ## 11. The user's test plan (what to ask for and how to read results)
+
+### 11.1 Next: the build with phases 1-3 (after "start the build")
+
+Keep the proxy on **HTTP** for the first round, then repeat with **SOCKS5** (same `127.0.0.1:2080`).
+
+Phase 1 (API DNS):
+1. HTTP/TCP still connects: a built-in server and an imported TCP profile.
+2. Disconnected with the proxy set: make the app contact its servers (log out and in, or refresh the
+   server list) while capturing DNS on Wi-Fi (Wireshark `udp.port == 53 || tcp.port == 53`, or
+   `pktmon filter add -p 53`, `pktmon start --capture --comp nics`, …, `pktmon stop`,
+   `pktmon etl2txt PktMon.etl`). No Windscribe-domain query may appear. Also with the router's DNS
+   unavailable (block it or set a dead DNS server on Wi-Fi): the API requests must still succeed.
+3. With a `NO_PROXY=*` user environment variable (`setx NO_PROXY *`, then quit and start Windscribe
+   again so the app inherits it): the same. Remove it afterwards
+   (`reg delete HKCU\Environment /v NO_PROXY /f`).
+4. Repeat 2 across a reconnect and after restarting the Windscribe service with Always On.
+
+Phase 2 (SOCKS5 + TCP):
+5. Proxy Settings → SOCKS5 `127.0.0.1:2080`, no login: built-in server (OpenVPN TCP) and an imported
+   TCP profile connect; Wireshark shows only `127.0.0.1:2080` dialed by OpenVPN (TCP), the DNS leak
+   checks of section 11 still pass; Always On disconnect/reconnect.
+6. Wrong port (nothing listening) → "could not reach the proxy". A port that is HTTP-only (if Throne
+   can expose one) or a login set while Throne wants none → "refused the SOCKS5 handshake".
+7. Invalid settings: in Proxy Settings switch to None, then to SOCKS5, and leave Address empty. The
+   warning must show, Connect must say "The proxy settings are not valid", the app must not contact
+   its servers, and nothing may go direct (Wireshark). The same after quitting and restarting
+   Windscribe with those settings. Then enter `127.0.0.1` and `2080` again.
+
+Phase 3 (only for the trace; UDP stays off for daily use):
+8. Add `ws-openvpn-udp-over-socks` to Advanced Parameters, SOCKS5 proxy, Automatic mode, **firewall
+   Always On**. Connect and collect: the OpenVPN log line `SOCKS proxy wants us to send UDP to <addr>`
+   (in `C:\Users\<user>\AppData\Local\Windscribe\Windscribe2\openvpn.log`), the client log line
+   "The SOCKS5 proxy offers a UDP relay at …", a `pktmon` capture of all traffic (`pktmon start
+   --capture --comp all`) during the attempt, and WFP drops (`netsh wfp capture start` … `netsh wfp
+   capture stop`, or Security event 5152 with "Filtering Platform Packet Drop" auditing:
+   `auditpol /set /subcategory:"Filtering Platform Packet Drop" /failure:enable`). Expected now: UDP
+   times out ("no answer … over UDP") and the attempt moves on to OpenVPN TCP. These logs define the
+   firewall permit (5.13).
+9. Optional, firewall off: whether UDP through Throne works at all (needs a VLESS setup that carries UDP).
+10. Remove the line again afterwards.
+
+### 11.2 Earlier rounds (Wireshark DNS leak tests)
 
 Install procedure for a new build: Disconnect and quit; uninstall the old build; **reboot**; check
 internet (if blocked by a leftover firewall: `windscribe-cli firewall off`, or reinstall and turn it
@@ -463,7 +629,9 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-1. Check out `claude/adoring-fermi-qyxwb9`, confirm the head is `c2d353c` (or later), and run the helper
-   tests (section 7) to confirm a clean state.
-2. Read `docs/fork-windows-build.md` and skim `scoped_permit_plan.h` and `route_set.h`.
-3. Wait for the user's Wireshark results or next review. Do not start a build until they say so.
+1. Check out `claude/adoring-fermi-qyxwb9` (the head is the docs commit after `4240a5b`, or later) and
+   run `tools/fork-linux-tests/run_all.sh` (section 7) to confirm a clean state.
+2. Read `docs/fork-windows-build.md`, `cmake/wsnet-patches/README.md`, and skim `proxycarriage.h`,
+   `socks5handshake.h`, `scoped_permit_plan.h` and `route_set.h`.
+3. Wait for the user's "start the build", then the VM results (section 11.1). The phase 3 firewall
+   permit is the next code task once the trace is in.

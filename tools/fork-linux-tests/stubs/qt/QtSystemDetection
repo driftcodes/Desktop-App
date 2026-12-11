@@ -1,0 +1,3 @@
+#pragma once
+// Qt 6.5+ header; Ubuntu 24.04 ships Qt 6.4.
+#include <QtGlobal>
