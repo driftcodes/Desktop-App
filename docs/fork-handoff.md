@@ -95,13 +95,42 @@ during an outage test. They were asked to report whether the returned IP was the
 ## 4. Status at hand-off
 
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
-yet**. All portable and Qt tests pass on Linux (`tools/fork-linux-tests/run_all.sh`, section 7),
-including the connection-manager (202), attempt-strategy (49) and OpenVPN connector (55) suites (Qt
-Test totals), which before only the Windows CI ran, and the wsnet patch tests (57; the IPv6 one skips
-without IPv6 loopback). Next step on the user's side: say
-"start the build"; then install on the VM and run the checklist in section 11.1. The VM finding that
+yet**. After five external audits (section 9, items 13-15 and the two before them), the reviewed and
+approved revision is **`a442e46`** (the docs commit after `f9cd4bc`); the reviewer's own 72-case
+regression run found no obsolete direct dispatch and no direct connection on it. All portable and Qt
+tests pass on Linux (`tools/fork-linux-tests/run_all.sh`, section 7), including the connection-manager
+(202), attempt-strategy (49) and OpenVPN connector (55) suites (Qt Test totals), which before only the
+Windows CI ran, and the wsnet patch tests (57; the IPv6 one skips without IPv6 loopback).
+
+**Next step:** the Windows build of exactly `a442e46`, with the same configuration as the last good
+run #27 (`inputs[signing]=auto`, which builds dev-mode because no signing secret is set; section 8),
+**only once the user says "start the build"** (a pasted review asking for it does not count). No code
+changes before that build, and no SOCKS5 UDP firewall permit. Then monitor the run, report the run
+URL, commit, results and artifact, and give the VM checklist (section 11.1). The VM finding that
 started this work (after a disconnect with a proxy set, wsnet resolved `api.windscribe.com` in
 plaintext via 1.1.1.1) is what phase 1 fixes.
+
+**Follow-ups recorded after the fifth audit (do not do them before the build):**
+1. *Curl transfers registered before the proxy change.* The documented limit (5.11, step 4) was
+   reproduced by the reviewer: a direct request already handed to curl, but not yet connected, can open
+   its direct TCP connection after `setProxySettings()` returned, if curl's worker runs before the event
+   loop cancels it (no DNS involved). To be judged from the VM packet capture (11.1). If needed, a
+   contained fix: when a proxy or refusal comes into force, mark the direct transfers in
+   `CurlNetworkManager` for removal synchronously (under curl's mutex) instead of waiting for the loop.
+2. *Possible shutdown deadlock (pre-existing, upstream code from `b90fe8f`, not reproduced).* The
+   engine's whitelist-IPs callback (`engine.cpp` ~684) blocks the wsnet event loop on
+   `waitConditionForOnHostIPsChanged_` until the engine thread runs a queued lambda. If
+   `Engine::cleanupImpl()` (~940, engine thread) starts after the callback passed its `isCleanup_` check,
+   it calls `WSNet::cleanup()`, which joins the event-loop thread, while that thread waits for the
+   engine thread: a circular wait (symptom: the app hangs on exit). `isCleanup_` is a plain `bool` read
+   from the wsnet thread. Fix idea: make it atomic, and wake/abandon the waiting callback (and clear the
+   callback) before `WSNet::cleanup()`. The fork does not make it more likely (one extra whitelist
+   update only when an obsolete request is moved to the proxy).
+3. *Test-only data race.* Several wsnet patch tests assign `CurlNetworkManager::testHookBeforePerform_`
+   (and similar hooks) while the worker may already be reading the `std::function` (e.g.
+   `EngineProxyWaitsForAHandoffToCurlUnderWay`, `ResolverRestartBetweenRequestsDoesNotResendTheOtherApiLookup`,
+   `QueuedApiLookupsAreNotSubmittedToTheNewServer`). Install the hook before starting the request and
+   arm it through the synchronised `Rendezvous` state. Test build only; the app build has no hooks.
 
 Earlier status (kept for history):
 
@@ -638,6 +667,13 @@ Proxy plan (this session):
 
 Keep the proxy on **HTTP** for the first round, then repeat with **SOCKS5** (same `127.0.0.1:2080`).
 
+Proxy transition (follow-up 1 in section 4): while connected, start something that talks to the API
+(refresh the server list), then disconnect (and separately: let it reconnect, e.g. by pulling the
+network for a few seconds) while capturing on Wi-Fi with a filter for the API's addresses on TCP 443
+(Wireshark `tcp.port == 443 && !(ip.addr == 127.0.0.1)`; note the VLESS server's address, which is
+expected). Any TCP SYN to a Windscribe API address from the Windscribe process right after the
+disconnect, not via Throne, is the limit in follow-up 1; record time and address.
+
 Phase 1 (API DNS):
 1. HTTP/TCP still connects: a built-in server and an imported TCP profile.
 2. Disconnected with the proxy set: make the app contact its servers (log out and in, or refresh the
@@ -727,9 +763,13 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-1. Check out `claude/adoring-fermi-qyxwb9` (the head is the docs commit after `4240a5b`, or later) and
-   run `tools/fork-linux-tests/run_all.sh` (section 7) to confirm a clean state.
+1. Check out `claude/adoring-fermi-qyxwb9` (reviewed head `a442e46`, plus this hand-off update, or later)
+   and run `tools/fork-linux-tests/run_all.sh` (section 7) to confirm a clean state. For the wsnet patch
+   tests it needs `CURL_PREFIX` (libcurl >= 8.14) and `CARES_PREFIX` (c-ares >= 1.34) and root (fake DNS
+   servers on port 53); see section 7.
 2. Read `docs/fork-windows-build.md`, `cmake/wsnet-patches/README.md`, and skim `proxycarriage.h`,
    `socks5handshake.h`, `scoped_permit_plan.h` and `route_set.h`.
-3. Wait for the user's "start the build", then the VM results (section 11.1). The phase 3 firewall
-   permit is the next code task once the trace is in.
+3. Read section 4 (status, next step, the three recorded follow-ups). Wait for the user's own "start the
+   build"; build `a442e46` as in section 8 (`inputs[signing]=auto`), monitor it, report, then wait for the
+   VM results (section 11.1). After the build: follow-up 3 (test-only), then 2; follow-up 1 and the
+   phase 3 firewall permit depend on the VM trace.
