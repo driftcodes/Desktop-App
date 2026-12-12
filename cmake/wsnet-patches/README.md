@@ -10,9 +10,17 @@ checked out with LF, so they apply on Windows too.
 
 API requests that go through a proxy no longer resolve the API host with local DNS:
 
-- **One proxy decision per request.** `HttpNetworkManager_impl` keeps the proxy settings itself and copies
-  them into each request when it starts (`RequestData::proxy`). DNS handling and curl use that copy, so a
-  proxy change while a request is in flight cannot mix "no lookup" with "no proxy".
+- **One proxy decision per request, which only gets stricter.** `HttpNetworkManager_impl` keeps the proxy
+  settings itself and copies them into each request when it starts (`RequestData::proxy`). DNS handling
+  and curl use that copy, so a proxy change while a request is in flight cannot mix "no lookup" with
+  "no proxy". A proxied request keeps its proxy when the proxy is removed (e.g. while the VPN is
+  connected). The reverse never happens: when a proxy (or a refusal) comes into force, e.g. the VPN tunnel
+  that carried direct requests goes down and the engine sets the proxy again, no unproxied request goes
+  on directly: one still waiting for its DNS answer is sent through the proxy at once (its pending lookup
+  is cancelled, a late answer ignored), or refused; one whose direct connection is already under way is
+  stopped with an error (`CURLE_ABORTED_BY_CALLBACK`), and its caller retries through the proxy.
+  `DnsCache::cancel` drops a pending lookup; late answers for finished requests are ignored instead of
+  asserting.
 - **No local lookup when proxied.** A proxied request without a pinned IP skips `DnsCache::resolve` and
   goes to curl with an empty IP list; curl gets no `CURLOPT_RESOLVE` entry. An HTTP proxy receives
   `CONNECT <host>:443`; a SOCKS proxy is always used in its remote-resolving form (`socks5` → `socks5h`,

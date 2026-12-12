@@ -191,8 +191,58 @@ index 534b8d6..aa40e37 100644
  };
  
  } // namespace wsnet
+diff --git a/src/httpnetworkmanager/dnscache.cpp b/src/httpnetworkmanager/dnscache.cpp
+index 414c994..4ba39b1 100644
+--- a/src/httpnetworkmanager/dnscache.cpp
++++ b/src/httpnetworkmanager/dnscache.cpp
+@@ -34,6 +34,22 @@ DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname,
+     return DnsCacheResult { id, false, std::vector<std::string>(), 0, RequestError::createCaresSuccess() };
+ }
+ 
++void DnsCache::cancel(std::uint64_t id)
++{
++    std::shared_ptr<WSNetCancelableCallback> pending;
++    {
++        std::lock_guard locker(mutex_);
++        auto it = activeRequests_.find(id);
++        if (it == activeRequests_.end())
++            return;
++        pending = it->second;
++        activeRequests_.erase(it);
++    }
++    // Outside mutex_: the resolver may be inside this callback right now, waiting for mutex_ in
++    // onDnsResolved (it then finds no entry and returns).
++    pending->cancel();
++}
++
+ void DnsCache::clear()
+ {
+     std::lock_guard locker(mutex_);
+@@ -45,7 +61,8 @@ void DnsCache::onDnsResolved(std::uint64_t id, const std::string &hostname, IpFa
+ {
+     std::lock_guard locker(mutex_);
+     auto it = activeRequests_.find(id);
+-    assert(it != activeRequests_.end());
++    if (it == activeRequests_.end())
++        return;     // cancelled (cancel()) after the resolver had already answered
+ 
+     if (result->error()->isSuccess()) {
+         cache_[{hostname, ipFamily}] = result->ips();
+diff --git a/src/httpnetworkmanager/dnscache.h b/src/httpnetworkmanager/dnscache.h
+index 8cd4ef4..6e9e527 100644
+--- a/src/httpnetworkmanager/dnscache.h
++++ b/src/httpnetworkmanager/dnscache.h
+@@ -26,6 +26,8 @@ public:
+ 
+     DnsCacheResult resolve(std::uint64_t id, const std::string &hostname, IpFamily ipFamily, bool bypassCache = false);
+     void clear();
++    // Drops a pending lookup: its answer is not delivered (no-op for an unknown or finished id).
++    void cancel(std::uint64_t id);
+ 
+ private:
+     WSNetDnsResolver *dnsResolver_;
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
-index 8696b0c..fabecb3 100644
+index 8696b0c..c02c62f 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
 @@ -35,13 +35,25 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
@@ -222,7 +272,7 @@ index 8696b0c..fabecb3 100644
      } else {
          DnsCacheResult result;
          // take into account that a SNI domain can be specified
-@@ -60,7 +72,9 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+@@ -60,7 +72,52 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
  
  void HttpNetworkManager_impl::setProxySettings(const std::string &address, const std::string &username, const std::string &password)
  {
@@ -230,20 +280,75 @@ index 8696b0c..fabecb3 100644
 +    proxy_ = proxy_policy::makeSnapshot(address, username, password);
 +    if (proxy_.isRefused())
 +        g_logger->error("HttpNetworkManager: unusable proxy settings; requests are refused until they are corrected");
++    if (proxy_.state != proxy_policy::ProxyState::kNone)
++        moveUnproxiedRequestsToProxy();
++}
++
++// A proxy (or a refusal) is in force from now on, e.g. the VPN tunnel that carried the direct
++// requests went down. No request may go on connecting directly: one still waiting for its DNS
++// answer goes through the proxy (or is refused) at once, one whose direct connection is under way is
++// cancelled with an error (its caller retries, through the proxy). Proxied requests are untouched.
++void HttpNetworkManager_impl::moveUnproxiedRequestsToProxy()
++{
++    std::vector<std::uint64_t> ids;
++    for (const auto &it : requestsMap_) {
++        if (proxy_policy::mustLeaveDirectPath(it.second.proxy, proxy_))
++            ids.push_back(it.first);
++    }
++    for (std::uint64_t requestId : ids) {
++        auto request = requestsMap_.find(requestId);
++        if (request == requestsMap_.end())
++            continue;
++        RequestData &rd = request->second;
++        if (rd.callbacks->isCanceled()) {
++            dnsCache_.cancel(requestId);
++            cancelAndRemoveRequest(request);
++            continue;
++        }
++        const auto elapsedMs = static_cast<std::uint32_t>(utils::since(rd.startTime).count());
++        if (rd.isDispatched || proxy_.isRefused() || rd.request->timeoutMs() <= elapsedMs) {
++            g_logger->info("HttpNetworkManager: stopping a direct request because a proxy is now in use");
++            dnsCache_.cancel(requestId);
++            std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = rd.callbacks;
++            const std::uint64_t userDataId = rd.userDataId;
++            cancelAndRemoveRequest(request);
++            callbacks->callFinished(userDataId, elapsedMs, proxy_.isRefused() ? RequestError::createProxyRefused()
++                                                                               : RequestError::createProxyChanged(), std::string());
++            continue;
++        }
++        // Still waiting for its DNS answer: nothing has been sent to the server yet. Send it through
++        // the proxy now; the late DNS answer is ignored.
++        dnsCache_.cancel(requestId);
++        rd.proxy = proxy_;
++        rd.isDispatched = true;
++        curlNetworkManager_.executeRequest(requestId, rd.request, {}, rd.request->timeoutMs() - elapsedMs, rd.proxy);
++    }
  }
  
  void HttpNetworkManager_impl::setWhitelistIpsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback>> callback)
-@@ -113,7 +127,7 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+@@ -89,7 +146,9 @@ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result
+ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+ {
+     auto request = requestsMap_.find(result.id);
+-    assert(request != requestsMap_.end());
++    // A late answer for a request already finished or sent through a proxy (moveUnproxiedRequestsToProxy)
++    if (request == requestsMap_.end() || request->second.isDispatched)
++        return;
+ 
+     if (request->second.callbacks->isCanceled()) { // the request was canceled
+         requestsMap_.erase(request);
+@@ -113,7 +172,8 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
      if (request->second.request->isWhiteListIps())
          whitelistIps(result.ips);
  
 -    curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs);
++    request->second.isDispatched = true;
 +    curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs, request->second.proxy);
  }
  
  void HttpNetworkManager_impl::onCurlFinishedCallback(std::uint64_t requestId, std::shared_ptr<WSNetRequestError> error)
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.h b/src/httpnetworkmanager/httpnetworkmanager_impl.h
-index 67ea691..d88ae09 100644
+index 67ea691..371b03c 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.h
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.h
 @@ -6,6 +6,7 @@
@@ -254,12 +359,15 @@ index 67ea691..d88ae09 100644
  #include "utils/cancelablecallback.h"
  
  namespace wsnet {
-@@ -47,8 +48,13 @@ private:
+@@ -47,8 +48,16 @@ private:
          std::chrono::steady_clock::time_point startTime;
          std::vector<std::string> ips;
          std::string data;
-+        // the proxy decision taken when the request started; used for DNS handling and by curl
++        // the proxy decision taken when the request started; used for DNS handling and by curl. It only
++        // ever gets stricter: an unproxied request is moved to a proxy set later, never the reverse.
 +        proxy_policy::ProxySnapshot proxy;
++        // handed to curl (a connection is under way)
++        bool isDispatched = false;
      };
  
 +    // the proxy for requests started from now on (set on the io_context thread, like executeRequest)
@@ -268,12 +376,20 @@ index 67ea691..d88ae09 100644
      std::map<std::uint64_t, RequestData> requestsMap_;
      std::uint64_t curRequestId_ = 0;
  
+@@ -68,6 +77,7 @@ private:
+     void whitelistIps(const std::vector<std::string> &ips);
+     void removeWhitelistIps(const std::vector<std::string> &ips);
+ 
++    void moveUnproxiedRequestsToProxy();
+     void cancelAndRemoveRequest(const std::map<std::uint64_t, RequestData>::iterator &request);
+ };
+ 
 diff --git a/src/httpnetworkmanager/proxypolicy.h b/src/httpnetworkmanager/proxypolicy.h
 new file mode 100644
-index 0000000..3e286f8
+index 0000000..95882e8
 --- /dev/null
 +++ b/src/httpnetworkmanager/proxypolicy.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,174 @@
 +#pragma once
 +
 +// Decisions for HTTP requests that go through a proxy (Windscribe desktop fork patch).
@@ -425,6 +541,13 @@ index 0000000..3e286f8
 +    return !hasOverrideIp && !proxy.isProxied() && !proxy.isRefused();
 +}
 +
++// A request that started without a proxy, while a proxy (or a refusal) is now in force, must not go on
++// connecting directly. Proxied and refused requests never change.
++inline bool mustLeaveDirectPath(const ProxySnapshot &requestProxy, const ProxySnapshot &current)
++{
++    return requestProxy.state == ProxyState::kNone && current.state != ProxyState::kNone;
++}
++
 +// curl's --resolve entry pins the name to the IPs we know; a proxied request without a pinned IP
 +// has none and must not get an (empty) entry.
 +inline bool shouldPinResolve(std::size_t ipCount)
@@ -442,10 +565,10 @@ index 0000000..3e286f8
 +} // namespace proxy_policy
 +} // namespace wsnet
 diff --git a/src/utils/requesterror.cpp b/src/utils/requesterror.cpp
-index f8330ea..e2de5a9 100644
+index f8330ea..52705f1 100644
 --- a/src/utils/requesterror.cpp
 +++ b/src/utils/requesterror.cpp
-@@ -98,6 +98,12 @@ std::shared_ptr<WSNetRequestError> RequestError::createCurlUrlError()
+@@ -98,6 +98,17 @@ std::shared_ptr<WSNetRequestError> RequestError::createCurlUrlError()
      return std::make_shared<RequestError>(CURLE_URL_MALFORMAT, RequestErrorType::kCurl);
  }
  
@@ -455,19 +578,26 @@ index f8330ea..e2de5a9 100644
 +    return std::make_shared<RequestError>(CURLE_COULDNT_RESOLVE_PROXY, RequestErrorType::kCurl);
 +}
 +
++std::shared_ptr<WSNetRequestError> RequestError::createProxyChanged()
++{
++    return std::make_shared<RequestError>(CURLE_ABORTED_BY_CALLBACK, RequestErrorType::kCurl);
++}
++
  
  } // namespace wsnet
  
 diff --git a/src/utils/requesterror.h b/src/utils/requesterror.h
-index 819f941..6f47349 100644
+index 819f941..2230f6d 100644
 --- a/src/utils/requesterror.h
 +++ b/src/utils/requesterror.h
-@@ -25,6 +25,8 @@ public:
+@@ -25,6 +25,10 @@ public:
      static std::shared_ptr<WSNetRequestError> createCaresSuccess();
      static std::shared_ptr<WSNetRequestError> createCaresTimeout();
      static std::shared_ptr<WSNetRequestError> createCurlUrlError();
 +    // the proxy settings are set but unusable: the request is refused, not sent direct
 +    static std::shared_ptr<WSNetRequestError> createProxyRefused();
++    // a direct request stopped because a proxy came into use while it was under way
++    static std::shared_ptr<WSNetRequestError> createProxyChanged();
  
  private:
      int errorCode_;

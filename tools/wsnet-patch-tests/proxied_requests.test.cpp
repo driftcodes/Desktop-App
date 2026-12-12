@@ -159,22 +159,33 @@ private:
 class FakeServer
 {
 public:
-    enum class Kind { kHttpProxy, kSocks5Proxy, kDirect };
+    // kHold: a direct server that accepts and then keeps the connection open without answering.
+    enum class Kind { kHttpProxy, kSocks5Proxy, kDirect, kHold };
 
-    explicit FakeServer(Kind kind) : kind_(kind)
+    explicit FakeServer(Kind kind, bool ipv6 = false) : kind_(kind), ipv6_(ipv6)
     {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        fd_ = ::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
         int one = 1;
         ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        ::bind(fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-        ::listen(fd_, 16);
-        socklen_t len = sizeof(addr);
-        ::getsockname(fd_, reinterpret_cast<sockaddr *>(&addr), &len);
-        port_ = ntohs(addr.sin_port);
+        if (ipv6) {
+            sockaddr_in6 addr{};
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr = in6addr_loopback;
+            ::bind(fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+            ::listen(fd_, 16);
+            socklen_t len = sizeof(addr);
+            ::getsockname(fd_, reinterpret_cast<sockaddr *>(&addr), &len);
+            port_ = ntohs(addr.sin6_port);
+        } else {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            ::bind(fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+            ::listen(fd_, 16);
+            socklen_t len = sizeof(addr);
+            ::getsockname(fd_, reinterpret_cast<sockaddr *>(&addr), &len);
+            port_ = ntohs(addr.sin_port);
+        }
         thread_ = std::thread([this] { run(); });
     }
 
@@ -182,11 +193,17 @@ public:
     {
         stop_ = true;
         thread_.join();
+        for (int held : held_)
+            ::close(held);
         ::close(fd_);
     }
 
+    bool isListening() const { return port_ != 0; }
     std::uint16_t port() const { return port_; }
-    std::string url(const std::string &scheme) const { return scheme + "://127.0.0.1:" + std::to_string(port_); }
+    std::string url(const std::string &scheme) const
+    {
+        return scheme + (ipv6_ ? "://[::1]:" : "://127.0.0.1:") + std::to_string(port_);
+    }
 
     std::vector<std::string> records()
     {
@@ -210,7 +227,10 @@ private:
                 std::lock_guard<std::mutex> lock(mutex_);
                 records_.push_back(record);
             }
-            ::close(client);
+            if (kind_ == Kind::kHold)
+                held_.push_back(client);
+            else
+                ::close(client);
         }
     }
 
@@ -231,7 +251,7 @@ private:
 
     std::string handle(int fd)
     {
-        if (kind_ == Kind::kDirect)
+        if (kind_ == Kind::kDirect || kind_ == Kind::kHold)
             return "connected";
 
         if (kind_ == Kind::kHttpProxy) {
@@ -282,6 +302,8 @@ private:
     }
 
     Kind kind_;
+    bool ipv6_;
+    std::vector<int> held_;
     int fd_ = -1;
     std::uint16_t port_ = 0;
     std::atomic<bool> stop_{false};
@@ -334,6 +356,19 @@ public:
             io_.restart();
             io_.run_for(20ms);
             if (result->finished)
+                return true;
+        }
+        return false;
+    }
+
+    // run the event loop without answering DNS lookups until done() (or the timeout)
+    bool pumpWithoutDnsUntil(const std::function<bool()> &done, std::chrono::milliseconds timeout = 5000ms)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            io_.restart();
+            io_.run_for(20ms);
+            if (done())
                 return true;
         }
         return false;
@@ -469,6 +504,12 @@ TEST(ProxyPolicy, SnapshotAndDecisions)
     EXPECT_TRUE(bad.username.empty());
     EXPECT_FALSE(shouldResolveLocally(bad, false));
 
+    EXPECT_TRUE(mustLeaveDirectPath(none, socks));
+    EXPECT_TRUE(mustLeaveDirectPath(none, bad));
+    EXPECT_FALSE(mustLeaveDirectPath(none, none));
+    EXPECT_FALSE(mustLeaveDirectPath(socks, none));   // a proxied request never goes direct
+    EXPECT_FALSE(mustLeaveDirectPath(socks, bad));
+
     EXPECT_FALSE(shouldPinResolve(0));
     EXPECT_TRUE(shouldPinResolve(1));
 
@@ -569,23 +610,83 @@ TEST_F(ProxiedRequests, UnusableProxyRefusesTheRequest)
     EXPECT_TRUE(direct.records().empty());
 }
 
-TEST_F(ProxiedRequests, ProxyDecisionIsFixedWhenTheRequestStarts)
+TEST_F(ProxiedRequests, PendingDirectRequestGoesThroughAProxySetLater)
 {
-    // started without a proxy: its lookup is in flight when a proxy is set; it stays a direct request
+    // Started while no proxy was set (e.g. while the VPN tunnel carried direct requests); its DNS answer
+    // is still pending when the tunnel goes down and the proxy is set again. It must not connect
+    // directly afterwards: it goes through the proxy at once, and the late DNS answer is ignored.
     FakeServer direct(FakeServer::Kind::kDirect);
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
     Harness &h = Harness::create();
     auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port()));
     h.pumpWithoutDns(50ms);
     EXPECT_FALSE(r->finished);
-    h.impl().setProxySettings(proxy.url("http"), "", "");
-    ASSERT_TRUE(h.waitFinished(r));
-    EXPECT_EQ(direct.records().size(), 1u);
-    EXPECT_TRUE(proxy.records().empty());
+    EXPECT_EQ(h.resolver().lookups(), std::vector<std::string>{kApiHost});
 
-    // started with a proxy: a later change (another proxy, or none) does not move it
+    h.impl().setProxySettings(proxy.url("http"), "", "");
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return r->finished; }));   // no DNS answer needed
+    EXPECT_EQ(proxy.records(), std::vector<std::string>{"CONNECT " + kApiHost + ":" + std::to_string(direct.port()) + " HTTP/1.1"});
+
+    h.resolver().completePending();   // the late answer
+    h.pumpWithoutDns(200ms);
+    EXPECT_TRUE(direct.records().empty());
+    EXPECT_EQ(h.log().find("to DNS cache"), std::string::npos);
+}
+
+TEST_F(ProxiedRequests, DnsAnswerAlreadyQueuedWhenAProxyIsSetIsIgnored)
+{
+    // The resolver answered, but the answer is still queued on the event loop when the proxy comes into
+    // force: the request goes through the proxy, and the queued answer must not start a direct one.
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port()));
+    h.resolver().completePending();   // queues the answer without running the loop
+    h.impl().setProxySettings(proxy.url("http"), "", "");
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return r->finished; }));
+    h.pumpWithoutDns(200ms);
+    EXPECT_EQ(proxy.records().size(), 1u);
+    EXPECT_TRUE(direct.records().empty());
+}
+
+TEST_F(ProxiedRequests, DirectConnectionUnderWayIsStoppedWhenAProxyIsSet)
+{
+    FakeServer direct(FakeServer::Kind::kHold);   // accepts, never answers
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port()));
+    h.resolver().completePending();
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return direct.records().size() == 1; }));
+    EXPECT_FALSE(r->finished);
+
+    h.impl().setProxySettings(proxy.url("http"), "", "");
+    ASSERT_TRUE(r->finished) << "stopped at once, with an error";
+    EXPECT_FALSE(r->error->isSuccess());
+    h.pumpWithoutDns(300ms);
+    EXPECT_EQ(direct.records().size(), 1u);   // no new direct connection
+    EXPECT_TRUE(proxy.records().empty());     // not resent automatically: the caller retries
+}
+
+TEST_F(ProxiedRequests, PendingDirectRequestIsRefusedByAnUnusableProxy)
+{
+    FakeServer direct(FakeServer::Kind::kDirect);
+    Harness &h = Harness::create();
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port()));
+    h.pumpWithoutDns(50ms);
+    h.impl().setProxySettings("blocked:invalid-proxy-settings", "", "");
+    ASSERT_TRUE(r->finished);
+    EXPECT_FALSE(r->error->isSuccess());
+    h.resolver().completePending();
+    h.pumpWithoutDns(200ms);
+    EXPECT_TRUE(direct.records().empty());
+}
+
+TEST_F(ProxiedRequests, ProxiedRequestKeepsItsProxy)
+{
+    // started with a proxy: a later change (another proxy, or none while the tunnel is up) does not move it
     FakeServer proxyA(FakeServer::Kind::kHttpProxy);
     FakeServer proxyB(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
     h.impl().setProxySettings(proxyA.url("http"), "", "");
     auto r2 = h.start(std::make_shared<FakeRequest>(kApiHost, 443));
     h.impl().setProxySettings(proxyB.url("http"), "", "");
@@ -595,7 +696,38 @@ TEST_F(ProxiedRequests, ProxyDecisionIsFixedWhenTheRequestStarts)
     ASSERT_TRUE(h.waitFinished(r3));
     EXPECT_EQ(proxyA.records().size(), 1u);
     EXPECT_EQ(proxyB.records().size(), 1u);
-    EXPECT_EQ(h.resolver().lookups(), std::vector<std::string>{kApiHost});   // only the first request
+    EXPECT_TRUE(h.resolver().lookups().empty());
+}
+
+TEST_F(ProxiedRequests, DirectRequestsWithoutAProxyAreUntouched)
+{
+    // no proxy before or after (the tunnel goes down without a proxy configured): upstream behaviour
+    FakeServer direct(FakeServer::Kind::kDirect);
+    Harness &h = Harness::create();
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port()));
+    h.pumpWithoutDns(50ms);
+    h.impl().setProxySettings("", "", "");
+    ASSERT_TRUE(h.waitFinished(r));
+    EXPECT_EQ(direct.records().size(), 1u);
+}
+
+TEST_F(ProxiedRequests, Ipv6ProxyLiterals)
+{
+    FakeServer httpProxy(FakeServer::Kind::kHttpProxy, true);
+    FakeServer socksProxy(FakeServer::Kind::kSocks5Proxy, true);
+    if (!httpProxy.isListening() || !socksProxy.isListening())
+        GTEST_SKIP() << "no IPv6 loopback here";
+    Harness &h = Harness::create();
+    h.impl().setProxySettings(httpProxy.url("http"), "", "");   // http://[::1]:port
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, 443));
+    ASSERT_TRUE(h.waitFinished(r));
+    EXPECT_EQ(httpProxy.records(), std::vector<std::string>{"CONNECT " + kApiHost + ":443 HTTP/1.1"});
+
+    h.impl().setProxySettings(socksProxy.url("socks5h"), "", "");
+    auto r2 = h.start(std::make_shared<FakeRequest>(kApiHost, 443));
+    ASSERT_TRUE(h.waitFinished(r2));
+    EXPECT_EQ(socksProxy.records(), std::vector<std::string>{"domain " + kApiHost});
+    EXPECT_TRUE(h.resolver().lookups().empty());
 }
 
 TEST_F(ProxiedRequests, InheritedProxyEnvironmentIsNotUsedForTheProxiedPath)
