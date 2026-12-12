@@ -8,12 +8,18 @@
 #   apt-get install qt6-base-dev qt6-base-dev-tools libspdlog-dev libboost-dev libboost-serialization-dev libssl-dev
 # wsnet's public headers come from a checkout of the pinned commit (cloned into the work dir).
 #
-# Usage: tools/fork-linux-tests/run_all.sh [work-dir]
-#   CURL_PREFIX=<libcurl >= 8.14 prefix> also runs the wsnet patch tests (tools/wsnet-patch-tests).
+# Usage: tools/fork-linux-tests/run_all.sh [--self-test] [work-dir]
+#   CURL_PREFIX=<libcurl >= 8.14 prefix> CARES_PREFIX=<c-ares >= 1.34 prefix> also runs the wsnet patch
+#   tests (tools/wsnet-patch-tests). --self-test checks only the runner's pass/fail logic.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+selftest=0
+if [ "${1:-}" = "--self-test" ]; then
+    selftest=1
+    shift
+fi
 work="${1:-${TMPDIR:-/tmp}/fork-linux-tests}"
 mkdir -p "$work"
 cd "$repo"
@@ -28,17 +34,52 @@ QTL="-lQt6Test -lQt6Network -lQt6Core"
 failures=0
 summary=()
 
-record() {   # name, output
-    local name="$1" out="$2" line
+# A suite passes only if its process exited with status 0 AND its output shows a pass and no failure.
+# A non-zero exit or a signal fails it whatever it printed before.
+record() {   # name, exit status, output
+    local name="$1" status="$2" out="$3" line why=""
     line=$(printf '%s\n' "$out" | grep -E "Totals:|tests passed|PASSED|FAILED TEST|check\(s\) failed" | tail -1)
-    if printf '%s\n' "$out" | grep -qE "^FAIL|check\(s\) failed|FAILED TEST|[1-9][0-9]* failed," || [ -z "$line" ]; then
+    if [ "$status" -gt 128 ]; then
+        why="killed by signal $((status - 128))"
+    elif [ "$status" -ne 0 ]; then
+        why="exit status $status"
+    elif printf '%s\n' "$out" | grep -qE "^FAIL|check\(s\) failed|FAILED TEST|[1-9][0-9]* failed,"; then
+        why="failures in the output"
+    elif [ -z "$line" ]; then
+        why="no pass line in the output"
+    fi
+    if [ -n "$why" ]; then
         failures=$((failures + 1))
         printf '%s\n' "$out" | grep -E "^FAIL|Loc:|error" | head -20
-        summary+=("FAIL  $name: ${line:-did not build or crashed}")
+        summary+=("FAIL  $name: $why${line:+ ($line)}")
     else
         summary+=("ok    $name: $line")
     fi
 }
+
+# --self-test: checks record() itself with fake test programs (passing output then a non-zero exit, a
+# crash after passing output, a real pass, a build failure).
+if [ "$selftest" -eq 1 ]; then
+    st="$work/self-test"
+    rm -rf "$st" && mkdir -p "$st"
+    printf '#include <cstdio>\nint main(){std::puts("Totals: 7 passed, 0 failed, 0 skipped, 0 blacklisted, 3ms");return 1;}\n' > "$st/exit1.cpp"
+    printf '#include <cstdio>\n#include <cstdlib>\nint main(){std::puts("All proxy protocol tests passed.");std::fflush(stdout);std::abort();}\n' > "$st/abort.cpp"
+    printf '#include <cstdio>\nint main(){std::puts("[  PASSED  ] 3 tests.");return 0;}\n' > "$st/pass.cpp"
+    for t in exit1 abort pass; do g++ -o "$st/$t" "$st/$t.cpp"; done
+    out=$("$st/exit1" 2>&1); record "passing output, exit 1" $? "$out"
+    out=$("$st/abort" 2>&1); record "passing output, then abort" $? "$out"
+    out=$("$st/pass" 2>&1); record "real pass" $? "$out"
+    out=$(echo 'int main(){ this does not compile }' | g++ -x c++ - -o "$st/broken" 2>&1 && "$st/broken"); record "build failure" $? "$out"
+    printf '%s\n' "${summary[@]}"
+    expected="FAIL FAIL ok FAIL"
+    got=$(printf '%s\n' "${summary[@]}" | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')
+    if [ "$got" = "$expected" ]; then
+        echo "self-test passed"
+        exit 0
+    fi
+    echo "self-test FAILED: expected '$expected', got '$got'"
+    exit 1
+fi
 
 # wsnet public headers at the pinned commit
 commit="$(sed -n 's/^ *GIT_TAG *\([0-9a-f]\{40\}\).*/\1/p' cmake/fetch_wsnet.cmake)"
@@ -89,23 +130,24 @@ run_suite() {
         summary+=("FAIL  $name: did not build (see $dir.log)")
         return
     fi
-    local out
+    local out st
     out=$(cd "$work" && "$dir/test" "$@" 2>&1)
-    record "$name" "$out"
+    st=$?
+    record "$name" "$st" "$out"
 }
 
 ENGINE_INC="-I$here/stubs/qt -I$G -Isrc/client/engine -Isrc/client/engine/utils -I$E -I$CT -I$C -I$W/include $QTI"
 
 # 1. Portable helper tests (rebuilt every time; a failed build leaves no binary to run)
 rm -f "$work/scopedpermits" "$work/openvpnproxyargs" "$work/proxyprotocols"
-out=$(g++ -std=c++17 -Wall -Wextra -Isrc/helper/windows -I$C src/helper/windows/tests/scopedpermits.test.cpp $C/types/ipaddress.cpp -o "$work/scopedpermits" 2>&1 && "$work/scopedpermits")
-record scopedpermits "$out"
-out=$(g++ -std=c++17 -Wall -Wextra src/helper/windows/tests/openvpnproxyargs.test.cpp -o "$work/openvpnproxyargs" 2>&1 && "$work/openvpnproxyargs")
-record openvpnproxyargs "$out"
+out=$(g++ -std=c++17 -Wall -Wextra -Isrc/helper/windows -I$C src/helper/windows/tests/scopedpermits.test.cpp $C/types/ipaddress.cpp -o "$work/scopedpermits" 2>&1 && "$work/scopedpermits" 2>&1)
+record scopedpermits $? "$out"
+out=$(g++ -std=c++17 -Wall -Wextra src/helper/windows/tests/openvpnproxyargs.test.cpp -o "$work/openvpnproxyargs" 2>&1 && "$work/openvpnproxyargs" 2>&1)
+record openvpnproxyargs $? "$out"
 
 # 2. Engine proxy protocols (header-only, QtCore/QtNetwork)
-out=$(g++ -std=c++17 -fPIC -Wall -Wextra -Isrc/client/engine -I$C $QTI $E/proxy/tests/proxyprotocols.test.cpp -lQt6Network -lQt6Core -o "$work/proxyprotocols" 2>&1 && "$work/proxyprotocols")
-record proxyprotocols "$out"
+out=$(g++ -std=c++17 -fPIC -Wall -Wextra -Isrc/client/engine -I$C $QTI $E/proxy/tests/proxyprotocols.test.cpp -lQt6Network -lQt6Core -o "$work/proxyprotocols" 2>&1 && "$work/proxyprotocols" 2>&1)
+record proxyprotocols $? "$out"
 
 # 3. Firewall policy (Qt Test)
 d="$work/firewallpolicy"
@@ -146,12 +188,12 @@ qt_suite "$d" "$CT/openvpnconnection.test.h $CT/fakes.h $O/openvpnconnection.h $
     "$ENGINE_INC" "-lspdlog -lfmt -lboost_serialization -lcrypto"
 run_suite openvpnconnection "$d" $?
 
-# 8. wsnet patch tests (need a libcurl >= 8.14)
-if [ -n "${CURL_PREFIX:-}" ]; then
-    out=$(CURL_PREFIX="$CURL_PREFIX" "$repo/tools/wsnet-patch-tests/run_tests.sh" "$work/wsnet-patch" 2>&1)
-    record wsnet-patch "$out"
+# 8. wsnet patch tests (need libcurl >= 8.14 and c-ares >= 1.34)
+if [ -n "${CURL_PREFIX:-}" ] && [ -n "${CARES_PREFIX:-}" ]; then
+    out=$(CURL_PREFIX="$CURL_PREFIX" CARES_PREFIX="$CARES_PREFIX" "$repo/tools/wsnet-patch-tests/run_tests.sh" "$work/wsnet-patch" 2>&1)
+    record wsnet-patch $? "$out"
 else
-    summary+=("skip  wsnet-patch: set CURL_PREFIX to a libcurl >= 8.14 install")
+    summary+=("skip  wsnet-patch: set CURL_PREFIX (libcurl >= 8.14) and CARES_PREFIX (c-ares >= 1.34)")
 fi
 
 printf '\n'
