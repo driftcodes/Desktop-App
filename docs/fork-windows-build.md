@@ -280,19 +280,38 @@ Then, with a SOCKS5 proxy whose address is an IPv4 address (127.0.0.1 is fine):
 - A dead proxy, a wrong port or a wrong login stops at once, as for TCP.
 - The DCO driver stays off with a proxy, as for TCP.
 
-**Known limit (not finished yet):** the relay Throne offers is usually this PC's own network address
-(Throne answered `192.168.x.x`), not 127.0.0.1, and the firewall has no permit made for it. Whether
-that matters depends on **Allow LAN Traffic** (by reading the firewall rules; not yet tested on Windows):
-- **Allow LAN on:** the firewall's LAN permit covers private addresses (10/8, 172.16/12, 192.168/16)
-  for every program, so OpenVPN's UDP to a relay on `192.168.x.x` should pass. The blocks that keep LAN
-  addresses out of the tunnel apply only on the tunnel adapter, not to this. If it still fails, the
-  cause is more likely Throne (UDP not enabled on its SOCKS inbound) or the VLESS server not carrying UDP.
-- **Allow LAN off:** for Windscribe's own servers the firewall's LAN block drops it, so expect the "did
-  not answer … over UDP" case, which in Automatic mode moves on to OpenVPN TCP after the connect timeout.
-  Imported profiles get the LAN permit even with Allow LAN off (as in the official app, so a profile's
-  own private DNS and gateway work), so for them it should pass either way.
-A permit made for the relay will be added only if the test on your PC shows one is needed. Leave the
-option off for everyday use until then.
+**Split tunneling decides whether it works (tested on Windows, 2026-12-12).** In Exclusive mode
+Windscribe moves every non-TCP socket of an **excluded program** onto your physical network adapter
+(an upstream feature of its split-tunnel driver). If Throne's core (`ThroneCore.exe`, or `sing-box.exe`
+with other Throne versions) is in the Apps list, that applies to Throne's UDP sockets too:
+- Throne's UDP relay ends up on the adapter's address (for example `192.168.x.x`, or the public address
+  on a server without a LAN) instead of `127.0.0.1`, which the firewall allows only through its LAN
+  permit, if at all. With the firewall on, OpenVPN's UDP to it can be dropped.
+- Throne's own UDP hop to its Xray core at `127.0.0.1` fails ("The requested address is not valid in
+  its context" in Throne's log), so no UDP leaves Throne at all. This happens with the firewall off too.
+
+The attempt then ends with "did not answer … over UDP" and moves on to OpenVPN TCP after about 30
+seconds. With Windscribe disconnected the same Throne carries UDP normally.
+
+**Setup that works:** in Split Tunneling, leave Throne's core **out** of the Apps list (or turn its
+switch off) and put the **VLESS server's IP address** in IPs & Hostnames instead. Throne then offers
+its relay on `127.0.0.1` (already allowed by the firewall, no extra rule needed), and OpenVPN UDP
+connects through Throne with the firewall on, also with Always On. Tested: built-in servers in
+Automatic and Manual mode, an imported UDP-only profile, and DNS leak checks while connected and
+disconnected. Things to know about this setup:
+- The IP in the list must be the one Throne actually dials. A server behind a CDN can change address;
+  if it does, Throne's traffic goes into the VPN tunnel and connecting fails. Add the IP of every
+  Throne profile you use.
+- Throne loses the DNS exemption that excluded apps have: while Windscribe is not connected with the
+  firewall on, Throne cannot look up names through your DNS servers. Use IP addresses in Throne's
+  profiles, or let Throne resolve through its own server.
+
+**Servers that block UDP port 443.** Some VLESS servers drop UDP to port 443 (to block QUIC). Then
+OpenVPN UDP on port 443 gets no answer; Automatic mode waits about 30 seconds and goes on with OpenVPN
+TCP, skipping the other UDP ports. Choosing OpenVPN UDP manually with another port (for example 1194)
+works in that case.
+
+Leave the option off for everyday use unless the setup above suits you.
 
 ### Reconnecting
 

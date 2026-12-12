@@ -49,7 +49,9 @@ with "read, verify and change the code if needed". For each review:
   - **Protocol:** OpenVPN TCP. This covers built-in Windscribe servers and **imported OpenVPN TCP
     profiles** (custom configs).
   - **Split tunneling:** **Exclusive** mode, excluding `throne.exe`, `sing-box.exe` and the **VLESS
-    server's IP**. (`127.0.0.1` may also be in the exclusion list.)
+    server's IP**. (`127.0.0.1` may also be in the exclusion list.) Newer Throne versions run their core
+    as `ThroneCore.exe`. For OpenVPN UDP through SOCKS5 the core must **not** be an excluded app (11.3);
+    the VLESS server IP exclusion then carries Throne's own traffic.
   - **Firewall:** **Always On**, with **Allow LAN Traffic** on.
 - **Goal:** VPN traffic goes OpenVPN TCP → Throne's HTTP proxy → VLESS. With a proxy set, nothing may
   connect directly; failures give clear errors instead of silent direct connections. Split tunneling,
@@ -105,12 +107,24 @@ Windows CI ran, and the wsnet patch tests (57; the IPv6 one skips without IPv6 l
 **Built:** GitHub Actions run #28 (id `48968228227`) on `1fdc35f` (code identical to the reviewed
 `a442e46`; only docs differ): **success**, finished 2026-12-12 12:46 UTC, all steps green (signing
 skipped: dev-mode). Artifact `windscribe-proxy-fork-dev-mode-1fdc35f2e860e2cafd35fe5129b7ba2e7d69589d`
-(id `16617325903`, ~41 MB). The user installed it and logged in without problems. **Now: the VM tests
-(section 11.1)**, starting with OpenVPN UDP through SOCKS5 (flag `ws-openvpn-udp-over-socks`, firewall
-permit still missing). By reading the rules: with **Allow LAN on** (the user's setting) the weight-4 LAN
-permit covers a relay on the PC's own `192.168.x.x` for every program (the weight-6 carve-out blocks are
-scoped to the tunnel adapter), so it should pass; with Allow LAN off it is blocked for built-in servers
-but passes for imported profiles (`bAllowLan = bAllowLocalTraffic || bIsCustomConfig`). Not yet tested.
+(id `16617325903`, ~41 MB). The user installed it and logged in without problems.
+
+**VM test round done (2026-12-12, section 11.3):** on a Windows Server 2022 VPS (public address, no
+LAN, RDP-only access) with run #28's build, Throne SOCKS5 `127.0.0.1:2080`, Exclusive split tunneling.
+21 tests; every one that could run there passed, apart from the findings below. Main results:
+- **OpenVPN UDP through SOCKS5 fails while Throne's core is an excluded app**, also with the firewall
+  off: the split-tunnel bind-redirect callout (`callout_filter.cpp` ~662-696, upstream) rebinds every
+  non-TCP socket of an excluded app to the physical adapter, so Throne's relay is on the adapter's
+  address (dropped by the firewall's block-all when that is not a LAN address) and Throne's internal
+  UDP hop to its Xray core at 127.0.0.1 fails (`WSAEADDRNOTAVAIL`). Fallback to TCP worked (error 28).
+- **Workaround that works with no code change:** `ThroneCore.exe` off in Apps, VLESS server IP in IPs &
+  Hostnames. Relay on 127.0.0.1 (covered by the existing 127/8 permit), UDP connects with the firewall on
+  and with Always On. So the planned relay permit (5.13) is **not needed** for this setup.
+- Reality server drops UDP/443 (QUIC block): Automatic mode loses 30 s and all UDP (question 4
+  behaviour); manual UDP:1194 works.
+- Phase 1 (API via proxy, `NO_PROXY`, disconnect transitions), phase 2 errors, HTTP round, DNS leak
+  checks: pass. Follow-up 1's race was not provoked (no API request in the disconnect windows).
+- Not run: reboot/Always On at boot, helper restart, router-DNS outage, Allow LAN, network pull.
 
 *(Kept for reference, done:)* the Windows build of exactly `a442e46`, with the same configuration as the last good
 run #27 (`inputs[signing]=auto`, which builds dev-mode because no signing secret is set; section 8),
@@ -414,8 +428,14 @@ Earlier status (kept for history):
 - **Not implemented: the firewall permit** for OpenVPN's UDP to the relay (plan 5.3.6). TODO in
   `OpenVPNConnection::onSocksProbeData`. Planned shape: only the `windscribeopenvpn.exe` app id, outbound
   UDP IPv4, `FWP_CONDITION_FLAG_IS_LOOPBACK`, `ALE_AUTH_CONNECT_V4`, only during a SOCKS UDP session, with
-  lifecycle tracking. Waits for the VM trace (section 11.1, phase 3). Do not copy the connecting-IP permit
-  (`firewallfilter.cpp` permits `svchost.exe` and `System` too).
+  lifecycle tracking. Do not copy the connecting-IP permit (`firewallfilter.cpp` permits `svchost.exe` and
+  `System` too). **VM result (11.3):** the relay sits on a non-loopback address only when Throne's core is
+  an excluded app, and then Throne's UDP is broken anyway (bind redirect), so the permit alone fixes
+  nothing. With the core not excluded the relay is on 127.0.0.1 and the existing localhost permit covers
+  it. Traffic to the PC's own adapter address is local traffic (dropped at ALE connect with source =
+  destination = the adapter address), so the planned loopback-flag shape should match if ever needed.
+- Refusal text: `kProxyRequiresTcp` still says "only OpenVPN TCP can use it" (GUI and CLI) also when the
+  flag allows OpenVPN UDP through SOCKS5 (seen on the VM; cosmetic, not changed yet).
 
 macOS and Linux keep upstream behaviour for all of the Windows-specific protection (the SOCKS
 credentials, helper refusals and the INI rule apply to them too).
@@ -625,8 +645,15 @@ Proxy plan (this session):
   address/port boxes still refuse invalid input; a warning shows for invalid saved settings.
 - **UDP through SOCKS5 needs an IPv4 proxy address** (OpenVPN uses only IPv4 relays) and is Windows
   only (the flag reads false elsewhere).
-- **The firewall permit for the UDP relay is deliberately missing** until the VM trace; with the
-  firewall on, UDP through SOCKS5 is expected to time out and fall back to TCP.
+- **The firewall permit for the UDP relay is deliberately missing.** The VM trace (11.3) showed it is
+  not needed when Throne's core is not an excluded app (relay on 127.0.0.1), and useless when it is
+  (Throne's UDP broken by the split-tunnel bind redirect). The documented setup for UDP is therefore:
+  core out of the Apps list, VLESS server IP in the IP list (user guide). Making UDP work with the core
+  excluded would need a split-tunnel change (e.g. not redirecting excluded apps' loopback UDP), which
+  touches the callout driver setup: discuss with the user first.
+- **Automatic mode drops all UDP after one silent UDP attempt** (question 4). On the VM a VLESS server
+  that blocks only UDP/443 cost 30 s and lost UDP although UDP:1194 worked. Revisit only if the user
+  wants it (e.g. try the next UDP port before giving up on UDP).
 - **Cancelling a submitted DNS lookup restarts the other outstanding lookups** (c-ares has no per-query
   cancel): each is sent once more per restart, to the DNS servers configured now; its caller sees one
   normal completion. Repeated cancellations do not delay or fail them. After a disconnect those are the
@@ -757,7 +784,46 @@ whether the IP is the VPN exit, the VLESS exit or the ISP IP.
 
 If something fails, ask for: the Wireshark capture (or the packet lines), the client log
 `C:\Users\<user>\AppData\Local\Windscribe\Windscribe2`, the service log
-`C:\Program Files\Windscribe\windscribeservice.log`, and which case/server type it was.
+`C:\Program Files\Windscribe\windscribe_service.log` (the logs are held open; a plain size check shows
+0 bytes, read them with share flags), and which case/server type it was.
+
+### 11.3 VM results, run #28 build (2026-12-12)
+
+Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
+session ran there with its own programs and the RDP client IP excluded by IP. Throne 1.4.6 (sing-box
+mixed inbound on 127.0.0.1:2080, VLESS profiles on its Xray core inside `ThroneCore.exe`), profiles
+"reality" (TCP) and "ws-tls" (CDN address). Proxy SOCKS5 unless noted; flag on; firewall Auto/Before
+Connection unless noted; Allow LAN off. Captures: pktmon on the adapter, WFP drop events (5152),
+Windscribe.exe socket sampling, client/service/OpenVPN/Throne logs.
+
+Phase 3 trace with Throne's core excluded as an app (item 8/9):
+- Firewall on: relay on the adapter address; OpenVPN's UDP to it dropped by the WindscribeFirewall
+  block-all at ALE connect (5 retries); "Connection timed out" → error 28 → OpenVPN TCP, connected.
+- Firewall off: the packets reached the relay port, but Throne had already closed it: `dial udp
+  127.0.0.1:<port>: connect: The requested address is not valid in its context` (sing-box → Xray hop).
+  Same with both profiles. With Windscribe disconnected Throne offers the relay on 127.0.0.1 and carries
+  UDP (STUN through it saw the VLESS exit). Note: DNS queries are no UDP test through Throne, sing-box
+  answers port 53 itself.
+
+With the workaround (core not excluded, VLESS server IP excluded):
+
+| Test | Result |
+|---|---|
+| Automatic and manual UDP, built-in server | UDP:443, relay 127.0.0.1, no direct UDP to the node, no drops |
+| Manual TCP / manual WireGuard | TCP connects / refused (text says TCP only, see 5.13) |
+| Imported UDP-only and TCP profiles | both connect through Throne |
+| Disconnect x4 (4a, follow-up 1) | Windscribe.exe sockets only via tunnel or 127.0.0.1:2080; no Windscribe DNS on the adapter; race not provoked |
+| App start disconnected, also with `NO_PROXY=*` (phase 1) | API by name via Throne; no Windscribe DNS or direct sockets |
+| DNS leak, disconnected with firewall on | nslookup to adapter and other public DNS, and the Windows resolver: all blocked |
+| DNS leak, connected; adapter DNS changed while connected | adapter DNS blocked (also via the tunnel), new one blocked within 5 s |
+| Wrong port / login Throne does not want | "could not reach the proxy" in 4 s / "refused the SOCKS5 handshake" at once |
+| Invalid proxy | GUI refuses an empty address; None → SOCKS5 keeps the old fields; the invalid state was seen in the real setup's log (requests refused, not direct) |
+| HTTP proxy: Automatic / manual UDP / imported UDP / imported TCP | TCP / refused / refused / connects |
+| Always On: connect, disconnect | UDP connects; after Disconnect firewall stays on, DNS and direct HTTPS blocked |
+| reality profile (its IP excluded) | UDP through Throne works, but OpenVPN UDP:443 unanswered (server blocks UDP/443) → TCP after 30 s; manual UDP:1194 connects |
+
+Not run there: reboot / Always On at boot and helper restart (lockout risk), router-DNS outage, Allow
+LAN, network pull. They still need the user's home PC.
 
 ---
 
