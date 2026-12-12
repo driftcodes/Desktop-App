@@ -36,7 +36,9 @@ by Windscribe's own servers.
   environment variable cannot make them bypass the proxy. When the VPN disconnects or starts
   reconnecting (the API then goes back to the proxy), a request that was still on its way through the
   tunnel is moved to the proxy, or stopped if it had already started connecting, and retried; it never
-  continues directly. The proxy address may be IPv6 (written like `::1`). A SOCKS5 username or password
+  continues directly. One known gap is being checked in the VM test: a request that was already being
+  handed over for a direct connection at that moment can still open that connection to Windscribe's
+  server address for a moment before it is stopped (no DNS lookup is involved). The proxy address may be IPv6 (written like `::1`). A SOCKS5 username or password
   may be at most 255 bytes (fewer characters with accented or non-Latin letters).
 - **Proxy on this PC (127.x.x.x).** OpenVPN normally adds a route sending its "remote" through your
   physical gateway; behind a proxy that remote is 127.0.0.1, which Windows refuses
