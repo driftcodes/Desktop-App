@@ -33,8 +33,11 @@ by Windscribe's own servers.
   checks and the other API requests go to the proxy by host name (HTTP `CONNECT api.…:443`, or SOCKS5
   with the name), so the proxy (Throne) resolves it, not your router or 1.1.1.1. Where Throne resolves
   it (through the VLESS server or locally) depends on Throne's own DNS settings. A `NO_PROXY`
-  environment variable cannot make them bypass the proxy. A request that started before you changed
-  the proxy finishes the way it started.
+  environment variable cannot make them bypass the proxy. When the VPN disconnects or starts
+  reconnecting (the API then goes back to the proxy), a request that was still on its way through the
+  tunnel is moved to the proxy, or stopped if it had already started connecting, and retried; it never
+  continues directly. The proxy address may be IPv6 (written like `::1`). A SOCKS5 username or password
+  may be at most 255 bytes (fewer characters with accented or non-Latin letters).
 - **Proxy on this PC (127.x.x.x).** OpenVPN normally adds a route sending its "remote" through your
   physical gateway; behind a proxy that remote is 127.0.0.1, which Windows refuses
   (`CONNECTED,ROUTE_ERROR`). The helper starts OpenVPN with `--redirect-private local`, whose `local`

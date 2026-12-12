@@ -271,17 +271,21 @@ Earlier status (kept for history):
   `PATCH_COMMAND` → `cmake/apply_wsnet_patches.cmake`, idempotent: an applied patch is skipped, one that
   neither applies nor is applied stops the build). Patch: `cmake/wsnet-patches/0001-proxied-requests-no-local-dns.patch`
   (details in `cmake/wsnet-patches/README.md`).
-- In wsnet: one proxy decision per request (`RequestData::proxy`, snapshot at `executeRequest()`), proxied
-  requests skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
+- In wsnet: one proxy decision per request (`RequestData::proxy`, snapshot at `executeRequest()`), which
+  only gets stricter: when a proxy or refusal comes into force (tunnel down → the engine sets the proxy
+  again), DNS-pending unproxied requests go through the proxy at once and unproxied requests already in
+  curl are stopped with an error (`moveUnproxiedRequestsToProxy`); proxied requests are never moved off
+  their proxy. Proxied requests skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
   socks5→socks5h / socks4→socks4a, connect timeout 5 s capped by the request's; a set but malformed
   proxy address refuses the request (`CURLE_COULDNT_RESOLVE_PROXY`). Pure rules in the patch's
   `src/httpnetworkmanager/proxypolicy.h`. Fronting (`sniUrl()` + `Host:`) and ECH unchanged.
-- Engine: `ProxySettings::curlAddress()` gives `socks5h://` for SOCKS and `blocked:invalid-proxy-settings`
-  for an enabled but invalid proxy.
+- Engine: `ProxySettings::curlAddress()` gives `socks5h://` for SOCKS, brackets IPv6 literals
+  (`http://[::1]:2080`) and gives `blocked:invalid-proxy-settings` for an enabled but invalid proxy.
 - `overrideIp` callers: wsnet `pingmethod_http.cpp` (HTTP ping) and engine `httpprobes.cpp` (diagnostic
   probes); through a proxy both go by host name. Neither relies on the pinned IP for security (TLS
   verifies the name). Unchanged.
-- Tests: `tools/wsnet-patch-tests/` (12 Google Test tests: real libcurl, fake resolver, fake HTTP/SOCKS5
+- Tests: `tools/wsnet-patch-tests/` (17 Google Test tests, the IPv6 one skips where the machine has no
+  IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
   proxies on 127.0.0.1). wsnet's own suite is not public (its `src/private` is missing from the public
   repo), so the plan's "wsnet tests" live here. Not run by the Windows CI (POSIX sockets); the CI build
   compiles the patched wsnet with MSVC.
@@ -293,7 +297,10 @@ Earlier status (kept for history):
   proxy (resets only Auto-detect and unknown enum values; clears a disabled proxy's fields).
   `ProxyServerController` keeps it too. `ConnectionManager::startAttempt` fails with
   `kProxySettingsInvalid` (25) before anything runs; API requests are refused by wsnet (marker above).
-  INI edits (Linux CLI, `fromIni`) with invalid settings keep the previous ones.
+  INI (Linux CLI, `fromIni`): `ProxyMode` accepts None/Auto-detect/HTTP/SOCKS/SOCKS5 in any case; an
+  invalid or unknown proxy selection keeps a valid proxy already in place, otherwise (first start, or
+  previously none) it is kept and blocked, never "no proxy". SOCKS credentials: at most 255 UTF-8 bytes
+  each (HTTP: 255 characters, as upstream). The GUI stores the proxy address trimmed.
   `FirewallExceptions`: `isProxySet()` now means "a proxy is selected" (`isProxySelected_`), so an invalid
   proxy keeps the proxied (narrower) not-connected exceptions; its non-IP address is not permitted.
 - Credentials: `executeOpenVPN` IPC gets `bool socksAuth` after `socksPort` (all three helpers; macOS
@@ -317,9 +324,14 @@ Earlier status (kept for history):
   `isUdpDropped_`), the factory (new trailing `isSocksUdpEnabled = false` on the interface), the CM gate
   and `OpenVPNConnection::isProxyForwarded`. HTTP + UDP stays `kProxyRequiresTcp`.
 - UDP probe: after the handshake `05 03 00 01 00 00 00 00 00 00`; reply must be REP 0 with an IPv4 relay,
-  not 0.0.0.0, port ≠ 0 → else `kSocksUdpUnavailable` (27).
-- No answer through the relay: OpenVPN's TLS negotiation failure line, or the connect timeout of a SOCKS
-  UDP attempt → `kSocksUdpNoResponse` (28).
+  not 0.0.0.0, port ≠ 0 → else `kSocksUdpUnavailable` (27). No reply (probe timeout) or the connection
+  closed while the UDP reply is awaited is `kSocksUdpUnavailable` too (`socks5::silentEnd`); silence
+  during the greeting or login stays `kProxyHandshakeFailed`.
+- No answer through the relay: OpenVPN's "TLS key negotiation failed to occur" line only (not the
+  generic "TLS handshake failed", which also follows certificate errors), or the connect timeout of a
+  SOCKS UDP attempt → `kSocksUdpNoResponse` (28). Further UDP failures while the attempt is already
+  being retired are ignored (OpenVPN logs one timeout as two lines; the second must not turn the
+  pending TCP fallback into an error).
 - Fallback (`ConnectionManager::handleSocksUdpFailure`, `classifyPrepareError(err, auto, hasTcpFallback)`):
   drop the remaining UDP attempts (`IConnectionAttemptStrategy::dropRemainingUdpAttempts`) and move on to
   OpenVPN TCP through the same proxy (auto walk; imported profile: next TCP remote in file order);
@@ -359,8 +371,10 @@ attempt-strategy and OpenVPN connector suites (stubs in `tools/fork-linux-tests/
 what they reference but never use on Linux; the CM tests that need the real connector factory are
 skipped). It clones wsnet's headers at the pinned commit. Packages (Ubuntu 24.04): `qt6-base-dev
 qt6-base-dev-tools libspdlog-dev libboost-dev libboost-serialization-dev libssl-dev`. Expected at
-hand-off: every line "ok" (connectionmanager 201, connectionattemptstrategy 49, openvpnconnection 51).
-With `CURL_PREFIX=<libcurl >= 8.14>` it also runs `tools/wsnet-patch-tests/run_tests.sh` (12 tests;
+hand-off: every line "ok" (proxysettings 20 / 27 with CLI_ONLY, connectionmanager 202,
+connectionattemptstrategy 49, openvpnconnection 55; wsnet-patch 16 + 1 skipped without IPv6). Each run
+builds every suite from scratch; a suite that does not build is reported as FAIL with its log.
+With `CURL_PREFIX=<libcurl >= 8.14>` it also runs `tools/wsnet-patch-tests/run_tests.sh` (17 tests;
 also needs `libgtest-dev libc-ares-dev`). Ubuntu's libcurl 8.5 lacks `CURLOPT_SSL_SIGNATURE_ALGORITHMS`;
 build curl from source once (e.g. tag `curl-8_17_0`, `-DCURL_USE_OPENSSL=ON -DUSE_ECH=OFF`, about 2
 minutes). The test harness keeps each HTTP manager alive: upstream `~CurlNetworkManager` can miss its
@@ -500,10 +514,11 @@ Roughly in order, each review's findings were verified and fixed with tests:
 ## 10. Deliberate decisions and known limits (tell the user before changing)
 
 Proxy plan (this session):
-- **Proxy decision fixed at request start, in-flight requests not cancelled** on a proxy change (open
-  question 1). The snapshot already guarantees a request never mixes "no lookup" with "no proxy";
-  cancelling would add failures without closing a leak. A request started without a proxy finishes
-  direct (it was allowed to when it started).
+- **Proxy decision fixed at request start, and only ever stricter** (open question 1, revised after the
+  second audit): a proxied request keeps its proxy; an unproxied one is moved to a proxy that comes into
+  force (DNS still pending) or stopped (connection under way), because a request started through the
+  VPN tunnel must not continue directly once the tunnel is gone. Stopped requests are not resent by
+  wsnet (no duplicate POSTs); their callers retry.
 - **`overrideIp` callers unchanged** (question 2): HTTP pings and diagnostic probes; nothing relies on
   the pinned IP for security.
 - **Logout while the proxy is invalid** (question 3): allowed; it is local. The server-side session
@@ -555,6 +570,10 @@ Phase 1 (API DNS):
    again so the app inherits it): the same. Remove it afterwards
    (`reg delete HKCU\Environment /v NO_PROXY /f`).
 4. Repeat 2 across a reconnect and after restarting the Windscribe service with Always On.
+4a. The tunnel-down transition: connected with the proxy set, start the capture, then Disconnect (and
+   separately: turn Wi-Fi off/on so it reconnects). No Windscribe-domain DNS and no TCP to API
+   addresses may leave the Wi-Fi adapter directly in the seconds after; API traffic goes to
+   `127.0.0.1:2080`.
 
 Phase 2 (SOCKS5 + TCP):
 5. Proxy Settings → SOCKS5 `127.0.0.1:2080`, no login: built-in server (OpenVPN TCP) and an imported
