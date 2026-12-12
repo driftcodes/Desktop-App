@@ -1,8 +1,217 @@
+diff --git a/src/dnsresolver/dnsresolver_cares.cpp b/src/dnsresolver/dnsresolver_cares.cpp
+index d1457db..48915d9 100644
+--- a/src/dnsresolver/dnsresolver_cares.cpp
++++ b/src/dnsresolver/dnsresolver_cares.cpp
+@@ -32,9 +32,14 @@ DnsResolver_cares::DnsResolver_cares() : curRequestId_(0)
+ DnsResolver_cares::~DnsResolver_cares()
+ {
+     g_logger->info("DnsResolver_cares destructor started");
+-    finish_ = true;
++    {
++        // under mutex_, so the notification cannot fall between the worker's check and its wait
++        std::lock_guard locker(mutex_);
++        finish_ = true;
++    }
+     condition_.notify_all();
+-    thread_.join();
++    if (thread_.joinable())
++        thread_.join();
+     g_logger->info("DnsResolver_cares destructor finished");
+ }
+ 
+@@ -178,24 +183,20 @@ void DnsResolver_cares::run()
+             }
+         }
+ 
+-        // start new requests from the queue
++        // start new requests from the queue; a lookup cancelled while queued is never sent
+         while (!localQueue.empty()) {
+             QueueItem qi = localQueue.front();
+-            ArgToCaresCallback *arg = new ArgToCaresCallback();     // will be deleted in caresAddrInfoCallback
+-            arg->this_ = this;
+-            arg->qi = qi;
+-            arg->qi.startTime = std::chrono::steady_clock::now();
+-
+-            struct ares_addrinfo_hints hints = {};
+-            switch (arg->qi.ipFamily) {
+-                case IpFamily::kIpv4: hints.ai_family = AF_INET;   break;
+-                case IpFamily::kIpv6: hints.ai_family = AF_INET6;  break;
+-                case IpFamily::kBoth: hints.ai_family = AF_UNSPEC; break;
+-            }
+-            ares_getaddrinfo(channel, arg->qi.hostname.c_str(), nullptr, &hints, caresAddrInfoCallback, arg);
+             localQueue.pop();
++            if (qi.callback->isCanceled()) {
++                forgetRequest(qi.requestId);
++                continue;
++            }
++            submit(channel, qi);
+         }
+ 
++        // stop the queries of lookups cancelled since they were sent (before c-ares retries them)
++        cancelLookupsForRestart(channel);
++
+         // process
+         ares_socket_t sockets[ARES_GETSOCK_MAXNUM];
+         int bitmask = ares_getsock(channel, sockets, ARES_GETSOCK_MAXNUM);
+@@ -220,8 +221,8 @@ void DnsResolver_cares::run()
+         }
+         
+         if (nfds > 0) {
+-            // do not block for longer than kTimeoutMs interval
+-            int timeout_ms = kTimeoutMs;
++            // do not block for longer than kCancelCheckIntervalMs, to notice cancelled lookups in time
++            int timeout_ms = (std::min)(kTimeoutMs, kCancelCheckIntervalMs);   // parenthesised: <windows.h> may define min
+             poll(pfds, nfds, timeout_ms);
+             
+             // Convert poll events to ares_fd_events_t for ares_process_fds
+@@ -253,9 +254,72 @@ void DnsResolver_cares::run()
+     ares_destroy(channel);
+ }
+ 
++void DnsResolver_cares::submit(ares_channel channel, const QueueItem &qi)
++{
++    ArgToCaresCallback *arg = new ArgToCaresCallback();     // will be deleted in caresAddrInfoCallback
++    arg->this_ = this;
++    arg->qi = qi;
++    if (arg->qi.startTime.time_since_epoch().count() == 0)  // keep the first start of a restarted lookup
++        arg->qi.startTime = std::chrono::steady_clock::now();
++
++    struct ares_addrinfo_hints hints = {};
++    switch (arg->qi.ipFamily) {
++        case IpFamily::kIpv4: hints.ai_family = AF_INET;   break;
++        case IpFamily::kIpv6: hints.ai_family = AF_INET6;  break;
++        case IpFamily::kBoth: hints.ai_family = AF_UNSPEC; break;
++    }
++    submitted_[qi.requestId] = arg->qi;     // before the call: c-ares may call back at once
++    ares_getaddrinfo(channel, arg->qi.hostname.c_str(), nullptr, &hints, caresAddrInfoCallback, arg);
++}
++
++void DnsResolver_cares::forgetRequest(std::uint64_t requestId)
++{
++    std::lock_guard locker(mutex_);
++    activeRequests_.erase(requestId);
++}
++
++void DnsResolver_cares::cancelLookupsForRestart(ares_channel channel)
++{
++    bool anyCancelled = false;
++    for (const auto &it : submitted_) {
++        if (it.second.callback->isCanceled()) {
++            anyCancelled = true;
++            break;
++        }
++    }
++    if (!anyCancelled)
++        return;
++
++    isRestarting_ = true;
++    ares_cancel(channel);   // calls caresAddrInfoCallback for every outstanding query, on this thread
++    isRestarting_ = false;
++
++    std::vector<QueueItem> restart;
++    restart.swap(restart_);
++    for (const QueueItem &qi : restart) {
++        if (qi.callback->isCanceled())      // cancelled meanwhile
++            forgetRequest(qi.requestId);
++        else
++            submit(channel, qi);
++    }
++}
++
+ void DnsResolver_cares::caresAddrInfoCallback(void *arg, int status, int timeouts, struct ares_addrinfo *addrinfo)
+ {
+     ArgToCaresCallback *pars = (ArgToCaresCallback *)arg;
++    pars->this_->submitted_.erase(pars->qi.requestId);
++
++    // cancelLookupsForRestart(): a cancelled lookup is dropped, any other is sent again; no callback
++    if (pars->this_->isRestarting_ && status == ARES_ECANCELLED) {
++        if (addrinfo != nullptr)
++            ares_freeaddrinfo(addrinfo);
++        if (pars->qi.callback->isCanceled())
++            pars->this_->forgetRequest(pars->qi.requestId);
++        else
++            pars->this_->restart_.push_back(pars->qi);
++        delete pars;
++        return;
++    }
+ 
+     {
+         std::lock_guard locker(pars->this_->mutex_);
+diff --git a/src/dnsresolver/dnsresolver_cares.h b/src/dnsresolver/dnsresolver_cares.h
+index f57ce25..f54911e 100644
+--- a/src/dnsresolver/dnsresolver_cares.h
++++ b/src/dnsresolver/dnsresolver_cares.h
+@@ -2,6 +2,8 @@
+ 
+ #include <thread>
+ #include <atomic>
++#include <map>
++#include <vector>
+ #include <mutex>
+ #include <queue>
+ #include <set>
+@@ -36,6 +38,9 @@ private:
+ 
+     static constexpr int kTimeoutMs = 2000;  // default value in c-ares, let's leave it as it is
+     static constexpr int kTries = 2; // the number of tries the resolver will try contacting each name server before giving up.
++    // While queries are outstanding the worker wakes at least this often to notice cancelled lookups
++    // (well before c-ares's next retry, kTimeoutMs).
++    static constexpr int kCancelCheckIntervalMs = 100;
+ 
+     struct QueueItem
+     {
+@@ -74,6 +79,21 @@ private:
+     DnsServers dnsServers_;
+     std::uint64_t curRequestId_;
+ 
++    // Worker-thread only (run() and the c-ares callback, which c-ares calls on that thread).
++    // Lookups handed to c-ares and not finished yet.
++    std::map<std::uint64_t, QueueItem> submitted_;
++    // Set while cancelLookupsForRestart() runs ares_cancel(): the cancelled queries go to restart_
++    // (or are dropped if their lookup was cancelled) instead of reporting ARES_ECANCELLED.
++    bool isRestarting_ = false;
++    std::vector<QueueItem> restart_;
++
++    void submit(ares_channel channel, const QueueItem &qi);
++    void forgetRequest(std::uint64_t requestId);
++    // A cancelled lookup must stop producing DNS traffic. c-ares cannot cancel one query, so when a
++    // submitted lookup has been cancelled, all outstanding queries are cancelled and the others are
++    // submitted again at once (one extra query each); their callers see nothing of it.
++    void cancelLookupsForRestart(ares_channel channel);
++
+     void logDnsServersFromSystemConfigurationFrameworkIfChanged(const std::string &servers);
+     DnsServers getDefaultSystemConfiguration();
+ };
 diff --git a/src/httpnetworkmanager/curlnetworkmanager.cpp b/src/httpnetworkmanager/curlnetworkmanager.cpp
-index 6e95db5..c3db323 100644
+index 6e95db5..335fd89 100644
 --- a/src/httpnetworkmanager/curlnetworkmanager.cpp
 +++ b/src/httpnetworkmanager/curlnetworkmanager.cpp
-@@ -76,7 +76,8 @@ bool CurlNetworkManager::init()
+@@ -45,9 +45,22 @@ CurlNetworkManager::CurlNetworkManager(CurlFinishedCallback finishedCallback, Cu
+ CurlNetworkManager::~CurlNetworkManager()
+ {
+     g_logger->info("CurlNetworkManager destructor started");
+-    finish_ = true;
++    {
++        // under mutex_: the worker checks finish_ and starts waiting while holding it, so the
++        // notification cannot fall between the two (a lost wake-up hung join())
++        std::lock_guard locker(mutex_);
++        finish_ = true;
++    }
+     condition_.notify_all();
+-    thread_.join();
++    if (multiHandle_)
++        curl_multi_wakeup(multiHandle_);    // also leave curl_multi_poll at once
++    if (thread_.joinable())
++        thread_.join();
++    // the worker has stopped and removed every handle: release the multi handle (and its sockets)
++    if (multiHandle_) {
++        curl_multi_cleanup(multiHandle_);
++        multiHandle_ = nullptr;
++    }
+ 
+     if (isCurlGlobalInitialized_)
+         curl_global_cleanup();
+@@ -76,7 +89,8 @@ bool CurlNetworkManager::init()
      return true;
  }
  
@@ -12,7 +221,7 @@ index 6e95db5..c3db323 100644
  {
      RequestInfo *requestInfo = new RequestInfo();
      requestInfo->id = requestId;
-@@ -96,7 +97,7 @@ void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shar
+@@ -96,7 +110,7 @@ void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shar
  
      if (requestInfo->curlEasyHandle)  {
          std::lock_guard locker(mutex_);
@@ -21,22 +230,187 @@ index 6e95db5..c3db323 100644
              activeRequests_[requestId] = requestInfo;
              condition_.notify_all();
              curl_multi_wakeup(multiHandle_);
-@@ -116,14 +117,6 @@ void CurlNetworkManager::cancelRequest(std::uint64_t requestId)
-         it->second->isNeedRemoveFromMultiHandle = true;
+@@ -108,20 +122,20 @@ void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shar
+     assert(false);
  }
  
+-void CurlNetworkManager::cancelRequest(std::uint64_t requestId)
++bool CurlNetworkManager::cancelRequest(std::uint64_t requestId)
+ {
+-    std::lock_guard locker(mutex_);
+-    auto it = activeRequests_.find(requestId);
+-    if (it != activeRequests_.end())
++    {
++        // mutex_ is held by the worker for the whole transfer step (see run()), so after this block the
++        // request takes no further step: it is removed before the next one.
++        std::lock_guard locker(mutex_);
++        auto it = activeRequests_.find(requestId);
++        if (it == activeRequests_.end())
++            return false;   // already finished: its result is on its way through finishedCallback_
+         it->second->isNeedRemoveFromMultiHandle = true;
+-}
+-
 -void CurlNetworkManager::setProxySettings(const std::string &address, const std::string &username, const std::string &password)
 -{
 -    std::lock_guard locker(mutex_);
 -    proxySettings_.address = address;
 -    proxySettings_.username = username;
 -    proxySettings_.password = password;
--}
--
++    }
++    if (multiHandle_)
++        curl_multi_wakeup(multiHandle_);    // remove it (and close its socket) now, not after the poll
++    return true;
+ }
+ 
  void CurlNetworkManager::setWhitelistSocketsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > callback)
- {
-     std::lock_guard locker(mutexForWhiteListSockets_);
-@@ -325,7 +318,8 @@ int CurlNetworkManager::curlTrace(CURL *handle, curl_infotype type, char *data,
+@@ -146,16 +160,19 @@ void CurlNetworkManager::run()
+         if (finish_)
+             break;
+ 
++#ifdef WSNET_PATCH_TEST_HOOKS
++        if (testHookIterationStart_)
++            testHookIterationStart_();
++#endif
++
++        // Everything that may touch the network (curl_multi_perform) runs under mutex_ together with
++        // the removal of cancelled requests, so cancelRequest() can never slip in between them: once it
++        // has marked a request, that request is removed before the next transfer step and never takes
++        // one again (a direct request stopped because a proxy came into force cannot start or advance a
++        // connection afterwards). Completion callbacks are called after mutex_ is released.
++        std::vector<std::pair<std::uint64_t, std::shared_ptr<RequestError>>> finished;
+         {
+             std::lock_guard locker(mutex_);
+-            // add curl handles for requests which have not been added
+-            for (auto it = activeRequests_.begin(); it != activeRequests_.end(); ++it) {
+-                if (!it->second->isAddedToMultiHandle) {
+-                    curl_multi_add_handle(multiHandle_, it->second->curlEasyHandle);
+-                    it->second->isAddedToMultiHandle = true;
+-                }
+-            }
+-
+             // check for need to be deleted requests (for cases when the function abort() was called)
+             for (auto it = activeRequests_.begin(); it != activeRequests_.end(); /*++it*/) {  // should not increment it in the for loop
+                 if (it->second->isNeedRemoveFromMultiHandle) {
+@@ -168,38 +185,47 @@ void CurlNetworkManager::run()
+                     ++it;
+                 }
+             }
+-        }
+ 
+-        int still_running;
+-        curl_multi_perform(multiHandle_, &still_running);
+-        // check finished requests
+-        struct CURLMsg *curlMsg = nullptr;
+-        do {
+-            int msgq = 0;
+-            curlMsg = curl_multi_info_read(multiHandle_, &msgq);
+-            if (curlMsg && (curlMsg->msg == CURLMSG_DONE)) {
+-                CURL *curlEasyHandle = curlMsg->easy_handle;
+-                std::uint64_t *pointerId;
+-                curl_easy_getinfo(curlEasyHandle, CURLINFO_PRIVATE, &pointerId);
+-                assert(pointerId != nullptr);
++            // add curl handles for requests which have not been added
++            for (auto it = activeRequests_.begin(); it != activeRequests_.end(); ++it) {
++                if (!it->second->isAddedToMultiHandle) {
++                    curl_multi_add_handle(multiHandle_, it->second->curlEasyHandle);
++                    it->second->isAddedToMultiHandle = true;
++                }
++            }
+ 
+-                curl_off_t totalTime;
+-                curl_easy_getinfo(curlEasyHandle, CURLINFO_TOTAL_TIME_T, &totalTime);
++#ifdef WSNET_PATCH_TEST_HOOKS
++            if (testHookBeforePerform_)
++                testHookBeforePerform_();
++#endif
++
++            int still_running;
++            curl_multi_perform(multiHandle_, &still_running);
++            // check finished requests
++            struct CURLMsg *curlMsg = nullptr;
++            do {
++                int msgq = 0;
++                curlMsg = curl_multi_info_read(multiHandle_, &msgq);
++                if (curlMsg && (curlMsg->msg == CURLMSG_DONE)) {
++                    CURL *curlEasyHandle = curlMsg->easy_handle;
++                    std::uint64_t *pointerId;
++                    curl_easy_getinfo(curlEasyHandle, CURLINFO_PRIVATE, &pointerId);
++                    assert(pointerId != nullptr);
++
++                    curl_off_t totalTime;
++                    curl_easy_getinfo(curlEasyHandle, CURLINFO_TOTAL_TIME_T, &totalTime);
+ 
+-                curl_multi_remove_handle(multiHandle_, curlEasyHandle);
++                    curl_multi_remove_handle(multiHandle_, curlEasyHandle);
+ 
+-                CURLcode result = curlMsg->data.result;
++                    CURLcode result = curlMsg->data.result;
+ 
+-                long httpResponseCode = 0;
+-                curl_easy_getinfo(curlEasyHandle, CURLINFO_RESPONSE_CODE, &httpResponseCode);
++                    long httpResponseCode = 0;
++                    curl_easy_getinfo(curlEasyHandle, CURLINFO_RESPONSE_CODE, &httpResponseCode);
+ 
+-                std::uint64_t id;
+-                long osErrno;
++                    long osErrno = 0;
+ 
+-                //remove request from activeRequests
+-                {
+-                    std::lock_guard locker(mutex_);
+-                    id = *pointerId;
++                    //remove request from activeRequests
++                    const std::uint64_t id = *pointerId;
+                     auto it = activeRequests_.find(id);
+                     assert(it != activeRequests_.end());
+                     assert(it->second->curlEasyHandle == curlEasyHandle);
+@@ -231,18 +257,21 @@ void CurlNetworkManager::run()
+ 
+                     delete it->second;
+                     activeRequests_.erase(id);
+-                }
+ 
+-                std::shared_ptr<RequestError> requestError;
+-                if (result != CURLE_OK) {
+-                    requestError = std::make_shared<RequestError>(result, RequestErrorType::kCurl, osErrno);
+-                } else {
+-                    requestError = std::make_shared<RequestError>(result, RequestErrorType::kCurl);
++                    std::shared_ptr<RequestError> requestError;
++                    if (result != CURLE_OK) {
++                        requestError = std::make_shared<RequestError>(result, RequestErrorType::kCurl, osErrno);
++                    } else {
++                        requestError = std::make_shared<RequestError>(result, RequestErrorType::kCurl);
++                    }
++                    requestError->setHttpResponseCode((int)httpResponseCode);
++                    finished.emplace_back(id, requestError);
+                 }
+-                requestError->setHttpResponseCode((int)httpResponseCode);
+-                finishedCallback_(id, requestError);
+-            }
+-        } while(curlMsg);
++            } while(curlMsg);
++        }
++
++        for (const auto &it : finished)
++            finishedCallback_(it.first, it.second);
+ 
+ 
+         // wait for activity or timeout
+@@ -250,8 +279,12 @@ void CurlNetworkManager::run()
+         curl_multi_poll(multiHandle_, NULL, 0, 1000, &numfds);
+     }
+ 
+-    for (auto it = activeRequests_.begin(); it != activeRequests_.end(); ++it)
++    std::lock_guard locker(mutex_);
++    for (auto it = activeRequests_.begin(); it != activeRequests_.end(); ++it) {
++        if (it->second->isAddedToMultiHandle)
++            curl_multi_remove_handle(multiHandle_, it->second->curlEasyHandle);
+         delete it->second;
++    }
+     activeRequests_.clear();
+ }
+ 
+@@ -325,7 +358,8 @@ int CurlNetworkManager::curlTrace(CURL *handle, curl_infotype type, char *data,
      return 0;
  }
  
@@ -46,7 +420,7 @@ index 6e95db5..c3db323 100644
  {
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_WRITEFUNCTION, writeDataCallback) != CURLE_OK) return false;
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_WRITEDATA, requestInfo) != CURLE_OK) return false;
-@@ -352,8 +346,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+@@ -352,8 +386,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
  
      // timeout for the connect phase, this timeout only limits the connection phase, it has no impact once libcurl has connected
      // I noticed that this time curl distributes equally between all IP addresses of the domain,
@@ -59,7 +433,7 @@ index 6e95db5..c3db323 100644
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_TIMEOUT_MS , timeoutMs) != CURLE_OK) return false;
  
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_XFERINFOFUNCTION, progressCallback) != CURLE_OK) return false;
-@@ -392,9 +388,9 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+@@ -392,9 +428,9 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
      requestInfo->curlLists.push_back(list);
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_HTTPHEADER, list) != CURLE_OK) return false;
  
@@ -71,7 +445,7 @@ index 6e95db5..c3db323 100644
  
      if (!request->echConfig().empty()) {
          std::string tempStr = "ecl:" + request->echConfig();
-@@ -435,9 +431,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+@@ -435,9 +471,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
      return true;
  }
  
@@ -84,7 +458,7 @@ index 6e95db5..c3db323 100644
          std::uint16_t port = request->port();
          if (port == 0) //  use 443 by default
              port = 443;
-@@ -461,7 +458,8 @@ bool CurlNetworkManager::setupResolveHosts(RequestInfo *requestInfo, const std::
+@@ -461,7 +498,8 @@ bool CurlNetworkManager::setupResolveHosts(RequestInfo *requestInfo, const std::
          if (hosts == NULL) return false;
          requestInfo->curlLists.push_back(hosts);
          if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_RESOLVE, hosts) != CURLE_OK) return false;
@@ -94,7 +468,7 @@ index 6e95db5..c3db323 100644
          assert(false);
      }
      return true;
-@@ -482,28 +480,29 @@ bool CurlNetworkManager::setupSslVerification(RequestInfo *requestInfo, const st
+@@ -482,28 +520,29 @@ bool CurlNetworkManager::setupSslVerification(RequestInfo *requestInfo, const st
      return true;
  }
  
@@ -135,10 +509,16 @@ index 6e95db5..c3db323 100644
      }
      return true;
 diff --git a/src/httpnetworkmanager/curlnetworkmanager.h b/src/httpnetworkmanager/curlnetworkmanager.h
-index 534b8d6..aa40e37 100644
+index 534b8d6..9914568 100644
 --- a/src/httpnetworkmanager/curlnetworkmanager.h
 +++ b/src/httpnetworkmanager/curlnetworkmanager.h
-@@ -10,6 +10,7 @@
+@@ -6,10 +6,13 @@
+ #include <atomic>
+ #include <map>
+ #include <condition_variable>
++#include <functional>
++#include <vector>
+ #include "WSNetHttpRequest.h"
  #include "WSNetHttpNetworkManager.h"
  #include "WSNetRequestError.h"
  #include "utils/cancelablecallback.h"
@@ -146,22 +526,36 @@ index 534b8d6..aa40e37 100644
  
  namespace wsnet {
  
-@@ -27,11 +28,11 @@ public:
+@@ -27,10 +30,24 @@ public:
      bool init();
  
      // the calling party must take care that the requestId's are unique
 -    void executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs);
+-    void cancelRequest(std::uint64_t requestId);
+-
+-    void setProxySettings(const std::string &address, const std::string &username, const std::string &password);
 +    // proxy: the request's own proxy decision (see proxypolicy.h); an empty ips list is allowed only for a proxied request
 +    void executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs,
 +                        const proxy_policy::ProxySnapshot &proxy);
-     void cancelRequest(std::uint64_t requestId);
++    // After it returns, the request takes no further network step (no new connection, no more data).
++    // Returns false if it had already finished; its result then arrives through finishedCallback_.
++    bool cancelRequest(std::uint64_t requestId);
++
++#ifdef WSNET_PATCH_TEST_HOOKS
++    // Tests only: called by the worker right before each curl_multi_perform(), with mutex_ held, and
++    // at the start of each iteration, without it.
++    std::function<void()> testHookBeforePerform_;
++    std::function<void()> testHookIterationStart_;
++    size_t activeRequestCountForTests()
++    {
++        std::lock_guard locker(mutex_);
++        return activeRequests_.size();
++    }
++#endif
  
--    void setProxySettings(const std::string &address, const std::string &username, const std::string &password);
--
      void setWhitelistSocketsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > callback);
  
- private:
-@@ -51,13 +52,6 @@ private:
+@@ -51,13 +68,6 @@ private:
      std::thread thread_;
      std::atomic<bool> finish_;
  
@@ -175,7 +569,7 @@ index 534b8d6..aa40e37 100644
      struct RequestInfo {
          std::uint64_t id;
          CurlNetworkManager *curlNetworkManager;
-@@ -99,10 +93,12 @@ private:
+@@ -99,10 +109,12 @@ private:
      static int curlCloseSocketCallback(void *clientp, curl_socket_t curlfd);
      static int curlTrace(CURL *handle, curl_infotype type, char *data, size_t size, void *clientp);
  
@@ -242,7 +636,7 @@ index 8cd4ef4..6e9e527 100644
  private:
      WSNetDnsResolver *dnsResolver_;
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
-index 8696b0c..c02c62f 100644
+index 8696b0c..fcc52e9 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
 @@ -35,13 +35,25 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
@@ -272,7 +666,7 @@ index 8696b0c..c02c62f 100644
      } else {
          DnsCacheResult result;
          // take into account that a SNI domain can be specified
-@@ -60,7 +72,52 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+@@ -60,7 +72,67 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
  
  void HttpNetworkManager_impl::setProxySettings(const std::string &address, const std::string &username, const std::string &password)
  {
@@ -306,14 +700,29 @@ index 8696b0c..c02c62f 100644
 +            continue;
 +        }
 +        const auto elapsedMs = static_cast<std::uint32_t>(utils::since(rd.startTime).count());
-+        if (rd.isDispatched || proxy_.isRefused() || rd.request->timeoutMs() <= elapsedMs) {
-+            g_logger->info("HttpNetworkManager: stopping a direct request because a proxy is now in use");
++        if (rd.isDispatched) {
++            // Its direct connection is under way. When cancelRequest() returns true, curl takes no further
++            // step for it; false means curl had already finished it: its real result is queued and is
++            // delivered as usual (no second completion, nothing replayed).
++            if (!curlNetworkManager_.cancelRequest(requestId))
++                continue;
++            g_logger->info("HttpNetworkManager: stopped a direct request because a proxy is now in use");
++            std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = rd.callbacks;
++            const std::uint64_t userDataId = rd.userDataId;
++            if (rd.request->isRemoveFromWhitelistIpsAfterFinish())
++                removeWhitelistIps(rd.ips);
++            requestsMap_.erase(request);
++            callbacks->callFinished(userDataId, elapsedMs, RequestError::createProxyChanged(), std::string());
++            continue;
++        }
++        if (proxy_.isRefused() || rd.request->timeoutMs() <= elapsedMs) {
++            // still waiting for its DNS answer, nothing sent: refused (or out of time)
 +            dnsCache_.cancel(requestId);
 +            std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = rd.callbacks;
 +            const std::uint64_t userDataId = rd.userDataId;
-+            cancelAndRemoveRequest(request);
++            requestsMap_.erase(request);
 +            callbacks->callFinished(userDataId, elapsedMs, proxy_.isRefused() ? RequestError::createProxyRefused()
-+                                                                               : RequestError::createProxyChanged(), std::string());
++                                                                               : RequestError::createCaresTimeout(), std::string());
 +            continue;
 +        }
 +        // Still waiting for its DNS answer: nothing has been sent to the server yet. Send it through
@@ -326,7 +735,7 @@ index 8696b0c..c02c62f 100644
  }
  
  void HttpNetworkManager_impl::setWhitelistIpsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback>> callback)
-@@ -89,7 +146,9 @@ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result
+@@ -89,7 +161,9 @@ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result
  void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
  {
      auto request = requestsMap_.find(result.id);
@@ -337,7 +746,7 @@ index 8696b0c..c02c62f 100644
  
      if (request->second.callbacks->isCanceled()) { // the request was canceled
          requestsMap_.erase(request);
-@@ -113,7 +172,8 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+@@ -113,7 +187,8 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
      if (request->second.request->isWhiteListIps())
          whitelistIps(result.ips);
  
@@ -348,7 +757,7 @@ index 8696b0c..c02c62f 100644
  
  void HttpNetworkManager_impl::onCurlFinishedCallback(std::uint64_t requestId, std::shared_ptr<WSNetRequestError> error)
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.h b/src/httpnetworkmanager/httpnetworkmanager_impl.h
-index 67ea691..371b03c 100644
+index 67ea691..e5261e5 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.h
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.h
 @@ -6,6 +6,7 @@
@@ -359,7 +768,18 @@ index 67ea691..371b03c 100644
  #include "utils/cancelablecallback.h"
  
  namespace wsnet {
-@@ -47,8 +48,16 @@ private:
+@@ -31,6 +32,10 @@ public:
+ 
+     void clearDnsCache();
+ 
++#ifdef WSNET_PATCH_TEST_HOOKS
++    CurlNetworkManager &curlNetworkManagerForTests() { return curlNetworkManager_; }
++#endif
++
+ private:
+     boost::asio::io_context &io_context_;
+     DnsCache dnsCache_;
+@@ -47,8 +52,16 @@ private:
          std::chrono::steady_clock::time_point startTime;
          std::vector<std::string> ips;
          std::string data;
@@ -376,7 +796,7 @@ index 67ea691..371b03c 100644
      std::map<std::uint64_t, RequestData> requestsMap_;
      std::uint64_t curRequestId_ = 0;
  
-@@ -68,6 +77,7 @@ private:
+@@ -68,6 +81,7 @@ private:
      void whitelistIps(const std::vector<std::string> &ips);
      void removeWhitelistIps(const std::vector<std::string> &ips);
  
@@ -386,7 +806,7 @@ index 67ea691..371b03c 100644
  
 diff --git a/src/httpnetworkmanager/proxypolicy.h b/src/httpnetworkmanager/proxypolicy.h
 new file mode 100644
-index 0000000..95882e8
+index 0000000..40a043e
 --- /dev/null
 +++ b/src/httpnetworkmanager/proxypolicy.h
 @@ -0,0 +1,174 @@
@@ -558,7 +978,7 @@ index 0000000..95882e8
 +inline std::uint32_t connectTimeoutMs(std::size_t ipCount, bool isProxied, std::uint32_t requestTimeoutMs)
 +{
 +    if (ipCount == 0 && isProxied)
-+        return std::min(kProxiedConnectTimeoutMs, requestTimeoutMs);
++        return (std::min)(kProxiedConnectTimeoutMs, requestTimeoutMs);   // parenthesised: <windows.h> may define min
 +    return static_cast<std::uint32_t>(kConnectTimeoutPerIpMs * ipCount);
 +}
 +

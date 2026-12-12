@@ -15,6 +15,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <set>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
@@ -110,8 +112,10 @@ private:
 class FakeRequest : public WSNetHttpRequest
 {
 public:
-    // url must be "https://<hostname>:<port>/<path>"
-    FakeRequest(std::string hostname, std::uint16_t port) : hostname_(std::move(hostname)), port_(port) {}
+    // url: "<scheme>://<hostname>:<port>/check". Plain http keeps a direct request open against a
+    // server that never answers (with https, the harness's stock curl/OpenSSL fails the TLS setup at once).
+    FakeRequest(std::string hostname, std::uint16_t port, std::string scheme = "https")
+        : hostname_(std::move(hostname)), port_(port), scheme_(std::move(scheme)) {}
 
     std::string url() const override { return makeUrl(hostname_); }
     std::uint32_t timeoutMs() const override { return 5000; }
@@ -148,9 +152,10 @@ public:
     IpFamily ipFamily() const override { return IpFamily::kIpv4; }
 
 private:
-    std::string makeUrl(const std::string &host) const { return "https://" + host + ":" + std::to_string(port_) + "/check"; }
+    std::string makeUrl(const std::string &host) const { return scheme_ + "://" + host + ":" + std::to_string(port_) + "/check"; }
     std::string hostname_;
     std::uint16_t port_;
+    std::string scheme_;
     std::string sniDomain_;
     std::string overrideIp_;
 };
@@ -324,8 +329,9 @@ struct Result {
 class Harness
 {
 public:
-    // Never destroyed: upstream ~CurlNetworkManager can miss its own wake-up (finish_ is set and
-    // notified without the mutex) and hang in join(). Each test's manager is left idle instead.
+    // Never destroyed, so a test's late curl callbacks cannot reach a dead harness. (The hang in
+    // upstream ~CurlNetworkManager that first required this is fixed by the patch; see
+    // HttpManagerStartAndStopNeverHangs.)
     static Harness &create() { return *new Harness(); }
 
 private:
@@ -361,6 +367,18 @@ public:
         return false;
     }
 
+    // wait, without running the event loop, until curl holds no request (finished ones are then queued)
+    bool waitForCurlIdle(std::chrono::milliseconds timeout)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (impl_.curlNetworkManagerForTests().activeRequestCountForTests() == 0)
+                return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    }
+
     // run the event loop without answering DNS lookups until done() (or the timeout)
     bool pumpWithoutDnsUntil(const std::function<bool()> &done, std::chrono::milliseconds timeout = 5000ms)
     {
@@ -370,15 +388,21 @@ public:
             io_.run_for(20ms);
             if (done())
                 return true;
+            std::this_thread::sleep_for(2ms);
         }
         return false;
     }
 
-    // run the event loop without answering DNS lookups
+    // run the event loop without answering DNS lookups, for the whole duration (run_for() alone
+    // returns at once when nothing is queued, which would make "wait, then check" check too early)
     void pumpWithoutDns(std::chrono::milliseconds duration)
     {
-        io_.restart();
-        io_.run_for(duration);
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < deadline) {
+            io_.restart();
+            io_.run_for(10ms);
+            std::this_thread::sleep_for(5ms);
+        }
     }
 
     // everything logged in this test (curl's trace of a failed request included)
@@ -654,7 +678,7 @@ TEST_F(ProxiedRequests, DirectConnectionUnderWayIsStoppedWhenAProxyIsSet)
     FakeServer direct(FakeServer::Kind::kHold);   // accepts, never answers
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
     Harness &h = Harness::create();
-    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port()));
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port(), "http"));
     h.resolver().completePending();
     ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return direct.records().size() == 1; }));
     EXPECT_FALSE(r->finished);
@@ -665,6 +689,181 @@ TEST_F(ProxiedRequests, DirectConnectionUnderWayIsStoppedWhenAProxyIsSet)
     h.pumpWithoutDns(300ms);
     EXPECT_EQ(direct.records().size(), 1u);   // no new direct connection
     EXPECT_TRUE(proxy.records().empty());     // not resent automatically: the caller retries
+}
+
+namespace {
+// Records when curl creates each socket. wsnet's socket-whitelist callback gets the set of open
+// sockets right after a socket is created (before connect()) and again after one is closed; a new
+// member of the set is a creation.
+struct SocketLog {
+    std::mutex mutex;
+    std::set<int> open;
+    std::vector<std::chrono::steady_clock::time_point> created;
+    std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback>> callback()
+    {
+        return std::make_shared<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback>>(
+            [this](const std::set<int> &sockets) {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (int s : sockets) {
+                    if (!open.count(s))
+                        created.push_back(std::chrono::steady_clock::now());
+                }
+                open = sockets;
+            });
+    }
+    size_t count()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return created.size();
+    }
+    size_t createdAfter(std::chrono::steady_clock::time_point t)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        size_t n = 0;
+        for (auto c : created)
+            n += c > t ? 1 : 0;
+        return n;
+    }
+};
+
+// One-shot rendezvous between the curl worker (in a test hook) and the test thread.
+struct Rendezvous {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool armed = false;
+    bool reached = false;
+    bool released = false;
+
+    // worker side: signal, then wait (at most `timeout`) for release
+    void arrive(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!armed || reached)
+            return;
+        reached = true;
+        cv.notify_all();
+        cv.wait_for(lock, timeout, [this] { return released; });
+    }
+    bool isReached()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return reached;
+    }
+    void release()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        cv.notify_all();
+    }
+};
+} // namespace
+
+TEST_F(ProxiedRequests, SocketLogSeesDirectSockets)
+{
+    // sanity for the tests below: a direct request's socket is recorded when it is created
+    FakeServer direct(FakeServer::Kind::kHold);
+    Harness &h = Harness::create();
+    SocketLog sockets;
+    h.impl().setWhitelistSocketsCallback(sockets.callback());
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port(), "http"));
+    h.resolver().completePending();
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return direct.records().size() == 1; }));
+    EXPECT_EQ(sockets.count(), 1u);
+    h.impl().setProxySettings("blocked:invalid-proxy-settings", "", "");   // stop it
+}
+
+TEST_F(ProxiedRequests, NoDirectConnectionStepAfterTheCancelIsAcknowledged)
+{
+    // The proxy comes into force while the curl worker is between its removal check and the transfer
+    // step that would open the direct connection. Once setProxySettings() has returned (the cancel is
+    // acknowledged), curl must not create a socket for the direct request.
+    FakeServer direct(FakeServer::Kind::kHold);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    SocketLog sockets;
+    h.impl().setWhitelistSocketsCallback(sockets.callback());
+    Rendezvous window;
+    h.impl().curlNetworkManagerForTests().testHookBeforePerform_ = [&] { window.arrive(500ms); };
+    {
+        std::lock_guard<std::mutex> lock(window.mutex);
+        window.armed = true;
+    }
+
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port(), "http"));
+    h.resolver().completePending();
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return window.isReached(); }));   // dispatched; worker in the window
+
+    h.impl().setProxySettings(proxy.url("http"), "", "");
+    const auto acknowledged = std::chrono::steady_clock::now();
+    window.release();
+
+    ASSERT_TRUE(r->finished);
+    EXPECT_FALSE(r->error->isSuccess());
+    h.pumpWithoutDns(400ms);
+    EXPECT_EQ(sockets.createdAfter(acknowledged), 0u) << "a direct socket was opened after the cancel was acknowledged";
+    EXPECT_TRUE(proxy.records().empty());
+}
+
+TEST_F(ProxiedRequests, DirectRequestCancelledBeforeItsFirstStepNeverConnects)
+{
+    // Dispatched to curl but not yet started (the worker has not reached it): cancelled there, it never
+    // opens a socket.
+    FakeServer direct(FakeServer::Kind::kHold);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    SocketLog sockets;
+    h.impl().setWhitelistSocketsCallback(sockets.callback());
+    Rendezvous start;
+    h.impl().curlNetworkManagerForTests().testHookIterationStart_ = [&] { start.arrive(3000ms); };
+    {
+        std::lock_guard<std::mutex> lock(start.mutex);
+        start.armed = true;
+    }
+
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port(), "http"));
+    h.resolver().completePending();
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return start.isReached(); }));
+
+    h.impl().setProxySettings(proxy.url("http"), "", "");
+    start.release();
+
+    ASSERT_TRUE(r->finished);
+    EXPECT_FALSE(r->error->isSuccess());
+    h.pumpWithoutDns(400ms);
+    EXPECT_EQ(sockets.count(), 0u);
+    EXPECT_TRUE(direct.records().empty());
+}
+
+TEST_F(ProxiedRequests, DirectRequestFinishedJustBeforeTheProxyKeepsItsResult)
+{
+    // curl finished the direct request; its result is still queued on the event loop when the proxy
+    // comes into force. The real result is delivered, once; it is not replaced by a cancellation.
+    FakeServer direct(FakeServer::Kind::kDirect);   // accepts and closes: curl fails at once
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    int completions = 0;
+    std::shared_ptr<WSNetRequestError> error;
+    auto callbacks = std::make_shared<HttpNetworkManagerCallbacks>(
+        [&](std::uint64_t, std::uint32_t, std::shared_ptr<WSNetRequestError> e, const std::string &) {
+            ++completions;
+            error = e;
+        },
+        nullptr, nullptr);
+    // a pinned IP is handed to curl inside executeRequest(), so the event loop never has to run before
+    // the proxy change: curl's result stays queued on it
+    auto request = std::make_shared<FakeRequest>(kApiHost, direct.port());
+    request->setOverrideIp("127.0.0.1");
+    h.impl().executeRequest(request, 7, callbacks);
+    ASSERT_TRUE(h.waitForCurlIdle(3000ms));                 // curl done, result queued, loop not run
+    ASSERT_EQ(direct.records().size(), 1u);
+
+    h.impl().setProxySettings(proxy.url("http"), "", "");
+    EXPECT_EQ(completions, 0);
+    h.pumpWithoutDns(300ms);
+    EXPECT_EQ(completions, 1);
+    ASSERT_TRUE(error);
+    EXPECT_NE(error->toString(), RequestError::createProxyChanged()->toString());
+    EXPECT_TRUE(proxy.records().empty());
 }
 
 TEST_F(ProxiedRequests, PendingDirectRequestIsRefusedByAnUnusableProxy)
@@ -743,4 +942,30 @@ TEST_F(ProxiedRequests, InheritedProxyEnvironmentIsNotUsedForTheProxiedPath)
     ASSERT_TRUE(h.waitFinished(r));
     EXPECT_EQ(configured.records().size(), 1u);
     EXPECT_TRUE(inherited.records().empty());
+}
+
+TEST_F(ProxiedRequests, HttpManagerStartAndStopNeverHangs)
+{
+    // ~CurlNetworkManager could miss its own wake-up and hang in join(); now it cannot.
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread worker([&] {
+        for (int i = 0; i < 20000; ++i) {
+            boost::asio::io_context io;
+            FakeResolver resolver;
+            HttpNetworkManager_impl impl(io, &resolver);
+            EXPECT_TRUE(impl.init());
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        done = true;
+        cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!cv.wait_for(lock, std::chrono::seconds(90), [&] { return done; })) {
+        fprintf(stderr, "HANG: 20000 HTTP manager start/stop cycles did not finish within 90 s\n");
+        std::_Exit(1);
+    }
+    lock.unlock();
+    worker.join();
 }
