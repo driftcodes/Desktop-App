@@ -54,27 +54,50 @@ sed -e '/cmakedefine/d' -e 's/@[A-Z_]*@/0/g' $C/version/ws_version.h.in > "$G/ve
 # (escaped for the eval in qt_suite)
 DEFS='-DWINDSCRIBE_BUILD_TESTS -DWS_OPENVPN_VERSION=\"x\" -DWS_OVPN_MGMT_SOCKET=\"x\" -DWS_APP_IDENTIFIER=\"x\" -DWS_PRODUCT_NAME=\"x\" -DWS_PRODUCT_NAME_LOWER=\"x\"'
 
-# Compiles sources (incrementally) into $1/o and links $1/test. moc runs on the given headers.
+# Builds $1/test from scratch every time (moc, compile, link), so a header change can never leave a
+# stale object or binary behind. Returns non-zero, with no test binary, if any step fails; the log is
+# in $1.log.
 # Usage: qt_suite dir "headers" "sources" "extra flags" "extra libs"
 qt_suite() {
     local dir="$1" headers="$2" sources="$3" flags="$4" libs="$5" h f o
+    rm -rf "$dir"
     mkdir -p "$dir/o"
-    for h in $headers; do
-        o="$dir/moc_$(basename "$h" .h).cpp"
-        [ -f "$o" ] && [ "$o" -nt "$h" ] || eval "$MOC $DEFS $flags $h -o $o" 2>/dev/null
-    done
-    for f in $sources "$dir"/moc_*.cpp; do
-        o="$dir/o/$(echo "$f" | tr '/' '_').o"
-        if [ ! -f "$o" ] || [ "$f" -nt "$o" ]; then
-            eval "g++ -std=c++17 -fPIC -w -fno-access-control -c $DEFS $flags $f -o $o" || { echo "compile failed: $f" >&2; return 1; }
-        fi
-    done
-    eval "g++ $dir/o/*.o $QTL $libs -o $dir/test"
+    {
+        for h in $headers; do
+            o="$dir/moc_$(basename "$h" .h).cpp"
+            eval "$MOC $DEFS $flags $h -o $o" || { echo "moc failed: $h"; return 1; }
+            # a header without Q_OBJECT gives an empty file: nothing to compile
+            [ -s "$o" ] || rm -f "$o"
+        done
+        for f in $sources "$dir"/moc_*.cpp; do
+            [ -f "$f" ] || { echo "missing source: $f"; return 1; }
+            o="$dir/o/$(echo "$f" | tr '/' '_').o"
+            eval "g++ -std=c++17 -fPIC -w -fno-access-control -c $DEFS $flags $f -o $o" || { echo "compile failed: $f"; return 1; }
+        done
+        eval "g++ $dir/o/*.o $QTL $libs -o $dir/test" || { echo "link failed"; return 1; }
+    } >"$dir.log" 2>&1
+}
+
+# Runs a suite built by qt_suite, or records why it could not be built.
+# Usage: run_suite name dir build-status [test arguments...]
+run_suite() {
+    local name="$1" dir="$2" status="$3"
+    shift 3
+    if [ "$status" -ne 0 ] || [ ! -x "$dir/test" ]; then
+        failures=$((failures + 1))
+        tail -20 "$dir.log"
+        summary+=("FAIL  $name: did not build (see $dir.log)")
+        return
+    fi
+    local out
+    out=$(cd "$work" && "$dir/test" "$@" 2>&1)
+    record "$name" "$out"
 }
 
 ENGINE_INC="-I$here/stubs/qt -I$G -Isrc/client/engine -Isrc/client/engine/utils -I$E -I$CT -I$C -I$W/include $QTI"
 
-# 1. Portable helper tests
+# 1. Portable helper tests (rebuilt every time; a failed build leaves no binary to run)
+rm -f "$work/scopedpermits" "$work/openvpnproxyargs" "$work/proxyprotocols"
 out=$(g++ -std=c++17 -Wall -Wextra -Isrc/helper/windows -I$C src/helper/windows/tests/scopedpermits.test.cpp $C/types/ipaddress.cpp -o "$work/scopedpermits" 2>&1 && "$work/scopedpermits")
 record scopedpermits "$out"
 out=$(g++ -std=c++17 -Wall -Wextra src/helper/windows/tests/openvpnproxyargs.test.cpp -o "$work/openvpnproxyargs" 2>&1 && "$work/openvpnproxyargs")
@@ -88,39 +111,40 @@ record proxyprotocols "$out"
 d="$work/firewallpolicy"
 qt_suite "$d" "$E/firewall/firewallcontroller.h $E/firewall/tests/firewallpolicy.test.h" \
     "$E/firewall/tests/firewallpolicy.test.cpp $here/stubs/fw_stubs.cpp $E/firewall/firewallcontroller.cpp $E/firewall/firewallexceptions.cpp $E/firewall/firewallpolicy.cpp $E/firewall/uniqueiplist.cpp $C/utils/hardcodedsettings.cpp $C/types/proxysettings.cpp $C/utils/networkingvalidation.cpp" \
-    "-I$here/stubs/fw -I$E -Isrc/client/engine -I$C $QTI" "" >/dev/null 2>&1
-out=$("$d/test" 2>&1); record firewallpolicy "$out"
+    "-I$here/stubs/fw -I$E -Isrc/client/engine -I$C $QTI" ""
+run_suite firewallpolicy "$d" $?
 
 # 4. Proxy settings (Qt Test), also with the Linux CLI's INI code (CLI_ONLY)
 for variant in default cli; do
     d="$work/proxysettings-$variant"; extra=""; [ $variant = cli ] && extra="-DCLI_ONLY"
     qt_suite "$d" "$C/tests/proxysettings.test.h" \
         "$C/tests/proxysettings.test.cpp $here/stubs/ps_stubs.cpp $C/types/proxysettings.cpp $C/utils/networkingvalidation.cpp" \
-        "$extra -I$C -I$C/tests $QTI" "" >/dev/null 2>&1
-    out=$("$d/test" 2>&1); record "proxysettings ($variant)" "$out"
+        "$extra -I$C -I$C/tests $QTI" ""
+    run_suite "proxysettings ($variant)" "$d" $?
 done
 
 # 5. Connection manager (Qt Test; the tests that need the real connector factory are skipped)
 d="$work/connectionmanager"
 qt_suite "$d" "$CT/connectionmanager.test.h $CT/fakes.h $E/connectionmanager/connectionmanager.h $E/connectionmanager/attemptstrategy/iconnectionattemptstrategy.h $E/connectionmanager/connectors/iconnection.h $E/dns/dnsconfigurator.h $E/dns/idnsconfigurator.h $E/helper/ihelperbackend.h $E/sleepevents/isleepevents.h $E/networkdetectionmanager/inetworkdetectionmanager.h $E/dns/ctrldmanager/ictrldmanager.h $E/locationsmodel/baselocationinfo.h $C/utils/extraconfig.h" \
     "$CT/connectionmanager.test.cpp $E/connectionmanager/connectionmanager.cpp $E/connectionmanager/classifyconnecterror.cpp $CT/extraconfig_mock.cpp $E/dns/dnsconfigurator.cpp $here/stubs/cm_stubs.cpp $E/helper/helper_linux.cpp $E/helper/helper_posix.cpp $E/adaptergatewayinfo.cpp $C/utils/log/categories.cpp $C/utils/log/logger.cpp $C/types/proxysettings.cpp $C/types/protocol.cpp $C/types/connectionsettings.cpp $C/types/connecteddnsinfo.cpp $C/types/ipaddress.cpp $C/types/enums.cpp $C/utils/networkingvalidation.cpp $E/locationsmodel/baselocationinfo.cpp" \
-    "$ENGINE_INC" "-lspdlog -lfmt -lboost_serialization" >/dev/null 2>&1
-out=$(cd "$work" && "$d/test" $("$d/test" -functions 2>/dev/null | sed 's/()//' | grep -v ConnectionFactory) 2>&1)
-record connectionmanager "$out"
+    "$ENGINE_INC" "-lspdlog -lfmt -lboost_serialization"
+status=$?
+functions=$([ "$status" -eq 0 ] && "$d/test" -functions 2>/dev/null | sed 's/()//' | grep -v ConnectionFactory)
+run_suite connectionmanager "$d" "$status" $functions
 
 # 6. Attempt strategies (Qt Test)
 d="$work/connectionattemptstrategy"
 qt_suite "$d" "$CT/connectionattemptstrategy.test.h $E/connectionmanager/attemptstrategy/iconnectionattemptstrategy.h $E/connectionmanager/attemptstrategy/autoconnectionattemptstrategy.h $E/connectionmanager/attemptstrategy/customconfigconnectionattemptstrategy.h $E/connectionmanager/attemptstrategy/manualconnectionattemptstrategy.h $E/locationsmodel/baselocationinfo.h $E/locationsmodel/mutablelocationinfo.h $E/locationsmodel/customconfiglocationinfo.h $C/utils/extraconfig.h" \
     "$CT/connectionattemptstrategy.test.cpp $CT/extraconfig_mock.cpp $(ls $E/connectionmanager/attemptstrategy/*.cpp | grep -v emergency | tr '\n' ' ') $E/locationsmodel/baselocationinfo.cpp $E/locationsmodel/mutablelocationinfo.cpp $E/locationsmodel/customconfiglocationinfo.cpp $E/locationsmodel/nodeselectionalgorithm.cpp $E/customconfigs/ovpncustomconfig.cpp $E/customconfigs/wireguardcustomconfig.cpp $E/customconfigs/parseovpnconfigline.cpp $E/customconfigs/ovpnroutingpolicy.cpp $E/customconfigs/ovpncredentialinliner.cpp $C/utils/log/categories.cpp $C/types/proxysettings.cpp $C/types/protocol.cpp $C/types/connectionsettings.cpp $C/types/enums.cpp $C/types/locationid.cpp $C/utils/networkingvalidation.cpp $C/api_responses/portmap.cpp $C/api_responses/node.cpp $C/api_responses/amneziawgunblockparams.cpp $E/wireguardconfig/wireguardconfig.cpp $C/utils/log/logger.cpp $C/utils/log/clean_sensitive_info.cpp $here/stubs/cas_stubs.cpp" \
-    "$ENGINE_INC" "-lspdlog -lfmt -lcrypto" >/dev/null 2>&1
-out=$(cd "$work" && "$d/test" 2>&1); record connectionattemptstrategy "$out"
+    "$ENGINE_INC" "-lspdlog -lfmt -lcrypto"
+run_suite connectionattemptstrategy "$d" $?
 
 # 7. OpenVPN connector (Qt Test; the SOCKS5 probe runs against fake proxies on 127.0.0.1)
 d="$work/openvpnconnection"; O=$E/connectionmanager/connectors/openvpn
 qt_suite "$d" "$CT/openvpnconnection.test.h $CT/fakes.h $O/openvpnconnection.h $O/stunnelmanager.h $O/wstunnelmanager.h $E/connectionmanager/connectors/iconnection.h $E/helper/ihelperbackend.h $C/utils/extraconfig.h $E/locationsmodel/baselocationinfo.h $E/connectionmanager/attemptstrategy/iconnectionattemptstrategy.h $E/sleepevents/isleepevents.h $E/networkdetectionmanager/inetworkdetectionmanager.h $E/dns/ctrldmanager/ictrldmanager.h" \
     "$CT/openvpnconnection.test.cpp $CT/extraconfig_mock.cpp $O/openvpnconnection.cpp $O/makeovpnfile.cpp $O/stunnelmanager.cpp $O/wstunnelmanager.cpp $O/availableport.cpp $E/helper/helper_linux.cpp $E/helper/helper_posix.cpp $E/adaptergatewayinfo.cpp $E/customconfigs/ovpnroutingpolicy.cpp $E/customconfigs/parseovpnconfigline.cpp $C/utils/log/categories.cpp $C/utils/log/logger.cpp $C/types/proxysettings.cpp $C/types/protocol.cpp $C/types/enums.cpp $C/types/ipaddress.cpp $C/utils/networkingvalidation.cpp $E/locationsmodel/baselocationinfo.cpp $C/api_responses/servercredentials.cpp $C/api_responses/amneziawgunblockparams.cpp $E/firewall/firewallpolicy.cpp $E/firewall/firewallexceptions.cpp $E/firewall/uniqueiplist.cpp $C/utils/hardcodedsettings.cpp $here/stubs/cm_stubs.cpp $here/stubs/ovc_stubs.cpp" \
-    "$ENGINE_INC" "-lspdlog -lfmt -lboost_serialization -lcrypto" >/dev/null 2>"$d.log"
-out=$(cd "$work" && "$d/test" 2>&1); record openvpnconnection "$out"
+    "$ENGINE_INC" "-lspdlog -lfmt -lboost_serialization -lcrypto"
+run_suite openvpnconnection "$d" $?
 
 # 8. wsnet patch tests (need a libcurl >= 8.14)
 if [ -n "${CURL_PREFIX:-}" ]; then

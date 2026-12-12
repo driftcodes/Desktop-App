@@ -182,7 +182,8 @@ jobs:
 
       # The packaged OpenVPN is patched with Windscribe's own config-file allowlist (fatal for anything
       # unlisted). Start it the way the helper does for an imported TCP profile behind a proxy on this
-      # PC (HTTP, and SOCKS with and without "stdin"), and fail if any option is rejected.
+      # PC (HTTP, and SOCKS with and without "stdin", for a TCP and a UDP profile), and fail if any
+      # option is rejected.
       # --management-hold parks it right after option parsing, before any network or adapter work.
       - name: Smoke-test the packaged OpenVPN with proxy options
         shell: pwsh
@@ -191,12 +192,11 @@ jobs:
           if (-not $exe) { throw "OpenVPN executable not found in build/temp/InstallerFiles" }
           $dir = Join-Path $env:RUNNER_TEMP 'ovpn-smoke'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $config = Join-Path $dir 'config.ovpn'
-          # The file as the helper writes it: only lines on its allowlist. dev, management, verb and
+          # The files as the helper writes them: only lines on its allowlist. dev, management, verb and
           # the proxy are helper-owned: they go on the command line and are fatal in the file.
-          @(
+          # One TCP profile and one UDP profile (OpenVPN UDP through SOCKS5, phase 3).
+          $common = @(
             'client'
-            'proto tcp-client'
             'nobind'
             'persist-key'
             'persist-tun'
@@ -212,22 +212,29 @@ jobs:
             'MIIBAAAAAAAAAAAA'
             '-----END CERTIFICATE-----'
             '</ca>'
-            'remote 192.0.2.10 443 tcp'
-          ) | Set-Content -Path $config -Encoding ascii
-          # The proxy arguments the helper passes: HTTP; SOCKS without a username; SOCKS with one ("stdin").
-          $proxyVariants = @(
-            ,@('--http-proxy', '127.0.0.1', '2080', 'auto')
-            ,@('--socks-proxy', '127.0.0.1', '2080')
-            ,@('--socks-proxy', '127.0.0.1', '2080', 'stdin')
+          )
+          $tcpConfig = Join-Path $dir 'config-tcp.ovpn'
+          $udpConfig = Join-Path $dir 'config-udp.ovpn'
+          ($common + @('proto tcp-client', 'remote 192.0.2.10 443 tcp')) | Set-Content -Path $tcpConfig -Encoding ascii
+          ($common + @('proto udp', 'remote 192.0.2.10 1194 udp')) | Set-Content -Path $udpConfig -Encoding ascii
+          # The proxy arguments the helper passes: HTTP; SOCKS without a username; SOCKS with one ("stdin");
+          # and SOCKS with a UDP profile, with and without "stdin".
+          $variants = @(
+            @{ Config = $tcpConfig; Args = @('--http-proxy', '127.0.0.1', '2080', 'auto') }
+            @{ Config = $tcpConfig; Args = @('--socks-proxy', '127.0.0.1', '2080') }
+            @{ Config = $tcpConfig; Args = @('--socks-proxy', '127.0.0.1', '2080', 'stdin') }
+            @{ Config = $udpConfig; Args = @('--socks-proxy', '127.0.0.1', '2080') }
+            @{ Config = $udpConfig; Args = @('--socks-proxy', '127.0.0.1', '2080', 'stdin') }
           )
           $i = 0
-          foreach ($proxyArgs in $proxyVariants) {
+          foreach ($variant in $variants) {
             $i++
+            $proxyArgs = $variant.Args
             $log = Join-Path $dir "openvpn-$i.log"
-            $ovpnArgs = @('--config', $config, '--management', '127.0.0.1', '0', '--management-query-passwords',
+            $ovpnArgs = @('--config', $variant.Config, '--management', '127.0.0.1', '0', '--management-query-passwords',
                       '--management-hold', '--verb', '3', '--dev', 'tun', '--disable-dco') + $proxyArgs +
                       @('--redirect-private', 'local')
-            Write-Output "Proxy arguments: $($proxyArgs -join ' ')"
+            Write-Output "Profile: $(Split-Path -Leaf $variant.Config); proxy arguments: $($proxyArgs -join ' ')"
             $p = Start-Process -FilePath $exe.FullName -ArgumentList $ovpnArgs -RedirectStandardOutput $log -PassThru -NoNewWindow
             Start-Sleep -Seconds 8
             $exited = $p.HasExited
@@ -244,7 +251,7 @@ jobs:
               throw "OpenVPN did not reach its management interface within 8 seconds (see the log above)."
             }
           }
-          Write-Output "The packaged OpenVPN accepted the proxy (HTTP and SOCKS) and route options."
+          Write-Output "The packaged OpenVPN accepted the proxy (HTTP, SOCKS; TCP and UDP profiles) and route options."
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
