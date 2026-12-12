@@ -32,22 +32,45 @@ API requests that go through a proxy no longer resolve the API host with local D
      can never go to them. (Upstream, and before this fix, the new DNS servers could take effect while
      the posted transition was still waiting for the event loop: a request queued just before ran
      under the old decision and resolved at the new servers, and a resolver restart re-sent pending API
-     lookups there.) A DNS answer already queued on the event loop no longer starts a direct
-     connection once the proxy is set. `executeRequest()` holds `proxyMutex_` from taking its decision
-     until its lookup is in `DnsCache`, so a request in the middle of starting is caught too.
+     lookups there.) `executeRequest()` holds `proxyMutex_` from taking its decision until its lookup is
+     in `DnsCache`, so a request in the middle of starting is caught too.
+     **No direct request is handed to curl after this call has returned** if it was decided before it.
+     Transitions are numbered (`restrictions_`, grown by each proxy or refusal; each request records the
+     number it was decided under, `decidedAt`). A direct request's final hand-off to curl
+     (`onDnsResolvedImpl`, for a fresh or cached DNS answer and for a pinned IP alike) checks the
+     decision again and registers the request with curl **under `proxyMutex_`**, which this call also
+     takes, so it waits for a hand-off already under way and none can follow it. The check compares
+     numbers, not the current proxy: after "proxy, then none" in quick succession the current value is
+     "none" again, but a request decided before the proxy still may not go direct. The re-check comes
+     after the whitelist-IPs callback, which may block for a long time: the engine's waits until its
+     thread has updated the firewall, and that thread may be the one setting the proxy (before, a
+     request resumed there and was handed to curl directly after this call had returned: reproduced
+     with direct TCP connections). A request found obsolete stays for its posted transition (proxy or
+     refusal); the whitelist entries it had just added (no other request had them) are removed again,
+     shared ones are kept, and its completion removes none.
   2. *The event loop begins it* (`finishProxyTransition()`, posted): it first cancels, again as one
      group, any lookup of the affected requests (normally none is left), then handles each request:
-     through the proxy, refused, or (a direct transfer already in curl) stopped.
+     through the proxy, refused, or (a direct transfer already in curl) stopped. It handles exactly the
+     direct requests decided before it: a request started under a newer "no proxy" is left alone, and
+     each request it handles is sent once through **its** proxy (two quick calls: the first call's).
   3. *An individual cancellation is acknowledged* when `cancel()` returns (see the DNS point below).
   4. *The transition is complete* when step 2 has run: no unproxied request takes another network step.
-     Between 1 and 4, a direct HTTP transfer handed to curl before step 1 can still advance (a TCP/TLS
-     connection to an API address it already had; no DNS); it is stopped in step 2.
+     Between 1 and 4, a direct HTTP transfer handed to curl before step 1 returned can still advance (a
+     TCP/TLS connection to an API address it already had; no DNS); it is stopped in step 2. No transfer
+     handed over later is direct.
   Group cancellation (`DnsResolver_cares::cancelTogether`, `DnsCache::cancelGroup/cancelAll`) holds the
   resolver's gate from the first to the last cancellation. Cancelled one at a time, the worker could
   run between two of them, see the first cancelled, restart, and re-send the second (an API lookup) as
   a survivor to the DNS servers configured now, i.e. the disconnected state's: reproduced and fixed.
-  Two quick calls (proxy, then none) are safe: each posted step carries its own decision, so the
-  requests whose lookups the first call cancelled are sent through its proxy, never left waiting.
+  Two quick calls (proxy, then none) are safe: each posted step carries its own decision and number, so
+  the requests whose lookups the first call cancelled are sent through its proxy, never left waiting,
+  and requests started after the second call go direct as they should.
+  Lock order: `proxyMutex_` before `DnsCache`'s mutex (and the resolver's) and before
+  `CurlNetworkManager`'s; the resolver's gate is taken with none of them held. `proxyMutex_` is never
+  held while calling out (whitelist or completion callbacks) or cancelling lookups, and nothing waits
+  for the event loop. The hand-off under `proxyMutex_` can wait for one curl transfer step, and the
+  engine's call for that hand-off (normally far below a millisecond); this relies on no code that waits
+  for the engine running under curl's mutex (the desktop engine registers no socket-whitelist callback).
 - **A stopped direct request takes no further step in curl.** `CurlNetworkManager`'s worker holds its
   mutex for the whole transfer step (removing cancelled handles, adding new ones, `curl_multi_perform`,
   reading the finished ones); completion callbacks run after it is released. `cancelRequest()` takes the
@@ -103,6 +126,9 @@ The decisions are in a pure header the patch adds, `src/httpnetworkmanager/proxy
 hooks (`WSNET_PATCH_TEST_HOOKS`, defined only by the test build) let the tests pause the curl worker and
 the resolver's worker at exact points (after `poll()`, and inside the gated step before processing), and
 the HTTP manager between a request's proxy decision and its lookup; the app build does not contain them.
+`FakeRequest` turns IP whitelisting on per test (the production `HttpRequest` defaults to on; API
+requests keep it, only the HTTP ping and the exit-IP probe turn it off), with a whitelist callback that
+blocks like the engine's.
 
 Remaining limits:
 - **Only lookups that are cancelled are stopped.** API requests resolve through `DnsCache`, whose pending
@@ -159,7 +185,7 @@ check what is actually sent; they need root or CAP_NET_BIND_SERVICE and skip oth
 CURL_PREFIX=<libcurl >= 8.14 prefix> CARES_PREFIX=<c-ares >= 1.34 prefix> tools/wsnet-patch-tests/run_tests.sh <work-dir>
 ```
 
-47 tests at hand-off (the IPv6 proxy test skips on a machine without IPv6 loopback). The proxy-transition
+57 tests at hand-off (the IPv6 proxy test skips on a machine without IPv6 loopback). The proxy-transition
 tests can also be built against the patch before the group cancellation with `-DWSNET_TEST_OLD_WRAPPER`
 (the wrapper then only posts, as it did); they fail there and pass with the patch.
 

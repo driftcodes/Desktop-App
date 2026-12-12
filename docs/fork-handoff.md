@@ -97,7 +97,7 @@ during an outage test. They were asked to report whether the returned IP was the
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
 yet**. All portable and Qt tests pass on Linux (`tools/fork-linux-tests/run_all.sh`, section 7),
 including the connection-manager (202), attempt-strategy (49) and OpenVPN connector (55) suites (Qt
-Test totals), which before only the Windows CI ran, and the wsnet patch tests (47; the IPv6 one skips
+Test totals), which before only the Windows CI ran, and the wsnet patch tests (57; the IPv6 one skips
 without IPv6 loopback). Next step on the user's side: say
 "start the build"; then install on the VM and run the checklist in section 11.1. The VM finding that
 started this work (after a disconnect with a proxy set, wsnet resolved `api.windscribe.com` in
@@ -296,7 +296,14 @@ Earlier status (kept for history):
   stopping direct transfers) stays on the event loop and is complete when that posted step has run;
   until then a direct transfer already in curl can advance (no DNS). Before: lookups were cancelled
   one by one on the event loop after the new servers were already installed, so a resolver restart
-  could resend a second API lookup to them (reproduced with real c-ares). Proxied requests
+  could resend a second API lookup to them (reproduced with real c-ares).
+- Final hand-off to curl (fifth audit): transitions are numbered; a direct request is handed to curl
+  only after its decision is checked again, under the same lock `setProxySettings()` takes, after the
+  whitelist-IPs callback (which blocks the event loop until the engine thread has updated the
+  firewall). So no direct request decided before the call is handed to curl after it returns, also
+  after "proxy, then none" quickly, for fresh and cached DNS answers and pinned IPs. An obsolete one goes
+  through its transition (proxy or refusal) and removes the whitelist entries it alone had added. A
+  posted transition moves only requests decided before it. Proxied requests
   skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
   socks5→socks5h / socks4→socks4a, connect timeout 5 s capped by the request's; a set but malformed
   proxy address refuses the request (`CURLE_COULDNT_RESOLVE_PROXY`). Pure rules in the patch's
@@ -306,13 +313,15 @@ Earlier status (kept for history):
 - `overrideIp` callers: wsnet `pingmethod_http.cpp` (HTTP ping) and engine `httpprobes.cpp` (diagnostic
   probes); through a proxy both go by host name. Neither relies on the pinned IP for security (TLS
   verifies the name). Unchanged.
-- Tests: `tools/wsnet-patch-tests/` (47 Google Test tests: proxied requests, proxy transitions, curl
+- Tests: `tools/wsnet-patch-tests/` (57 Google Test tests: proxied requests, proxy transitions, curl
   cancellation windows and completion results via test-only hooks, real-c-ares resolver submission
   counts against fake DNS servers on 127.0.0.77/78/79:53 (needs root): late and paused cancellations at
   the retry deadline, `cancel()` waiting for a step in progress, repeated cancellations, restart to the
   current servers, `DnsCache` destroyed during a delivery, group cancellation, proxy transitions with
   two API lookups (held between requests, refusal with a slow caller, queued lookups, requests queued
-  before the engine's call, close-together calls, destruction), shutdown stress; the IPv6 one skips without IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
+  before the engine's call, close-together calls, destruction), the final hand-off with a blocking
+  whitelist callback (proxy, refusal, proxy-then-none, cached answer, pinned IP, whitelist clean-up,
+  lock held across the hand-off, older transitions vs newer requests), shutdown stress; the IPv6 one skips without IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
   proxies on 127.0.0.1). wsnet's own suite is not public (its `src/private` is missing from the public
   repo), so the plan's "wsnet tests" live here. Not run by the Windows CI (POSIX sockets); the CI build
   compiles the patched wsnet with MSVC.
@@ -403,7 +412,7 @@ connectionattemptstrategy 49, openvpnconnection 55; wsnet-patch 28 + 1 skipped w
 builds every suite from scratch; a suite that does not build, exits non-zero or dies from a signal is
 FAIL whatever it printed; `run_all.sh --self-test` checks that logic.
 With `CURL_PREFIX=<libcurl >= 8.14>` and `CARES_PREFIX=<c-ares >= 1.34>` it also runs
-`tools/wsnet-patch-tests/run_tests.sh` (47 tests; also needs `libgtest-dev`). Ubuntu 24.04's libcurl
+`tools/wsnet-patch-tests/run_tests.sh` (57 tests; also needs `libgtest-dev`). Ubuntu 24.04's libcurl
 8.5 lacks `CURLOPT_SSL_SIGNATURE_ALGORITHMS` and its c-ares 1.27 lacks `ares_process_fds`; build both
 from source once (curl tag `curl-8_17_0` with `-DCURL_USE_OPENSSL=ON -DUSE_ECH=OFF`; c-ares tag
 `v1.34.5`; a few minutes). In that harness curl's TLS setup fails at once (stock OpenSSL 3.0 does not
@@ -547,6 +556,11 @@ Roughly in order, each review's findings were verified and fixed with tests:
     loop let the resolver restart between them and resend the second to the disconnected state's DNS
     server; the engine also installed the new DNS servers before the posted transition ran. Fixed with
     group cancellation and the DNS part of `setProxySettings()` done before it returns (5.11).
+15. Fifth audit (of `d26df10`): a request whose DNS answer was in, waiting in the engine's blocking
+    whitelist callback while the engine set the proxy, was handed to curl directly after
+    `setProxySettings()` had returned (direct TCP connections reproduced; the tests' fake request had
+    whitelisting off, so they missed the path). Fixed with numbered transitions and the final check and
+    hand-off under one lock (5.11).
 
 ---
 
@@ -577,7 +591,8 @@ Proxy plan (this session):
   (keep-alive's Windscribe website name, a diagnostic probe, a proxy-share destination) can go there in
   plaintext. API lookups are never survivors (cancelled as one group before the engine installs the
   new servers).
-- **`setProxySettings()` waits on the engine's thread for one resolver step** (the group cancellation
+- **`setProxySettings()` can wait for a direct request's hand-off to curl under way** (at most one curl
+  transfer step) and **for one resolver step** (the group cancellation
   takes the resolver's gate; normally far below a millisecond). It never waits for the event loop: that
   could deadlock, because the whitelist-IPs callback blocks the event loop on the engine thread.
 - **Lookups that are not cancelled keep upstream retry behaviour**, and a DNS server change waits for
