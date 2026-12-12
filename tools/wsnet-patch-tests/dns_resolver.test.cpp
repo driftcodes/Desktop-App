@@ -367,6 +367,45 @@ TEST_F(DnsResolverCancel, RestartedLookupsGoToTheCurrentServers)
     EXPECT_EQ(api.delivered(), 0);
 }
 
+#ifndef WSNET_TEST_OLD_WRAPPER   // added with the fix (see proxied_requests.test.cpp)
+TEST_F(DnsResolverCancel, CancelTogetherIsOneStepForTheWorker)
+{
+    // Two lookups cancelled as one group (DnsResolver_cares::cancelTogether), with a slow handle between
+    // them: the worker must not run between the cancellations, or it would restart the second lookup as
+    // a survivor, to the DNS servers configured now. An unrelated lookup is restarted there and answered.
+    FakeDnsServer oldServer({});
+    FakeDnsServer newServer({kAnswered}, 1, 78);
+    start(oldServer);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+    if (!newServer.isBound())
+        GTEST_SKIP() << "cannot bind 127.0.0.78:53";
+    Delivered first, second, kept;
+    auto h1 = resolver_.lookup(kSilent, 1, wsnet::IpFamily::kIpv4, first.callback());
+    auto h2 = resolver_.lookup(kSilent2, 2, wsnet::IpFamily::kIpv4, second.callback());
+    resolver_.lookup(kAnswered, 3, wsnet::IpFamily::kIpv4, kept.callback());
+    ASSERT_TRUE(oldServer.waitForQueries(kSilent, 1, 3000ms));
+    ASSERT_TRUE(oldServer.waitForQueries(kSilent2, 1, 3000ms));
+    ASSERT_TRUE(oldServer.waitForQueries(kAnswered, 1, 3000ms));
+    resolver_.setDnsServers({newServer.address()});
+
+    struct SlowHandle : wsnet::WSNetCancelableCallback {
+        void cancel() override { std::this_thread::sleep_for(400ms); }   // the worker wakes every 100 ms
+    };
+    wsnet::DnsResolver_cares::cancelTogether({h1, std::make_shared<SlowHandle>(), h2});
+
+    ASSERT_TRUE(kept.wait(3000ms));
+    EXPECT_TRUE(kept.success);
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(newServer.queriesFor(kSilent), 0);
+    EXPECT_EQ(newServer.queriesFor(kSilent2), 0) << "restarted as a survivor between the cancellations";
+    EXPECT_EQ(oldServer.queriesFor(kSilent2), 1);
+    EXPECT_EQ(first.delivered(), 0);
+    EXPECT_EQ(second.delivered(), 0);
+    EXPECT_EQ(newServer.queriesFor(kAnswered), 1);
+}
+#endif
+
 TEST_F(DnsResolverCancel, ServerChangeLeavesUncancelledLookupsBoundedAtTheOldServer)
 {
     // Pins a documented limit (upstream behaviour): with no cancellation, a DNS server change waits until

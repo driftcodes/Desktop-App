@@ -28,6 +28,8 @@
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <spdlog/spdlog.h>
 
+#include "fake_dns_server.h"
+#include "dnsresolver/dnsresolver_cares.h"
 #include "httpnetworkmanager/httpnetworkmanager_impl.h"
 #include "httpnetworkmanager/proxypolicy.h"
 #include "utils/cancelablecallback.h"
@@ -417,6 +419,7 @@ public:
 
     HttpNetworkManager_impl &impl() { return impl_; }
     FakeResolver &resolver() { return resolver_; }
+    boost::asio::io_context &io() { return io_; }
 
 private:
     boost::asio::io_context io_;
@@ -671,6 +674,28 @@ TEST_F(ProxiedRequests, DnsAnswerAlreadyQueuedWhenAProxyIsSetIsIgnored)
     h.pumpWithoutDns(200ms);
     EXPECT_EQ(proxy.records().size(), 1u);
     EXPECT_TRUE(direct.records().empty());
+}
+
+TEST_F(ProxiedRequests, DnsAnswerQueuedWhenTheEngineSetsAProxyStartsNoDirectConnection)
+{
+    // The engine sets the proxy from its own thread (the public setProxySettings()); a DNS answer was
+    // already queued on the event loop, which is busy before the posted transition runs. The queued
+    // answer must not start a direct connection meanwhile: the request goes through the proxy.
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port(), "http"));
+    h.resolver().completePending();                       // the answer is queued
+    boost::asio::post(h.io(), [] { std::this_thread::sleep_for(300ms); });   // the loop is busy
+#ifdef WSNET_TEST_OLD_WRAPPER
+    boost::asio::post(h.io(), [&] { h.impl().setProxySettings(proxy.url("http"), "", ""); });   // before the fix
+#else
+    h.impl().setProxySettingsFromCaller(proxy.url("http"), "", "");
+#endif
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return r->finished; }));
+    h.pumpWithoutDns(300ms);
+    EXPECT_TRUE(direct.records().empty());
+    EXPECT_EQ(proxy.records().size(), 1u);
 }
 
 TEST_F(ProxiedRequests, DirectConnectionUnderWayIsStoppedWhenAProxyIsSet)
@@ -1005,5 +1030,472 @@ TEST_F(ProxiedRequests, CompletionReportsCurlsOwnResult)
         EXPECT_FALSE(r->error->isSuccess());
         EXPECT_TRUE(r->error->isCurlError());
         EXPECT_NE(r->error->toString().find(refused), std::string::npos) << r->error->toString();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Proxy transitions with the real resolver: two fake DNS servers count the queries they receive
+// (127.0.0.77 = the tunnel's DNS, 127.0.0.78 = the disconnected state's). Need root for port 53.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+using wsnet_test::FakeDnsServer;
+
+const std::string kApiA = "a.api.example.test";
+const std::string kApiB = "b.api.example.test";
+const std::string kUnrelated = "unrelated.example.test";
+
+// The real HTTP stack on the real resolver; the test runs the event loop.
+struct RealDnsRig {
+    boost::asio::io_context io;
+    wsnet::DnsResolver_cares resolver;
+    std::unique_ptr<HttpNetworkManager_impl> impl;
+    std::uint64_t nextId = 1;
+
+    bool init(const std::string &dnsServer)
+    {
+        if (!resolver.init())
+            return false;
+        resolver.setDnsServers({dnsServer});
+        impl = std::make_unique<HttpNetworkManager_impl>(io, &resolver);
+        return impl->init();
+    }
+
+    // onFinished runs inside the completion callback (e.g. a slow caller)
+    std::shared_ptr<Result> start(const std::shared_ptr<WSNetHttpRequest> &request, std::function<void()> onFinished = nullptr)
+    {
+        auto result = std::make_shared<Result>();
+        auto callbacks = std::make_shared<HttpNetworkManagerCallbacks>(
+            [result, onFinished](std::uint64_t, std::uint32_t, std::shared_ptr<WSNetRequestError> error, const std::string &) {
+                result->finished = true;
+                result->error = error;
+                if (onFinished)
+                    onFinished();
+            },
+            nullptr, nullptr);
+        impl->executeRequest(request, nextId++, callbacks);
+        return result;
+    }
+
+    // What the public HttpNetworkManager::setProxySettings() does, called from the engine's thread.
+    void setProxyFromEngine(const std::string &address)
+    {
+#ifdef WSNET_TEST_OLD_WRAPPER
+        // Only for building these tests against the patch before the fix (to show them failing there):
+        // the whole transition was posted to the event loop.
+        boost::asio::post(io, [this, address] { impl->setProxySettings(address, "", ""); });
+#else
+        impl->setProxySettingsFromCaller(address, "", "");
+#endif
+    }
+
+    bool pumpUntil(const std::function<bool()> &done, std::chrono::milliseconds timeout = 8000ms)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            io.restart();
+            io.run_for(20ms);
+            if (done())
+                return true;
+            std::this_thread::sleep_for(2ms);
+        }
+        return false;
+    }
+    void pump(std::chrono::milliseconds duration)
+    {
+        pumpUntil([] { return false; }, duration);
+    }
+};
+
+// Owned by its callback too, so a late callback (e.g. while a resolver is destroyed) never outlives it.
+struct Lookup : std::enable_shared_from_this<Lookup> {
+    std::mutex mutex;
+    int delivered = 0;
+    bool success = false;
+    WSNetDnsResolverCallback callback()
+    {
+        auto self = shared_from_this();
+        return [self](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> result) {
+            std::lock_guard<std::mutex> lock(self->mutex);
+            ++self->delivered;
+            self->success = result->error()->isSuccess();
+        };
+    }
+    int count()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return delivered;
+    }
+    bool ok()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return success;
+    }
+};
+
+int countOf(const std::vector<std::string> &v, const std::string &needle)
+{
+    int n = 0;
+    for (const auto &x : v)
+        n += x.find(needle) != std::string::npos ? 1 : 0;
+    return n;
+}
+
+std::shared_ptr<FakeRequest> apiRequest(const std::string &host, std::uint16_t port)
+{
+    return std::make_shared<FakeRequest>(host, port, "http");
+}
+
+// A rig with two API requests whose lookups are both out at `dns`. The resolver takes new lookups only
+// while none is outstanding (upstream), so the second can end up queued behind the first; then the
+// setup starts over. Returns null if that keeps happening.
+std::unique_ptr<RealDnsRig> rigWithTwoApiLookups(FakeDnsServer &dns, std::uint16_t port, std::shared_ptr<Result> &ra,
+                                                 std::shared_ptr<Result> &rb, std::function<void()> onAFinished = nullptr)
+{
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        const int a0 = dns.queriesFor(kApiA);
+        const int b0 = dns.queriesFor(kApiB);
+        auto rig = std::make_unique<RealDnsRig>();
+        if (!rig->init(dns.address()))
+            return nullptr;
+        ra = rig->start(apiRequest(kApiA, port), onAFinished);
+        rb = rig->start(apiRequest(kApiB, port));
+        if (dns.waitForQueries(kApiA, a0 + 1, 1000ms) && dns.waitForQueries(kApiB, b0 + 1, 300ms))
+            return rig;
+    }
+    return nullptr;
+}
+
+class ProxyTransitionDns : public ProxiedRequests
+{
+protected:
+    bool dnsServersBound()
+    {
+        return oldDns_.isBound() && newDns_.isBound();
+    }
+    FakeDnsServer oldDns_{{}, 1, 77};                      // the tunnel's DNS, gone: silent
+    FakeDnsServer newDns_{{kUnrelated}, 1, 78};             // the disconnected state's DNS
+};
+
+#define REQUIRE_FAKE_DNS() \
+    if (!dnsServersBound()) \
+        GTEST_SKIP() << "cannot bind 127.0.0.77/78:53 (needs root or CAP_NET_BIND_SERVICE)"
+
+} // namespace
+
+TEST_F(ProxyTransitionDns, ResolverRestartBetweenRequestsDoesNotResendTheOtherApiLookup)
+{
+    // Two API requests wait for DNS answers from the tunnel's DNS; the tunnel goes down: the engine sets
+    // the disconnected state's DNS servers and the proxy. The event loop's transition is held while it
+    // hands the first request to curl (curl's worker is held inside a transfer step), long enough for
+    // the resolver's worker to restart. The second API name must not go to the new DNS server.
+    REQUIRE_FAKE_DNS();
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer hold(FakeServer::Kind::kHold);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    std::shared_ptr<Result> ra, rb;
+    auto rigPtr = rigWithTwoApiLookups(oldDns_, direct.port(), ra, rb);
+    ASSERT_TRUE(rigPtr);
+    RealDnsRig &rig = *rigPtr;
+    const int oldB = oldDns_.queriesFor(kApiB);
+
+    auto done = std::make_shared<FakeRequest>("done.example.test", direct.port(), "http");
+    done->setOverrideIp("127.0.0.1");
+    auto rDone = rig.start(done);                         // completes before the transition
+    ASSERT_TRUE(rig.pumpUntil([&] { return rDone->finished; }));
+
+    auto unrelated = std::make_shared<Lookup>();
+    rig.resolver.lookup(kUnrelated, 9, IpFamily::kIpv4, unrelated->callback());   // queued behind them
+
+    // a direct request held open keeps curl's worker stepping, so it can be held inside a step
+    auto held = std::make_shared<FakeRequest>("held.example.test", hold.port(), "http");
+    held->setOverrideIp("127.0.0.1");
+    rig.start(held);
+    auto pause = std::make_shared<Rendezvous>();
+    rig.impl->curlNetworkManagerForTests().testHookBeforePerform_ = [pause] { pause->arrive(3000ms); };
+    {
+        std::lock_guard<std::mutex> lock(pause->mutex);
+        pause->armed = true;
+    }
+    for (int i = 0; i < 300 && !pause->isReached(); ++i)
+        std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(pause->isReached());
+
+    rig.resolver.setDnsServers({newDns_.address()});
+    std::thread transition([&] { rig.impl->setProxySettings(proxy.url("http"), "", ""); });
+    std::this_thread::sleep_for(400ms);                   // the resolver's worker wakes every 100 ms
+    pause->release();
+    transition.join();
+
+    ASSERT_TRUE(rig.pumpUntil([&] { return ra->finished && rb->finished; }));
+    rig.pump(500ms);
+    EXPECT_EQ(newDns_.queriesFor(kApiA), 0);
+    EXPECT_EQ(newDns_.queriesFor(kApiB), 0);
+    EXPECT_EQ(oldDns_.queriesFor(kApiB), oldB);           // not retried there either
+    const auto records = proxy.records();
+    EXPECT_EQ(countOf(records, kApiA + ":"), 1);
+    EXPECT_EQ(countOf(records, kApiB + ":"), 1);
+    EXPECT_EQ(countOf(records, "done.example.test"), 0);   // a finished request is not replayed
+    EXPECT_EQ(direct.records().size(), 1u);
+    ASSERT_TRUE(rig.pumpUntil([&] { return unrelated->count() > 0; }, 3000ms));
+    EXPECT_TRUE(unrelated->ok());                          // an unrelated lookup still completes
+    EXPECT_EQ(unrelated->count(), 1);
+}
+
+TEST_F(ProxyTransitionDns, RefusalWithASlowCallerDoesNotResendTheOtherApiLookup)
+{
+    // The same with a refusal (invalid proxy settings): the first refused request's caller is slow, so
+    // the resolver's worker restarts before the second request is handled.
+    REQUIRE_FAKE_DNS();
+    FakeServer direct(FakeServer::Kind::kDirect);
+    std::shared_ptr<Result> ra, rb;
+    auto rigPtr = rigWithTwoApiLookups(oldDns_, direct.port(), ra, rb, [] { std::this_thread::sleep_for(400ms); });
+    ASSERT_TRUE(rigPtr);
+    RealDnsRig &rig = *rigPtr;
+    auto unrelated = std::make_shared<Lookup>();
+    rig.resolver.lookup(kUnrelated, 9, IpFamily::kIpv4, unrelated->callback());   // queued behind them
+
+    rig.resolver.setDnsServers({newDns_.address()});
+    rig.impl->setProxySettings("blocked:invalid-proxy-settings", "", "");
+    EXPECT_TRUE(ra->finished);
+    EXPECT_TRUE(rb->finished);
+    ASSERT_TRUE(ra->error && rb->error);
+    EXPECT_FALSE(ra->error->isSuccess());
+    EXPECT_FALSE(rb->error->isSuccess());
+    rig.pump(500ms);
+    EXPECT_EQ(newDns_.queriesFor(kApiA), 0);
+    EXPECT_EQ(newDns_.queriesFor(kApiB), 0);
+    EXPECT_TRUE(direct.records().empty());
+    ASSERT_TRUE(rig.pumpUntil([&] { return unrelated->count() > 0; }, 3000ms));
+    EXPECT_TRUE(unrelated->ok());
+}
+
+TEST_F(ProxyTransitionDns, QueuedApiLookupsAreNotSubmittedToTheNewServer)
+{
+    // The API lookups are still queued in the resolver (behind an outstanding lookup, which keeps the
+    // queue waiting) when the transition starts. The outstanding lookup completes while the transition
+    // is held between the first and the second request: the queue is then taken, with the new servers.
+    REQUIRE_FAKE_DNS();
+    FakeDnsServer oldAnswering({kUnrelated}, 1, 79);       // this time the old server answers the other name
+    if (!oldAnswering.isBound())
+        GTEST_SKIP() << "cannot bind 127.0.0.79:53";
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer hold(FakeServer::Kind::kHold);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    RealDnsRig rig;
+    ASSERT_TRUE(rig.init(oldAnswering.address()));
+
+    // hold the resolver's worker after its first poll for the other lookup, before it processes the answer
+    auto dnsPause = std::make_shared<Rendezvous>();
+    rig.resolver.testHookAfterPoll_ = [dnsPause] { dnsPause->arrive(5000ms); };
+    {
+        std::lock_guard<std::mutex> lock(dnsPause->mutex);
+        dnsPause->armed = true;
+    }
+    auto unrelated = std::make_shared<Lookup>();
+    rig.resolver.lookup(kUnrelated, 9, IpFamily::kIpv4, unrelated->callback());
+    for (int i = 0; i < 300 && !dnsPause->isReached(); ++i)
+        std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(dnsPause->isReached());
+
+    auto ra = rig.start(apiRequest(kApiA, direct.port()));   // queued: the worker is held
+    auto rb = rig.start(apiRequest(kApiB, direct.port()));
+
+    auto held = std::make_shared<FakeRequest>("held.example.test", hold.port(), "http");
+    held->setOverrideIp("127.0.0.1");
+    rig.start(held);
+    auto curlPause = std::make_shared<Rendezvous>();
+    rig.impl->curlNetworkManagerForTests().testHookBeforePerform_ = [curlPause] { curlPause->arrive(5000ms); };
+    {
+        std::lock_guard<std::mutex> lock(curlPause->mutex);
+        curlPause->armed = true;
+    }
+    for (int i = 0; i < 300 && !curlPause->isReached(); ++i)
+        std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(curlPause->isReached());
+
+    rig.resolver.setDnsServers({newDns_.address()});
+    std::thread transition([&] { rig.impl->setProxySettings(proxy.url("http"), "", ""); });
+    std::this_thread::sleep_for(100ms);
+    dnsPause->release();                                   // the other lookup completes, the queue is taken
+    std::this_thread::sleep_for(400ms);
+    curlPause->release();
+    transition.join();
+
+    ASSERT_TRUE(rig.pumpUntil([&] { return ra->finished && rb->finished; }));
+    rig.pump(500ms);
+    EXPECT_EQ(newDns_.queriesFor(kApiA) + oldAnswering.queriesFor(kApiA), 0);
+    EXPECT_EQ(newDns_.queriesFor(kApiB) + oldAnswering.queriesFor(kApiB), 0);
+    EXPECT_EQ(countOf(proxy.records(), kApiA + ":"), 1);
+    EXPECT_EQ(countOf(proxy.records(), kApiB + ":"), 1);
+    EXPECT_EQ(unrelated->count(), 1);
+    EXPECT_TRUE(unrelated->ok());
+}
+
+TEST_F(ProxyTransitionDns, RequestQueuedBeforeTheProxyChangeUsesNoDnsAtTheNewServer)
+{
+    // Engine order: the engine posts a request, then sets the proxy and the disconnected state's DNS
+    // servers; the event loop is busy (a slow task) and runs the request only afterwards. The request
+    // must not be resolved at the new DNS server: it goes through the proxy.
+    REQUIRE_FAKE_DNS();
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    RealDnsRig rig;
+    ASSERT_TRUE(rig.init(oldDns_.address()));
+    std::shared_ptr<Result> ra, rb;
+    boost::asio::post(rig.io, [&] { ra = rig.start(apiRequest(kApiA, direct.port())); });
+    boost::asio::post(rig.io, [&] { rb = rig.start(apiRequest(kApiB, direct.port())); });
+    boost::asio::post(rig.io, [] { std::this_thread::sleep_for(400ms); });   // the loop is busy
+    rig.setProxyFromEngine(proxy.url("http"));
+    rig.resolver.setDnsServers({newDns_.address()});
+    ASSERT_TRUE(rig.pumpUntil([&] { return ra && rb && ra->finished && rb->finished; }));
+    rig.pump(500ms);
+    EXPECT_EQ(newDns_.queriesFor(kApiA) + oldDns_.queriesFor(kApiA), 0);
+    EXPECT_EQ(newDns_.queriesFor(kApiB) + oldDns_.queriesFor(kApiB), 0);
+    EXPECT_EQ(countOf(proxy.records(), kApiA + ":"), 1);
+    EXPECT_EQ(countOf(proxy.records(), kApiB + ":"), 1);
+    EXPECT_TRUE(direct.records().empty());
+}
+
+TEST_F(ProxyTransitionDns, EngineTransitionStopsPendingLookupsBeforeTheNewServersApply)
+{
+    // Engine order with pending lookups: the engine sets the proxy, then the new DNS servers, while the
+    // event loop has not run the transition yet; meanwhile an unrelated lookup is cancelled (a resolver
+    // restart). The pending API lookups must not be resent to the new server.
+    REQUIRE_FAKE_DNS();
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    // the API lookups and two others go out together (see rigWithTwoApiLookups)
+    std::unique_ptr<RealDnsRig> rigPtr;
+    std::shared_ptr<Result> ra, rb;
+    std::shared_ptr<Lookup> other, unrelated;
+    std::shared_ptr<WSNetCancelableCallback> otherHandle;
+    for (int attempt = 0; attempt < 10 && !rigPtr; ++attempt) {
+        const int a0 = oldDns_.queriesFor(kApiA), b0 = oldDns_.queriesFor(kApiB);
+        const int o0 = oldDns_.queriesFor("other.example.test"), u0 = oldDns_.queriesFor(kUnrelated);
+        other = std::make_shared<Lookup>();
+        unrelated = std::make_shared<Lookup>();
+        auto candidate = std::make_unique<RealDnsRig>();
+        ASSERT_TRUE(candidate->init(oldDns_.address()));
+        ra = candidate->start(apiRequest(kApiA, direct.port()));
+        rb = candidate->start(apiRequest(kApiB, direct.port()));
+        otherHandle = candidate->resolver.lookup("other.example.test", 8, IpFamily::kIpv4, other->callback());
+        candidate->resolver.lookup(kUnrelated, 9, IpFamily::kIpv4, unrelated->callback());
+        if (oldDns_.waitForQueries(kApiA, a0 + 1, 1000ms) && oldDns_.waitForQueries(kApiB, b0 + 1, 300ms) &&
+            oldDns_.waitForQueries("other.example.test", o0 + 1, 300ms) && oldDns_.waitForQueries(kUnrelated, u0 + 1, 300ms))
+            rigPtr = std::move(candidate);
+    }
+    ASSERT_TRUE(rigPtr);
+    RealDnsRig &rig = *rigPtr;
+
+    rig.setProxyFromEngine(proxy.url("http"));
+    rig.resolver.setDnsServers({newDns_.address()});
+    otherHandle->cancel();                                  // a restart, before the event loop runs
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(newDns_.queriesFor(kApiA), 0);
+    EXPECT_EQ(newDns_.queriesFor(kApiB), 0);
+    EXPECT_EQ(newDns_.queriesFor("other.example.test"), 0);
+
+    ASSERT_TRUE(rig.pumpUntil([&] { return ra->finished && rb->finished; }));
+    rig.pump(300ms);
+    EXPECT_EQ(newDns_.queriesFor(kApiA), 0);
+    EXPECT_EQ(newDns_.queriesFor(kApiB), 0);
+    EXPECT_EQ(countOf(proxy.records(), kApiA + ":"), 1);
+    EXPECT_EQ(countOf(proxy.records(), kApiB + ":"), 1);
+    EXPECT_TRUE(direct.records().empty());
+    ASSERT_TRUE(rig.pumpUntil([&] { return unrelated->count() > 0; }, 3000ms));
+    EXPECT_TRUE(unrelated->ok());                            // restarted to the new server and answered
+    EXPECT_EQ(other->count(), 0);
+}
+
+#ifndef WSNET_TEST_OLD_WRAPPER   // uses a hook added with the fix
+TEST_F(ProxyTransitionDns, ProxyFromTheEngineWhileARequestTakesItsDecision)
+{
+    // The event loop is inside executeRequest(), between taking the "no proxy" decision and starting the
+    // lookup, when the engine sets the proxy and then the new DNS servers. The lookup must not reach the
+    // new server: setting the proxy waits for executeRequest() to hand its lookup over, then cancels it.
+    REQUIRE_FAKE_DNS();
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    RealDnsRig rig;
+    ASSERT_TRUE(rig.init(oldDns_.address()));
+    auto pause = std::make_shared<Rendezvous>();
+    rig.impl->testHookBeforeLocalLookup_ = [pause] { pause->arrive(5000ms); };
+    {
+        std::lock_guard<std::mutex> lock(pause->mutex);
+        pause->armed = true;
+    }
+    std::shared_ptr<Result> ra;
+    std::thread loop([&] { ra = rig.start(apiRequest(kApiA, direct.port())); });
+    for (int i = 0; i < 300 && !pause->isReached(); ++i)
+        std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(pause->isReached());
+    std::atomic<bool> engineDone{false};
+    std::thread engine([&] {
+        rig.setProxyFromEngine(proxy.url("http"));
+        rig.resolver.setDnsServers({newDns_.address()});
+        engineDone = true;
+    });
+    std::this_thread::sleep_for(300ms);
+    EXPECT_FALSE(engineDone) << "the proxy was set while a request was taking its decision";
+    pause->release();
+    loop.join();
+    engine.join();
+    ASSERT_TRUE(rig.pumpUntil([&] { return ra && ra->finished; }));
+    rig.pump(500ms);
+    EXPECT_EQ(newDns_.queriesFor(kApiA), 0);
+    EXPECT_EQ(countOf(proxy.records(), kApiA + ":"), 1);
+    EXPECT_TRUE(direct.records().empty());
+}
+#endif
+
+TEST_F(ProxyTransitionDns, ProxyThenNoProxyCloseTogetherLeavesNoRequestStuck)
+{
+    // setProxySettings() twice in a row (proxy, then none) before the event loop runs: the requests
+    // that were waiting for DNS are sent once through the proxy of the first call; none is left waiting.
+    REQUIRE_FAKE_DNS();
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    std::shared_ptr<Result> ra, rb;
+    auto rigPtr = rigWithTwoApiLookups(oldDns_, direct.port(), ra, rb);
+    ASSERT_TRUE(rigPtr);
+    RealDnsRig &rig = *rigPtr;
+    rig.setProxyFromEngine(proxy.url("http"));
+    rig.setProxyFromEngine("");
+    ASSERT_TRUE(rig.pumpUntil([&] { return ra->finished && rb->finished; }, 3000ms));   // before any DNS timeout
+    rig.pump(300ms);
+    EXPECT_EQ(countOf(proxy.records(), kApiA + ":"), 1);
+    EXPECT_EQ(countOf(proxy.records(), kApiB + ":"), 1);
+    EXPECT_TRUE(direct.records().empty());
+}
+
+TEST_F(ProxyTransitionDns, DestroyedDuringATransitionDoesNotHang)
+{
+    // The proxy is set from the engine's thread while lookups are pending and an answer is arriving;
+    // the HTTP manager and the resolver are destroyed before the event loop runs the transition.
+    REQUIRE_FAKE_DNS();
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    for (int round = 0; round < 20; ++round) {
+        auto rig = std::make_unique<RealDnsRig>();
+        ASSERT_TRUE(rig->init(newDns_.address()));
+        rig->start(apiRequest(kApiA, direct.port()));
+        rig->start(apiRequest(kApiB, direct.port()));
+        auto unrelated = std::make_shared<Lookup>();
+        rig->resolver.lookup(kUnrelated, 9, IpFamily::kIpv4, unrelated->callback());   // answered at once
+        rig->setProxyFromEngine(proxy.url("http"));
+        std::atomic<bool> finished{false};
+        std::thread destroyer([&] {
+            rig.reset();
+            finished = true;
+        });
+        for (int i = 0; i < 1000 && !finished; ++i)
+            std::this_thread::sleep_for(10ms);
+        if (!finished) {
+            std::fprintf(stderr, "HANG: destroying during a proxy transition\n");
+            std::_Exit(3);
+        }
+        destroyer.join();
     }
 }

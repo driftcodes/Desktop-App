@@ -1,5 +1,5 @@
 diff --git a/src/dnsresolver/dnsresolver_cares.cpp b/src/dnsresolver/dnsresolver_cares.cpp
-index d1457db..4ff4a5e 100644
+index d1457db..6a88034 100644
 --- a/src/dnsresolver/dnsresolver_cares.cpp
 +++ b/src/dnsresolver/dnsresolver_cares.cpp
 @@ -32,9 +32,14 @@ DnsResolver_cares::DnsResolver_cares() : curRequestId_(0)
@@ -19,7 +19,32 @@ index d1457db..4ff4a5e 100644
      g_logger->info("DnsResolver_cares destructor finished");
  }
  
-@@ -57,7 +62,7 @@ void DnsResolver_cares::setDnsServers(const std::vector<std::string> &dnsServers
+@@ -47,6 +52,24 @@ bool DnsResolver_cares::init()
+     return false;
+ }
+ 
++void DnsResolver_cares::cancelTogether(const std::vector<std::shared_ptr<WSNetCancelableCallback>> &handles)
++{
++    // the gates involved (normally the one resolver's), locked in a fixed order
++    std::vector<std::shared_ptr<Gate>> gates;
++    for (const auto &handle : handles) {
++        auto lookupHandle = std::dynamic_pointer_cast<LookupCallback>(handle);
++        if (lookupHandle && std::find(gates.begin(), gates.end(), lookupHandle->gate()) == gates.end())
++            gates.push_back(lookupHandle->gate());
++    }
++    std::sort(gates.begin(), gates.end());
++    for (const auto &gate : gates)
++        gate->mutex.lock();
++    for (const auto &handle : handles)
++        handle->cancel();       // LookupCallback::cancel() takes its gate again (recursive)
++    for (auto it = gates.rbegin(); it != gates.rend(); ++it)
++        (*it)->mutex.unlock();
++}
++
+ void DnsResolver_cares::setDnsServers(const std::vector<std::string> &dnsServers)
+ {
+     std::lock_guard locker(mutex_);
+@@ -57,7 +80,7 @@ void DnsResolver_cares::setDnsServers(const std::vector<std::string> &dnsServers
  std::shared_ptr<WSNetCancelableCallback> DnsResolver_cares::lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback)
  {
      std::lock_guard locker(mutex_);
@@ -28,7 +53,7 @@ index d1457db..4ff4a5e 100644
  
      QueueItem qi;
      qi.hostname = hostname;
-@@ -152,48 +157,29 @@ void DnsResolver_cares::run()
+@@ -152,48 +175,29 @@ void DnsResolver_cares::run()
              }
          }
  
@@ -97,7 +122,7 @@ index d1457db..4ff4a5e 100644
          }
  
          // process
-@@ -220,9 +206,28 @@ void DnsResolver_cares::run()
+@@ -220,9 +224,28 @@ void DnsResolver_cares::run()
          }
          
          if (nfds > 0) {
@@ -128,7 +153,7 @@ index d1457db..4ff4a5e 100644
              
              // Convert poll events to ares_fd_events_t for ares_process_fds
              ares_fd_events_t events[ARES_GETSOCK_MAXNUM];
-@@ -253,9 +258,110 @@ void DnsResolver_cares::run()
+@@ -253,9 +276,110 @@ void DnsResolver_cares::run()
      ares_destroy(channel);
  }
  
@@ -240,12 +265,14 @@ index d1457db..4ff4a5e 100644
      {
          std::lock_guard locker(pars->this_->mutex_);
 diff --git a/src/dnsresolver/dnsresolver_cares.h b/src/dnsresolver/dnsresolver_cares.h
-index f57ce25..f3a82f9 100644
+index f57ce25..b714ed6 100644
 --- a/src/dnsresolver/dnsresolver_cares.h
 +++ b/src/dnsresolver/dnsresolver_cares.h
-@@ -2,6 +2,10 @@
+@@ -1,7 +1,12 @@
+ #pragma once
  
  #include <thread>
++#include <algorithm>
  #include <atomic>
 +#include <functional>
 +#include <map>
@@ -254,7 +281,7 @@ index f57ce25..f3a82f9 100644
  #include <mutex>
  #include <queue>
  #include <set>
-@@ -18,6 +22,28 @@ namespace wsnet {
+@@ -18,6 +23,29 @@ namespace wsnet {
  // Thread safe
  class DnsResolver_cares : public WSNetDnsResolver
  {
@@ -277,13 +304,27 @@ index f57ce25..f3a82f9 100644
 +            std::lock_guard<std::recursive_mutex> locker(gate_->mutex);
 +            CancelableCallback<WSNetDnsResolverCallback>::cancel();
 +        }
++        const std::shared_ptr<Gate> &gate() const { return gate_; }
 +    private:
 +        std::shared_ptr<Gate> gate_;
 +    };
  
  public:
      explicit DnsResolver_cares();
-@@ -36,6 +62,18 @@ private:
+@@ -30,12 +58,31 @@ public:
+     std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback) override;
+     std::shared_ptr<WSNetDnsRequestResult> lookupBlocked(const std::string &hostname, IpFamily ipFamily) override;
+ 
++    // Cancels these lookup handles as one group: the worker of the resolver they belong to takes no
++    // step between the first and the last cancellation (its gate is held throughout), so it never sees
++    // some of them cancelled and the others not (which would restart the others as survivors, to the
++    // DNS servers configured now). Handles from another resolver are simply cancelled. Must not be
++    // called with a lock held that a completion callback takes (as for cancel()).
++    static void cancelTogether(const std::vector<std::shared_ptr<WSNetCancelableCallback>> &handles);
++
+ private:
+     void run();
+     static void caresAddrInfoCallback(void *arg, int status, int timeouts, struct ares_addrinfo *result);
  
      static constexpr int kTimeoutMs = 2000;  // default value in c-ares, let's leave it as it is
      static constexpr int kTries = 2; // the number of tries the resolver will try contacting each name server before giving up.
@@ -302,7 +343,7 @@ index f57ce25..f3a82f9 100644
  
      struct QueueItem
      {
-@@ -74,6 +112,25 @@ private:
+@@ -74,6 +121,25 @@ private:
      DnsServers dnsServers_;
      std::uint64_t curRequestId_;
  
@@ -734,32 +775,35 @@ index 534b8d6..9914568 100644
  
  } // namespace wsnet
 diff --git a/src/httpnetworkmanager/dnscache.cpp b/src/httpnetworkmanager/dnscache.cpp
-index 414c994..50018e4 100644
+index 414c994..ae72382 100644
 --- a/src/httpnetworkmanager/dnscache.cpp
 +++ b/src/httpnetworkmanager/dnscache.cpp
-@@ -12,10 +12,18 @@ DnsCache::DnsCache(WSNetDnsResolver *dnsResolver, DnsCacheCallback callback) :
+@@ -2,6 +2,7 @@
+ #include <assert.h>
+ #include "utils/wsnet_logger.h"
+ #include "utils/requesterror.h"
++#include "dnsresolver/dnsresolver_cares.h"
+ 
+ namespace wsnet {
+ 
+@@ -12,10 +13,12 @@ DnsCache::DnsCache(WSNetDnsResolver *dnsResolver, DnsCacheCallback callback) :
  
  DnsCache::~DnsCache()
  {
 -    std::lock_guard locker(mutex_);
 -    for (auto &it : activeRequests_) {
 -        it.second->cancel();
+-    }
 +    // Take the pending lookups out under mutex_, cancel them without it. A resolver delivering an
 +    // answer holds the callback's own mutex while it calls onDnsResolved(), which needs mutex_:
 +    // cancelling with mutex_ held deadlocked against it. cancel() waits for such a delivery to finish
 +    // (onDnsResolved then finds no entry and returns) and stops any later one, so no callback reaches
 +    // this object after the destructor.
-+    std::map<std::uint64_t, std::shared_ptr<WSNetCancelableCallback>> pending;
-+    {
-+        std::lock_guard locker(mutex_);
-+        pending.swap(activeRequests_);
-     }
-+    for (auto &it : pending)
-+        it.second->cancel();
++    cancelAll();
  }
  
  DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname, IpFamily ipFamily, bool bypassCache)
-@@ -34,6 +42,22 @@ DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname,
+@@ -34,6 +37,52 @@ DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname,
      return DnsCacheResult { id, false, std::vector<std::string>(), 0, RequestError::createCaresSuccess() };
  }
  
@@ -779,10 +823,40 @@ index 414c994..50018e4 100644
 +    pending->cancel();
 +}
 +
++void DnsCache::cancelGroup(const std::vector<std::uint64_t> &ids)
++{
++    std::vector<std::shared_ptr<WSNetCancelableCallback>> pending;
++    {
++        std::lock_guard locker(mutex_);
++        for (std::uint64_t id : ids) {
++            auto it = activeRequests_.find(id);
++            if (it != activeRequests_.end()) {
++                pending.push_back(it->second);
++                activeRequests_.erase(it);
++            }
++        }
++    }
++    // Outside mutex_ (see cancel()); as one group, so the resolver never restarts some of them as
++    // survivors while the others are being cancelled.
++    DnsResolver_cares::cancelTogether(pending);
++}
++
++void DnsCache::cancelAll()
++{
++    std::vector<std::shared_ptr<WSNetCancelableCallback>> pending;
++    {
++        std::lock_guard locker(mutex_);
++        for (auto &it : activeRequests_)
++            pending.push_back(it.second);
++        activeRequests_.clear();
++    }
++    DnsResolver_cares::cancelTogether(pending);
++}
++
  void DnsCache::clear()
  {
      std::lock_guard locker(mutex_);
-@@ -45,7 +69,8 @@ void DnsCache::onDnsResolved(std::uint64_t id, const std::string &hostname, IpFa
+@@ -45,7 +94,8 @@ void DnsCache::onDnsResolved(std::uint64_t id, const std::string &hostname, IpFa
  {
      std::lock_guard locker(mutex_);
      auto it = activeRequests_.find(id);
@@ -793,79 +867,168 @@ index 414c994..50018e4 100644
      if (result->error()->isSuccess()) {
          cache_[{hostname, ipFamily}] = result->ips();
 diff --git a/src/httpnetworkmanager/dnscache.h b/src/httpnetworkmanager/dnscache.h
-index 8cd4ef4..6e9e527 100644
+index 8cd4ef4..1ed433d 100644
 --- a/src/httpnetworkmanager/dnscache.h
 +++ b/src/httpnetworkmanager/dnscache.h
-@@ -26,6 +26,8 @@ public:
+@@ -2,6 +2,7 @@
+ #include <string>
+ #include <map>
+ #include <mutex>
++#include <vector>
+ #include "WSNetDnsResolver.h"
+ 
+ namespace wsnet {
+@@ -26,6 +27,12 @@ public:
  
      DnsCacheResult resolve(std::uint64_t id, const std::string &hostname, IpFamily ipFamily, bool bypassCache = false);
      void clear();
 +    // Drops a pending lookup: its answer is not delivered (no-op for an unknown or finished id).
 +    void cancel(std::uint64_t id);
++    // Drop several pending lookups (these ids / all of them) as one group: the resolver takes no step
++    // between their cancellations (DnsResolver_cares::cancelTogether). Thread safe.
++    void cancelGroup(const std::vector<std::uint64_t> &ids);
++    void cancelAll();
  
  private:
      WSNetDnsResolver *dnsResolver_;
+diff --git a/src/httpnetworkmanager/httpnetworkmanager.cpp b/src/httpnetworkmanager/httpnetworkmanager.cpp
+index cf47eb6..7bed3fe 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager.cpp
+@@ -46,9 +46,9 @@ std::shared_ptr<WSNetCancelableCallback> HttpNetworkManager::executeRequestEx(co
+ 
+ void HttpNetworkManager::setProxySettings(const std::string &address, const std::string &username, const std::string &password)
+ {
+-    boost::asio::post(io_context_, [this, address, username, password] {
+-        impl_.setProxySettings(address, username, password);
+-    });
++    // Not only posted: the DNS lookups of requests that must leave the direct path are stopped before
++    // this returns, i.e. before the caller installs other DNS servers (see setProxySettingsFromCaller).
++    impl_.setProxySettingsFromCaller(address, username, password);
+ }
+ 
+ std::shared_ptr<WSNetCancelableCallback> HttpNetworkManager::setWhitelistIpsCallback(WSNetHttpNetworkManagerWhitelistIpsCallback whitelistIpsCallback)
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
-index 8696b0c..fcc52e9 100644
+index 8696b0c..3872d62 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
-@@ -35,13 +35,25 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+@@ -35,32 +35,146 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
          return;
      }
  
 -    requestsMap_[curRequestId_] = RequestData { request, id, callbacks, std::chrono::steady_clock::now() };
 +    // One proxy decision per request, taken now and carried to curl, so a proxy change while the
-+    // request is in flight cannot mix "no lookup" with "no proxy".
++    // request is in flight cannot mix "no lookup" with "no proxy". proxyMutex_ is held from reading the
++    // proxy until a local lookup has been handed to DnsCache: a proxy set meanwhile from the engine's
++    // thread (setProxySettingsFromCaller) then finds the lookup there and cancels it.
++    std::unique_lock<std::mutex> proxyLock(proxyMutex_);
 +    const proxy_policy::ProxySnapshot proxy = proxy_;
 +    if (proxy.isRefused()) {
++        proxyLock.unlock();
 +        g_logger->error("HttpNetworkManager: the proxy settings are not usable; refusing the request instead of connecting directly");
 +        callbacks->callFinished(id, 0, RequestError::createProxyRefused(), std::string());
 +        return;
 +    }
 +
-+    requestsMap_[curRequestId_] = RequestData { request, id, callbacks, std::chrono::steady_clock::now(), {}, {}, proxy };
++    const std::uint64_t requestId = curRequestId_++;
++    requestsMap_[requestId] = RequestData { request, id, callbacks, std::chrono::steady_clock::now(), {}, {}, proxy };
  
      // skip DNS-resolution if the overrideIp is settled
      if (!request->overrideIp().empty()) {
++        proxyLock.unlock();
          std::vector<std::string> ips;
          ips.push_back(request->overrideIp());
-         onDnsResolvedImpl( DnsCacheResult { curRequestId_, true, ips, 0, RequestError::createCaresSuccess() });
+-        onDnsResolvedImpl( DnsCacheResult { curRequestId_, true, ips, 0, RequestError::createCaresSuccess() });
++        onDnsResolvedImpl( DnsCacheResult { requestId, true, ips, 0, RequestError::createCaresSuccess() });
 +    } else if (!proxy_policy::shouldResolveLocally(proxy, false)) {
++        proxyLock.unlock();
 +        // proxied: no local lookup, the proxy resolves the name (HTTP CONNECT by name, socks5h)
-+        onDnsResolvedImpl( DnsCacheResult { curRequestId_, true, {}, 0, RequestError::createCaresSuccess() });
++        onDnsResolvedImpl( DnsCacheResult { requestId, true, {}, 0, RequestError::createCaresSuccess() });
      } else {
++#ifdef WSNET_PATCH_TEST_HOOKS
++        if (testHookBeforeLocalLookup_)
++            testHookBeforeLocalLookup_();
++#endif
          DnsCacheResult result;
          // take into account that a SNI domain can be specified
-@@ -60,7 +72,67 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+         if (!request->sniDomain().empty()) {
+-            result = dnsCache_.resolve(curRequestId_, request->sniDomain(), request->ipFamily(), !request->isUseDnsCache());
++            result = dnsCache_.resolve(requestId, request->sniDomain(), request->ipFamily(), !request->isUseDnsCache());
+         } else {
+-            result = dnsCache_.resolve(curRequestId_, request->hostname(), request->ipFamily(), !request->isUseDnsCache());
++            result = dnsCache_.resolve(requestId, request->hostname(), request->ipFamily(), !request->isUseDnsCache());
+         }
++        proxyLock.unlock();
+         if (result.bFromCache) {
+             onDnsResolvedImpl(result);
+         }
+     }
+-
+-    curRequestId_++;
+ }
  
  void HttpNetworkManager_impl::setProxySettings(const std::string &address, const std::string &username, const std::string &password)
  {
 -    curlNetworkManager_.setProxySettings(address, username, password);
-+    proxy_ = proxy_policy::makeSnapshot(address, username, password);
-+    if (proxy_.isRefused())
++    finishProxyTransition(beginProxyTransition(address, username, password));
++}
++
++void HttpNetworkManager_impl::setProxySettingsFromCaller(const std::string &address, const std::string &username, const std::string &password)
++{
++    const proxy_policy::ProxySnapshot proxy = beginProxyTransition(address, username, password);
++    boost::asio::post(io_context_, [this, proxy] {
++        finishProxyTransition(proxy);
++    });
++}
++
++// Any thread. From its return on, no new request resolves locally under the old decision and, when a
++// proxy or refusal comes into force, no lookup of a request waiting to go direct is still pending in
++// the resolver: they are cancelled as one group (every lookup in DnsCache belongs to such a request;
++// proxied requests do no lookup). The requests themselves are moved by finishProxyTransition().
++proxy_policy::ProxySnapshot HttpNetworkManager_impl::beginProxyTransition(const std::string &address, const std::string &username, const std::string &password)
++{
++    proxy_policy::ProxySnapshot proxy = proxy_policy::makeSnapshot(address, username, password);
++    {
++        std::lock_guard<std::mutex> lock(proxyMutex_);
++        proxy_ = proxy;
++    }
++    // Without proxyMutex_: executeRequest() held it while handing its lookup to DnsCache, so every lookup
++    // started under the old decision is there now.
++    if (proxy.state != proxy_policy::ProxyState::kNone)
++        dnsCache_.cancelAll();
++    return proxy;
++}
++
++// On the event loop: the requests started under an earlier decision follow `proxy`.
++void HttpNetworkManager_impl::finishProxyTransition(const proxy_policy::ProxySnapshot &proxy)
++{
++    if (proxy.isRefused())
 +        g_logger->error("HttpNetworkManager: unusable proxy settings; requests are refused until they are corrected");
-+    if (proxy_.state != proxy_policy::ProxyState::kNone)
-+        moveUnproxiedRequestsToProxy();
++    if (proxy.state != proxy_policy::ProxyState::kNone)
++        moveUnproxiedRequestsToProxy(proxy);
 +}
 +
 +// A proxy (or a refusal) is in force from now on, e.g. the VPN tunnel that carried the direct
 +// requests went down. No request may go on connecting directly: one still waiting for its DNS
 +// answer goes through the proxy (or is refused) at once, one whose direct connection is under way is
 +// cancelled with an error (its caller retries, through the proxy). Proxied requests are untouched.
-+void HttpNetworkManager_impl::moveUnproxiedRequestsToProxy()
++void HttpNetworkManager_impl::moveUnproxiedRequestsToProxy(const proxy_policy::ProxySnapshot &proxy)
 +{
 +    std::vector<std::uint64_t> ids;
 +    for (const auto &it : requestsMap_) {
-+        if (proxy_policy::mustLeaveDirectPath(it.second.proxy, proxy_))
++        if (proxy_policy::mustLeaveDirectPath(it.second.proxy, proxy))
 +            ids.push_back(it.first);
 +    }
++    // First every pending lookup of these requests, as one group, before any per-request work (curl,
++    // callbacks): the resolver never restarts one of them as a survivor while another is cancelled.
++    // (Normally beginProxyTransition() has already done it; this covers lookups started since.)
++    dnsCache_.cancelGroup(ids);
 +    for (std::uint64_t requestId : ids) {
 +        auto request = requestsMap_.find(requestId);
 +        if (request == requestsMap_.end())
 +            continue;
 +        RequestData &rd = request->second;
 +        if (rd.callbacks->isCanceled()) {
-+            dnsCache_.cancel(requestId);
 +            cancelAndRemoveRequest(request);
 +            continue;
 +        }
@@ -885,27 +1048,25 @@ index 8696b0c..fcc52e9 100644
 +            callbacks->callFinished(userDataId, elapsedMs, RequestError::createProxyChanged(), std::string());
 +            continue;
 +        }
-+        if (proxy_.isRefused() || rd.request->timeoutMs() <= elapsedMs) {
++        if (proxy.isRefused() || rd.request->timeoutMs() <= elapsedMs) {
 +            // still waiting for its DNS answer, nothing sent: refused (or out of time)
-+            dnsCache_.cancel(requestId);
 +            std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = rd.callbacks;
 +            const std::uint64_t userDataId = rd.userDataId;
 +            requestsMap_.erase(request);
-+            callbacks->callFinished(userDataId, elapsedMs, proxy_.isRefused() ? RequestError::createProxyRefused()
-+                                                                               : RequestError::createCaresTimeout(), std::string());
++            callbacks->callFinished(userDataId, elapsedMs, proxy.isRefused() ? RequestError::createProxyRefused()
++                                                                              : RequestError::createCaresTimeout(), std::string());
 +            continue;
 +        }
 +        // Still waiting for its DNS answer: nothing has been sent to the server yet. Send it through
 +        // the proxy now; the late DNS answer is ignored.
-+        dnsCache_.cancel(requestId);
-+        rd.proxy = proxy_;
++        rd.proxy = proxy;
 +        rd.isDispatched = true;
 +        curlNetworkManager_.executeRequest(requestId, rd.request, {}, rd.request->timeoutMs() - elapsedMs, rd.proxy);
 +    }
  }
  
  void HttpNetworkManager_impl::setWhitelistIpsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback>> callback)
-@@ -89,7 +161,9 @@ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result
+@@ -89,13 +203,24 @@ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result
  void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
  {
      auto request = requestsMap_.find(result.id);
@@ -916,7 +1077,22 @@ index 8696b0c..fcc52e9 100644
  
      if (request->second.callbacks->isCanceled()) { // the request was canceled
          requestsMap_.erase(request);
-@@ -113,7 +187,8 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+         return;
+     }
+ 
++    {
++        // A proxy or refusal set from the engine's thread whose transition has not reached the event loop
++        // yet: this request must not go direct now. The transition, already posted, sends it through the
++        // proxy (or refuses it).
++        std::lock_guard<std::mutex> lock(proxyMutex_);
++        if (proxy_policy::mustLeaveDirectPath(request->second.proxy, proxy_))
++            return;
++    }
++
+     if (!result.error->isSuccess()) {
+         request->second.callbacks->callFinished(request->second.userDataId, (std::uint32_t)utils::since(request->second.startTime).count(), result.error, std::string());
+         requestsMap_.erase(request);
+@@ -113,7 +238,8 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
      if (request->second.request->isWhiteListIps())
          whitelistIps(result.ips);
  
@@ -927,7 +1103,7 @@ index 8696b0c..fcc52e9 100644
  
  void HttpNetworkManager_impl::onCurlFinishedCallback(std::uint64_t requestId, std::shared_ptr<WSNetRequestError> error)
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.h b/src/httpnetworkmanager/httpnetworkmanager_impl.h
-index 67ea691..e5261e5 100644
+index 67ea691..2dd4bd8 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.h
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.h
 @@ -6,6 +6,7 @@
@@ -938,18 +1114,35 @@ index 67ea691..e5261e5 100644
  #include "utils/cancelablecallback.h"
  
  namespace wsnet {
-@@ -31,6 +32,10 @@ public:
+@@ -23,14 +24,27 @@ public:
+     void executeRequest(const std::shared_ptr<WSNetHttpRequest> &request, std::uint64_t id,
+                         std::shared_ptr<HttpNetworkManagerCallbacks> callbacks);
+ 
++    // On the event loop: the whole transition at once.
+     void setProxySettings(const std::string &address,
+                           const std::string &username, const std::string &password);
++    // From any thread (the public HttpNetworkManager::setProxySettings(), called by the engine): the new
++    // decision applies to requests started from now on and, for a proxy or refusal, the DNS lookups of
++    // the requests waiting to go direct are cancelled (as one group) before this returns; moving those
++    // requests is posted to the event loop.
++    void setProxySettingsFromCaller(const std::string &address,
++                                    const std::string &username, const std::string &password);
+ 
+     void setWhitelistIpsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback> > callback);
+     void setWhitelistSocketsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > callback);
  
      void clearDnsCache();
  
 +#ifdef WSNET_PATCH_TEST_HOOKS
 +    CurlNetworkManager &curlNetworkManagerForTests() { return curlNetworkManager_; }
++    // Tests only: called in executeRequest() between taking the proxy decision and the local lookup.
++    std::function<void()> testHookBeforeLocalLookup_;
 +#endif
 +
  private:
      boost::asio::io_context &io_context_;
      DnsCache dnsCache_;
-@@ -47,8 +52,16 @@ private:
+@@ -47,8 +61,21 @@ private:
          std::chrono::steady_clock::time_point startTime;
          std::vector<std::string> ips;
          std::string data;
@@ -960,17 +1153,22 @@ index 67ea691..e5261e5 100644
 +        bool isDispatched = false;
      };
  
-+    // the proxy for requests started from now on (set on the io_context thread, like executeRequest)
++    // the proxy for requests started from now on; set from any thread (setProxySettingsFromCaller), read
++    // on the event loop
++    std::mutex proxyMutex_;
 +    proxy_policy::ProxySnapshot proxy_;
++
++    proxy_policy::ProxySnapshot beginProxyTransition(const std::string &address, const std::string &username, const std::string &password);
++    void finishProxyTransition(const proxy_policy::ProxySnapshot &proxy);
 +
      std::map<std::uint64_t, RequestData> requestsMap_;
      std::uint64_t curRequestId_ = 0;
  
-@@ -68,6 +81,7 @@ private:
+@@ -68,6 +95,7 @@ private:
      void whitelistIps(const std::vector<std::string> &ips);
      void removeWhitelistIps(const std::vector<std::string> &ips);
  
-+    void moveUnproxiedRequestsToProxy();
++    void moveUnproxiedRequestsToProxy(const proxy_policy::ProxySnapshot &proxy);
      void cancelAndRemoveRequest(const std::map<std::uint64_t, RequestData>::iterator &request);
  };
  
