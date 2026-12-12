@@ -21,8 +21,33 @@ API requests that go through a proxy no longer resolve the API host with local D
   stopped with an error (`CURLE_ABORTED_BY_CALLBACK`), and its caller retries through the proxy. If curl
   had already finished it, its real result is delivered instead (once; nothing is replayed by wsnet).
   `DnsCache::cancel` drops a pending lookup; late answers for finished requests are ignored instead of
-  asserting. When `setProxySettings()` has returned on the wsnet event loop, the transition is complete:
-  no unproxied request takes another network step (see the next two points).
+  asserting.
+- **A proxy transition in four steps, with these guarantees:**
+  1. *The engine requests it:* the public `HttpNetworkManager::setProxySettings()` runs
+     `setProxySettingsFromCaller()` on the engine's thread (upstream only posted to the event loop).
+     When it returns: requests started from then on take the new decision (no local lookup under a
+     proxy or refusal), and every DNS lookup of a request still waiting to go direct has been cancelled
+     **as one group** and acknowledged by the resolver (below), so none is sent again, to any server.
+     The engine installs the disconnected state's DNS servers only after this call, so these lookups
+     can never go to them. (Upstream, and before this fix, the new DNS servers could take effect while
+     the posted transition was still waiting for the event loop: a request queued just before ran
+     under the old decision and resolved at the new servers, and a resolver restart re-sent pending API
+     lookups there.) A DNS answer already queued on the event loop no longer starts a direct
+     connection once the proxy is set. `executeRequest()` holds `proxyMutex_` from taking its decision
+     until its lookup is in `DnsCache`, so a request in the middle of starting is caught too.
+  2. *The event loop begins it* (`finishProxyTransition()`, posted): it first cancels, again as one
+     group, any lookup of the affected requests (normally none is left), then handles each request:
+     through the proxy, refused, or (a direct transfer already in curl) stopped.
+  3. *An individual cancellation is acknowledged* when `cancel()` returns (see the DNS point below).
+  4. *The transition is complete* when step 2 has run: no unproxied request takes another network step.
+     Between 1 and 4, a direct HTTP transfer handed to curl before step 1 can still advance (a TCP/TLS
+     connection to an API address it already had; no DNS); it is stopped in step 2.
+  Group cancellation (`DnsResolver_cares::cancelTogether`, `DnsCache::cancelGroup/cancelAll`) holds the
+  resolver's gate from the first to the last cancellation. Cancelled one at a time, the worker could
+  run between two of them, see the first cancelled, restart, and re-send the second (an API lookup) as
+  a survivor to the DNS servers configured now, i.e. the disconnected state's: reproduced and fixed.
+  Two quick calls (proxy, then none) are safe: each posted step carries its own decision, so the
+  requests whose lookups the first call cancelled are sent through its proxy, never left waiting.
 - **A stopped direct request takes no further step in curl.** `CurlNetworkManager`'s worker holds its
   mutex for the whole transfer step (removing cancelled handles, adding new ones, `curl_multi_perform`,
   reading the finished ones); completion callbacks run after it is released. `cancelRequest()` takes the
@@ -76,8 +101,8 @@ API requests that go through a proxy no longer resolve the API host with local D
 
 The decisions are in a pure header the patch adds, `src/httpnetworkmanager/proxypolicy.h`. Test-only
 hooks (`WSNET_PATCH_TEST_HOOKS`, defined only by the test build) let the tests pause the curl worker and
-the resolver's worker at exact points (after `poll()`, and inside the gated step before processing); the
-app build does not contain them.
+the resolver's worker at exact points (after `poll()`, and inside the gated step before processing), and
+the HTTP manager between a request's proxy decision and its lookup; the app build does not contain them.
 
 Remaining limits:
 - **Only lookups that are cancelled are stopped.** API requests resolve through `DnsCache`, whose pending
@@ -98,8 +123,17 @@ Remaining limits:
     (e.g. 10.8.0.1) can leave on the physical interface. A public profile DNS address is blocked by the
     main firewall (unless it is in its permit list). Other programs' port-53 traffic is blocked by the
     DNS baseline either way.
-- **Each restart re-sends the other outstanding lookups once.** N cancellations while a lookup is
+- **Each restart re-sends the other outstanding lookups once, to the DNS servers configured now.** After
+  the tunnel went down those are the disconnected state's servers (the physical network's, or the
+  chosen DNS policy's), which the Windscribe firewall lets Windscribe's own programs reach. So a
+  surviving lookup that is not an API request (above: keep-alive's Windscribe website name, a
+  diagnostic probe, a proxy-share destination, ...) can be sent there in plaintext, a little earlier
+  than its next lookup would be anyway. API lookups are never survivors: they are cancelled as one
+  group before the engine installs those servers (tested). N cancellations while a lookup is
   outstanding send it up to N more times; it is not delayed or failed by them (tested).
+- **A lookup queued in the resolver waits until no query is outstanding** (upstream), and then goes out
+  with the DNS servers configured at that moment. For API lookups that is covered by the group
+  cancellation above; for the others it is part of the previous point.
 - A query already on the wire when its lookup is cancelled cannot be recalled; only its retries stop.
 
 ### Requests with a pinned IP (`setOverrideIp`)
@@ -118,14 +152,16 @@ callers relies on the pinned IP for security (TLS still verifies the host name):
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)
 with Google Test against a real libcurl and a real c-ares, a recording fake resolver, fake proxies on
-127.0.0.1 and a fake DNS server on 127.0.0.77:53 that counts the queries it receives (the resolver tests
+127.0.0.1 and fake DNS servers on 127.0.0.77/78/79:53 that count the queries they receive (the resolver tests
 check what is actually sent; they need root or CAP_NET_BIND_SERVICE and skip otherwise):
 
 ```bash
 CURL_PREFIX=<libcurl >= 8.14 prefix> CARES_PREFIX=<c-ares >= 1.34 prefix> tools/wsnet-patch-tests/run_tests.sh <work-dir>
 ```
 
-37 tests at hand-off (the IPv6 proxy test skips on a machine without IPv6 loopback).
+47 tests at hand-off (the IPv6 proxy test skips on a machine without IPv6 loopback). The proxy-transition
+tests can also be built against the patch before the group cancellation with `-DWSNET_TEST_OLD_WRAPPER`
+(the wrapper then only posts, as it did); they fail there and pass with the patch.
 
 The Windows CI build does not run these tests (they need POSIX sockets); it compiles the patched wsnet as
 part of the app, which checks that the patch applies and builds with MSVC.

@@ -97,7 +97,7 @@ during an outage test. They were asked to report whether the returned IP was the
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
 yet**. All portable and Qt tests pass on Linux (`tools/fork-linux-tests/run_all.sh`, section 7),
 including the connection-manager (202), attempt-strategy (49) and OpenVPN connector (55) suites (Qt
-Test totals), which before only the Windows CI ran, and the wsnet patch tests (37; the IPv6 one skips
+Test totals), which before only the Windows CI ran, and the wsnet patch tests (47; the IPv6 one skips
 without IPv6 loopback). Next step on the user's side: say
 "start the build"; then install on the VM and run the checklist in section 11.1. The VM finding that
 started this work (after a disconnect with a proxy set, wsnet resolved `api.windscribe.com` in
@@ -286,7 +286,17 @@ Earlier status (kept for history):
   other lookups resubmitted to the DNS servers configured now (checked every 100 ms while queries are
   outstanding). `DnsCache` cancels its lookups outside its mutex (cancelling under it deadlocked against
   a delivering resolver during `WSNet_impl` destruction). Shutdown hangs in
-  `~CurlNetworkManager`/`~DnsResolver_cares` fixed. Proxied requests
+  `~CurlNetworkManager`/`~DnsResolver_cares` fixed.
+- Proxy transition order (fourth audit): the public `setProxySettings()` now does its DNS part on the
+  engine's thread before returning: the new decision applies to new requests, and every pending lookup
+  of a request waiting to go direct is cancelled as one group (`DnsResolver_cares::cancelTogether`: the
+  resolver's gate is held from the first to the last cancellation). The engine calls it before
+  `setDnsServers()` on disconnect, reconnect and emergency disconnect, so no API lookup is pending or
+  resent when the disconnected state's DNS servers take effect. Moving the requests (proxy, refusal,
+  stopping direct transfers) stays on the event loop and is complete when that posted step has run;
+  until then a direct transfer already in curl can advance (no DNS). Before: lookups were cancelled
+  one by one on the event loop after the new servers were already installed, so a resolver restart
+  could resend a second API lookup to them (reproduced with real c-ares). Proxied requests
   skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
   socks5→socks5h / socks4→socks4a, connect timeout 5 s capped by the request's; a set but malformed
   proxy address refuses the request (`CURLE_COULDNT_RESOLVE_PROXY`). Pure rules in the patch's
@@ -296,11 +306,13 @@ Earlier status (kept for history):
 - `overrideIp` callers: wsnet `pingmethod_http.cpp` (HTTP ping) and engine `httpprobes.cpp` (diagnostic
   probes); through a proxy both go by host name. Neither relies on the pinned IP for security (TLS
   verifies the name). Unchanged.
-- Tests: `tools/wsnet-patch-tests/` (37 Google Test tests: proxied requests, proxy transitions, curl
+- Tests: `tools/wsnet-patch-tests/` (47 Google Test tests: proxied requests, proxy transitions, curl
   cancellation windows and completion results via test-only hooks, real-c-ares resolver submission
-  counts against fake DNS servers on 127.0.0.77/78:53 (needs root): late and paused cancellations at
+  counts against fake DNS servers on 127.0.0.77/78/79:53 (needs root): late and paused cancellations at
   the retry deadline, `cancel()` waiting for a step in progress, repeated cancellations, restart to the
-  current servers, `DnsCache` destroyed during a delivery, shutdown stress; the IPv6 one skips without IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
+  current servers, `DnsCache` destroyed during a delivery, group cancellation, proxy transitions with
+  two API lookups (held between requests, refusal with a slow caller, queued lookups, requests queued
+  before the engine's call, close-together calls, destruction), shutdown stress; the IPv6 one skips without IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
   proxies on 127.0.0.1). wsnet's own suite is not public (its `src/private` is missing from the public
   repo), so the plan's "wsnet tests" live here. Not run by the Windows CI (POSIX sockets); the CI build
   compiles the patched wsnet with MSVC.
@@ -391,7 +403,7 @@ connectionattemptstrategy 49, openvpnconnection 55; wsnet-patch 28 + 1 skipped w
 builds every suite from scratch; a suite that does not build, exits non-zero or dies from a signal is
 FAIL whatever it printed; `run_all.sh --self-test` checks that logic.
 With `CURL_PREFIX=<libcurl >= 8.14>` and `CARES_PREFIX=<c-ares >= 1.34>` it also runs
-`tools/wsnet-patch-tests/run_tests.sh` (37 tests; also needs `libgtest-dev`). Ubuntu 24.04's libcurl
+`tools/wsnet-patch-tests/run_tests.sh` (47 tests; also needs `libgtest-dev`). Ubuntu 24.04's libcurl
 8.5 lacks `CURLOPT_SSL_SIGNATURE_ALGORITHMS` and its c-ares 1.27 lacks `ares_process_fds`; build both
 from source once (curl tag `curl-8_17_0` with `-DCURL_USE_OPENSSL=ON -DUSE_ECH=OFF`; c-ares tag
 `v1.34.5`; a few minutes). In that harness curl's TLS setup fails at once (stock OpenSSL 3.0 does not
@@ -531,6 +543,10 @@ Roughly in order, each review's findings were verified and fixed with tests:
     `curlMsg->data.result` read after `curl_multi_remove_handle` (copied first; with libcurl 8.17 the
     old order happened to work, so no test can fail on it). Restarted lookups now go to the current DNS
     servers. Limits re-reviewed (section 10).
+14. Fourth audit (of `31c589e`): with two pending API lookups, the per-request cancellation on the event
+    loop let the resolver restart between them and resend the second to the disconnected state's DNS
+    server; the engine also installed the new DNS servers before the posted transition ran. Fixed with
+    group cancellation and the DNS part of `setProxySettings()` done before it returns (5.11).
 
 ---
 
@@ -556,7 +572,14 @@ Proxy plan (this session):
   firewall on, UDP through SOCKS5 is expected to time out and fall back to TCP.
 - **Cancelling a submitted DNS lookup restarts the other outstanding lookups** (c-ares has no per-query
   cancel): each is sent once more per restart, to the DNS servers configured now; its caller sees one
-  normal completion. Repeated cancellations do not delay or fail them.
+  normal completion. Repeated cancellations do not delay or fail them. After a disconnect those are the
+  disconnected state's servers, which Windscribe's own programs may reach: a surviving non-API lookup
+  (keep-alive's Windscribe website name, a diagnostic probe, a proxy-share destination) can go there in
+  plaintext. API lookups are never survivors (cancelled as one group before the engine installs the
+  new servers).
+- **`setProxySettings()` waits on the engine's thread for one resolver step** (the group cancellation
+  takes the resolver's gate; normally far below a millisecond). It never waits for the event loop: that
+  could deadlock, because the whitelist-IPs callback blocks the event loop on the engine thread.
 - **Lookups that are not cancelled keep upstream retry behaviour**, and a DNS server change waits for
   outstanding queries: one outstanding when the tunnel goes down can be retried once per server at the
   old tunnel DNS. API requests are not among them (`DnsCache` lookups are cancelled when the proxy
