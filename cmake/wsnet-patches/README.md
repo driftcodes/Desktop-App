@@ -29,19 +29,33 @@ API requests that go through a proxy no longer resolve the API host with local D
   same mutex, so it cannot fall between the removal check and the transfer step: once it has returned
   `true`, the handle is removed before the next step and never connects or sends again, whether it was
   still waiting for its first step or already connected. It returns `false` for a request curl had
-  already finished. It wakes the worker (`curl_multi_wakeup`) so the handle and its socket go at once.
+  already finished. A finished transfer's result is copied out of curl's message before the handle is
+  removed (the message is not valid after `curl_multi_remove_handle`; upstream read it afterwards). It wakes the worker (`curl_multi_wakeup`) so the handle and its socket go at once.
   Upstream released the mutex before `curl_multi_perform`, so a cancelled handle could still open its
   connection. The cost: `cancelRequest()`/`executeRequest()` on the event loop may wait for one
   transfer step (non-blocking; normally well under a millisecond). The desktop engine registers no
   socket-whitelist callback, so no engine code runs under that mutex.
-- **A cancelled DNS lookup stops producing DNS traffic.** `DnsResolver_cares` never submits a lookup that
-  was cancelled while queued (upstream submitted it anyway). For one cancelled after it was submitted,
-  the worker (which now wakes at least every 100 ms while queries are outstanding, well before c-ares's
-  2 s retry) cancels the outstanding queries with `ares_cancel` and submits the other lookups again at
-  once: c-ares cannot cancel a single query. The other callers see nothing of it (no `ARES_ECANCELLED`,
-  one completion each); each of their queries is sent once more. Bookkeeping (`activeRequests_`,
-  `submitted_`) stays on the worker thread; cancelling never holds `DnsCache`'s mutex while cancelling
-  the resolver's callback (that order deadlocked).
+- **A cancelled DNS lookup sends nothing more once `cancel()` has returned.** The resolver's worker runs
+  every c-ares step that can send (applying servers, submitting, restarting, and `ares_process_fds`,
+  which sends retries) under a gate; the handle `lookup()` returns takes the same gate in `cancel()`.
+  So `cancel()` waits for a step already in progress and the worker's next step sees the cancellation
+  first: the worker is acknowledged, not just told. The gate is not held during `poll()`; after each
+  `poll()` the worker checks for cancellations before processing timeouts or socket events, so a
+  cancellation made while it waited, even just before the 2 s retry is due, stops the retry. A lookup
+  cancelled while queued is never submitted (upstream submitted it anyway). For one cancelled after it
+  was submitted, the worker (which wakes at least every 100 ms while queries are outstanding) cancels
+  the outstanding queries with `ares_cancel` (c-ares cannot cancel a single query), skips that
+  iteration's poll results (their sockets may be closed now), and submits the other lookups again, to
+  the DNS servers configured now (e.g. the disconnected state's after the tunnel went down), not to
+  those they were first sent to. The other callers see nothing of it (no `ARES_ECANCELLED`, one
+  completion each); each restart sends each of their queries once more. Bookkeeping
+  (`activeRequests_`, `submitted_`) stays on the worker thread. The gate lives in a shared object, so a
+  handle stays safe to cancel after the resolver is gone.
+- **`DnsCache` cannot deadlock against an answer being delivered.** Its destructor and `cancel()` take
+  the pending lookups out under its mutex and cancel them after releasing it. Upstream cancelled with
+  the mutex held, while a delivering resolver held the callback's mutex and waited for `DnsCache`'s:
+  in `WSNet_impl`'s destruction order (`HttpNetworkManager_impl`, with its `DnsCache`, goes before the
+  resolver, whose worker may still be delivering) that hung.
 - **Shutdown cannot hang.** `~CurlNetworkManager` and `~DnsResolver_cares` set their stop flag under the
   worker's mutex (upstream set it without, so the wake-up could fall between the worker's check and its
   wait and `join()` hung; reproduced for curl); `~CurlNetworkManager` also wakes `curl_multi_poll` and
@@ -61,15 +75,31 @@ API requests that go through a proxy no longer resolve the API host with local D
   (`sniUrl()` plus a `Host:` header), ECH, TLS options, the whitelist callbacks.
 
 The decisions are in a pure header the patch adds, `src/httpnetworkmanager/proxypolicy.h`. Test-only
-hooks (`WSNET_PATCH_TEST_HOOKS`, defined only by the test build) let the tests pause the curl worker at
-exact points; the app build does not contain them.
+hooks (`WSNET_PATCH_TEST_HOOKS`, defined only by the test build) let the tests pause the curl worker and
+the resolver's worker at exact points (after `poll()`, and inside the gated step before processing); the
+app build does not contain them.
 
 Remaining limits:
-- Lookups that are not cancelled keep upstream behaviour: while a query is outstanding, c-ares retries it
-  to the DNS servers it was sent to, and a DNS server change waits until the outstanding queries finish
-  (upstream). After the tunnel goes down this can mean up to about 4 s of retries per server to the
-  tunnel's DNS address for an unrelated lookup (not an API request); with the Windscribe firewall on,
-  the in-tunnel DNS range is blocked off the tunnel.
+- **Only lookups that are cancelled are stopped.** API requests resolve through `DnsCache`, whose pending
+  lookups are cancelled when a proxy comes into force (and proxied requests do no lookup at all). The
+  other users of the resolver do not cancel: the engine's keep-alive lookup of the Windscribe website's
+  host name (while connected, if keep-alive is on), connectivity-diagnostic DNS probes, the proxy-share
+  destination filter, imported-profile `remote` host names (resolved before connecting), the
+  firewall-exception host names, emergency connect and the tunnel test.
+- **A DNS server change waits for outstanding queries** (upstream): it is applied when no query is
+  outstanding (or at a restart, above). So a lookup that is not cancelled and is outstanding when the
+  tunnel goes down can still be retried at the old (tunnel) DNS server: at most once per server
+  (2 tries, 2 s timeout), and it completes once. Where such a retry can go with the Windscribe firewall on:
+  - Windscribe locations: the tunnel DNS is in the reserved 10.255.255.0/24, blocked off the tunnel for
+    every program (weight 5, above the Allow LAN permit). Nothing leaves.
+  - Imported profiles: their DNS servers are whatever the profile pushes. The DNS baseline lets
+    Windscribe's own programs use port 53, and with **Allow LAN Traffic** on the main firewall permits
+    private destinations, so a retry to a profile DNS in a private range other than 10.255.255.0/24
+    (e.g. 10.8.0.1) can leave on the physical interface. A public profile DNS address is blocked by the
+    main firewall (unless it is in its permit list). Other programs' port-53 traffic is blocked by the
+    DNS baseline either way.
+- **Each restart re-sends the other outstanding lookups once.** N cancellations while a lookup is
+  outstanding send it up to N more times; it is not delayed or failed by them (tested).
 - A query already on the wire when its lookup is cancelled cannot be recalled; only its retries stop.
 
 ### Requests with a pinned IP (`setOverrideIp`)
@@ -95,7 +125,7 @@ check what is actually sent; they need root or CAP_NET_BIND_SERVICE and skip oth
 CURL_PREFIX=<libcurl >= 8.14 prefix> CARES_PREFIX=<c-ares >= 1.34 prefix> tools/wsnet-patch-tests/run_tests.sh <work-dir>
 ```
 
-29 tests at hand-off (the IPv6 proxy test skips on a machine without IPv6 loopback).
+37 tests at hand-off (the IPv6 proxy test skips on a machine without IPv6 loopback).
 
 The Windows CI build does not run these tests (they need POSIX sockets); it compiles the patched wsnet as
 part of the app, which checks that the patch applies and builds with MSVC.

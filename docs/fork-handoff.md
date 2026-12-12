@@ -94,10 +94,11 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Current (2026-12-11):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
+**Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
 yet**. All portable and Qt tests pass on Linux (`tools/fork-linux-tests/run_all.sh`, section 7),
-including the connection-manager (201), attempt-strategy (49) and OpenVPN connector (51) suites, which
-before only the Windows CI ran, and the wsnet patch tests (12). Next step on the user's side: say
+including the connection-manager (202), attempt-strategy (49) and OpenVPN connector (55) suites (Qt
+Test totals), which before only the Windows CI ran, and the wsnet patch tests (37; the IPv6 one skips
+without IPv6 loopback). Next step on the user's side: say
 "start the build"; then install on the VM and run the checklist in section 11.1. The VM finding that
 started this work (after a disconnect with a proxy set, wsnet resolved `api.windscribe.com` in
 plaintext via 1.1.1.1) is what phase 1 fixes.
@@ -278,9 +279,14 @@ Earlier status (kept for history):
   their proxy. The transition is complete when `setProxySettings()` returns on the wsnet event loop: the
   curl worker holds its mutex across the whole transfer step, so a cancelled direct handle takes no
   further step (no new connection, no more data); a request curl had already finished keeps its real
-  result. A cancelled DNS lookup is never submitted if still queued, and one already submitted stops
-  being retried (`ares_cancel` + resubmission of the other lookups, checked every 100 ms while queries
-  are outstanding). Shutdown hangs in `~CurlNetworkManager`/`~DnsResolver_cares` fixed. Proxied requests
+  result (copied from curl's message before the handle is removed). A cancelled DNS lookup sends nothing
+  more once `cancel()` has returned: every c-ares step that can send runs under a gate that `cancel()`
+  also takes (so it waits for a step in progress), and the worker checks for cancellations after each
+  `poll()` before processing timeouts/events. Queued: never submitted; submitted: `ares_cancel` + the
+  other lookups resubmitted to the DNS servers configured now (checked every 100 ms while queries are
+  outstanding). `DnsCache` cancels its lookups outside its mutex (cancelling under it deadlocked against
+  a delivering resolver during `WSNet_impl` destruction). Shutdown hangs in
+  `~CurlNetworkManager`/`~DnsResolver_cares` fixed. Proxied requests
   skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
   socks5→socks5h / socks4→socks4a, connect timeout 5 s capped by the request's; a set but malformed
   proxy address refuses the request (`CURLE_COULDNT_RESOLVE_PROXY`). Pure rules in the patch's
@@ -290,9 +296,11 @@ Earlier status (kept for history):
 - `overrideIp` callers: wsnet `pingmethod_http.cpp` (HTTP ping) and engine `httpprobes.cpp` (diagnostic
   probes); through a proxy both go by host name. Neither relies on the pinned IP for security (TLS
   verifies the name). Unchanged.
-- Tests: `tools/wsnet-patch-tests/` (29 Google Test tests: proxied requests, proxy transitions, curl
-  cancellation windows via test-only hooks, real-c-ares resolver submission counts against a fake DNS
-  server on 127.0.0.77:53 (needs root), shutdown stress; the IPv6 one skips without IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
+- Tests: `tools/wsnet-patch-tests/` (37 Google Test tests: proxied requests, proxy transitions, curl
+  cancellation windows and completion results via test-only hooks, real-c-ares resolver submission
+  counts against fake DNS servers on 127.0.0.77/78:53 (needs root): late and paused cancellations at
+  the retry deadline, `cancel()` waiting for a step in progress, repeated cancellations, restart to the
+  current servers, `DnsCache` destroyed during a delivery, shutdown stress; the IPv6 one skips without IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
   proxies on 127.0.0.1). wsnet's own suite is not public (its `src/private` is missing from the public
   repo), so the plan's "wsnet tests" live here. Not run by the Windows CI (POSIX sockets); the CI build
   compiles the patched wsnet with MSVC.
@@ -383,7 +391,7 @@ connectionattemptstrategy 49, openvpnconnection 55; wsnet-patch 28 + 1 skipped w
 builds every suite from scratch; a suite that does not build, exits non-zero or dies from a signal is
 FAIL whatever it printed; `run_all.sh --self-test` checks that logic.
 With `CURL_PREFIX=<libcurl >= 8.14>` and `CARES_PREFIX=<c-ares >= 1.34>` it also runs
-`tools/wsnet-patch-tests/run_tests.sh` (29 tests; also needs `libgtest-dev`). Ubuntu 24.04's libcurl
+`tools/wsnet-patch-tests/run_tests.sh` (37 tests; also needs `libgtest-dev`). Ubuntu 24.04's libcurl
 8.5 lacks `CURLOPT_SSL_SIGNATURE_ALGORITHMS` and its c-ares 1.27 lacks `ares_process_fds`; build both
 from source once (curl tag `curl-8_17_0` with `-DCURL_USE_OPENSSL=ON -DUSE_ECH=OFF`; c-ares tag
 `v1.34.5`; a few minutes). In that harness curl's TLS setup fails at once (stock OpenSSL 3.0 does not
@@ -517,6 +525,12 @@ Roughly in order, each review's findings were verified and fixed with tests:
     the code: all correct; one adaptation: wsnet's test suite is not public (see 5.11). Found on the
     way: the helpers silently dropped an invalid proxy address (OpenVPN then dialed directly): now a
     refusal.
+13. Three audits of the phase 1-3 code. The third (of `0051732`): a DNS retry could still be sent after
+    `cancel()` (cancellation during `poll()` near the 2 s retry; fixed with the resolver gate and a check
+    after `poll()`); `~DnsCache` deadlock against a delivering resolver (cancel outside the mutex);
+    `curlMsg->data.result` read after `curl_multi_remove_handle` (copied first; with libcurl 8.17 the
+    old order happened to work, so no test can fail on it). Restarted lookups now go to the current DNS
+    servers. Limits re-reviewed (section 10).
 
 ---
 
@@ -541,8 +555,21 @@ Proxy plan (this session):
 - **The firewall permit for the UDP relay is deliberately missing** until the VM trace; with the
   firewall on, UDP through SOCKS5 is expected to time out and fall back to TCP.
 - **Cancelling a submitted DNS lookup restarts the other outstanding lookups** (c-ares has no per-query
-  cancel): each is sent once more, its caller sees one normal completion. Uncancelled lookups keep
-  upstream retry behaviour towards the servers they were sent to (up to ~4 s per server).
+  cancel): each is sent once more per restart, to the DNS servers configured now; its caller sees one
+  normal completion. Repeated cancellations do not delay or fail them.
+- **Lookups that are not cancelled keep upstream retry behaviour**, and a DNS server change waits for
+  outstanding queries: one outstanding when the tunnel goes down can be retried once per server at the
+  old tunnel DNS. API requests are not among them (`DnsCache` lookups are cancelled when the proxy
+  comes into force; proxied requests do no lookup). The ones that are: keep-alive (the Windscribe
+  website's host name, while connected with keep-alive on), diagnostic DNS probes, the proxy-share
+  filter, imported-profile `remote` names (resolved before connecting), firewall-exception host names,
+  emergency connect, tunnel test. With the firewall on, such a retry is blocked for Windscribe
+  locations (reserved 10.255.255.0/24 is blocked off the tunnel for every program); for an imported
+  profile whose DNS is another private address (e.g. 10.8.0.1) it can leave on the physical interface,
+  because the DNS baseline permits Windscribe's own programs and **Allow LAN** permits private
+  destinations; a public profile DNS is blocked by the main firewall. Closing this would need either a
+  per-address DNS block (a firewall change, not made) or applying server changes mid-flight in wsnet
+  (a further resolver change; not done without a need shown on the VM).
 - **A proxy transition may wait for one curl transfer step** (the worker's mutex is held across
   `curl_multi_perform`): non-blocking, normally far below a millisecond.
 - **wsnet unproxied requests still honour `HTTPS_PROXY`/`ALL_PROXY` from the environment** (upstream
