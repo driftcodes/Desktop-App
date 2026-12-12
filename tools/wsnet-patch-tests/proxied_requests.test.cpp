@@ -90,8 +90,19 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             pending.swap(pending_);
         }
+        std::vector<std::string> answer;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            answer = answer_;
+        }
         for (auto &p : pending)
-            p.callback(p.id, p.hostname, std::make_shared<FakeDnsResult>(std::vector<std::string>{"127.0.0.1"}));
+            p.callback(p.id, p.hostname, std::make_shared<FakeDnsResult>(answer));
+    }
+
+    void setAnswer(std::vector<std::string> ips)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        answer_ = std::move(ips);
     }
 
     std::vector<std::string> lookups()
@@ -109,6 +120,7 @@ private:
     std::mutex mutex_;
     std::vector<std::string> lookups_;
     std::vector<Pending> pending_;
+    std::vector<std::string> answer_{"127.0.0.1"};
 };
 
 class FakeRequest : public WSNetHttpRequest
@@ -125,14 +137,14 @@ public:
     HttpMethod method() const override { return HttpMethod::kGet; }
     std::string hostname() const override { return hostname_; }
     std::uint16_t port() const override { return port_; }
-    void setUseDnsCache(bool) override {}
-    bool isUseDnsCache() const override { return false; }
+    void setUseDnsCache(bool use) override { useDnsCache_ = use; }
+    bool isUseDnsCache() const override { return useDnsCache_; }
     void addHttpHeader(const std::string &) override {}
     std::vector<std::string> httpHeaders() const override { return {}; }
     void setIgnoreSslErrors(bool) override {}
     bool isIgnoreSslErrors() const override { return true; }
-    void setRemoveFromWhitelistIpsAfterFinish(bool) override {}
-    bool isRemoveFromWhitelistIpsAfterFinish() const override { return false; }
+    void setRemoveFromWhitelistIpsAfterFinish(bool remove) override { removeFromWhitelist_ = remove; }
+    bool isRemoveFromWhitelistIpsAfterFinish() const override { return removeFromWhitelist_; }
     void setEchConfig(const std::string &) override {}
     std::string echConfig() const override { return {}; }
     void setSniDomain(const std::string &sniDomain) override { sniDomain_ = sniDomain; }
@@ -142,8 +154,9 @@ public:
     bool isExtraTLSPadding() const override { return false; }
     void setOverrideIp(const std::string &ip) override { overrideIp_ = ip; }
     std::string overrideIp() const override { return overrideIp_; }
-    void setIsWhiteListIps(bool) override {}
-    bool isWhiteListIps() const override { return false; }
+    // off by default here (the production HttpRequest defaults to on); tests of the whitelist path turn it on
+    void setIsWhiteListIps(bool whitelist) override { whiteListIps_ = whitelist; }
+    bool isWhiteListIps() const override { return whiteListIps_; }
     void setIsDebugLogCurlError(bool) override {}
     bool isDebugLogCurlError() const override { return true; }   // curl's trace goes to the log
     void setIsEnableFreshConnect(bool) override {}
@@ -160,6 +173,9 @@ private:
     std::string scheme_;
     std::string sniDomain_;
     std::string overrideIp_;
+    bool useDnsCache_ = false;
+    bool removeFromWhitelist_ = false;
+    bool whiteListIps_ = false;
 };
 
 // A TCP listener on 127.0.0.1 that records what each client asks for, then closes.
@@ -505,6 +521,21 @@ TEST(ProxyPolicy, SocksResolvesRemotely)
     EXPECT_EQ(remoteResolvingAddress("socks4://127.0.0.1:2080"), "socks4a://127.0.0.1:2080");
     EXPECT_EQ(remoteResolvingAddress("socks5h://127.0.0.1:2080"), "socks5h://127.0.0.1:2080");
     EXPECT_EQ(remoteResolvingAddress("http://127.0.0.1:2080"), "http://127.0.0.1:2080");
+}
+
+TEST(ProxyPolicy, TransitionNumbers)
+{
+    using namespace wsnet::proxy_policy;
+    const ProxySnapshot none = makeSnapshot("", "", "");
+    const ProxySnapshot http = makeSnapshot("http://127.0.0.1:2080", "", "");
+    // a direct decision taken before a later proxy/refusal is obsolete, whatever the current setting
+    EXPECT_FALSE(isDirectDecisionObsolete(none, 3, 3));
+    EXPECT_TRUE(isDirectDecisionObsolete(none, 3, 4));
+    EXPECT_FALSE(isDirectDecisionObsolete(http, 3, 4));   // proxied decisions never change
+    // a transition handles the direct requests decided before it, not those of a newer "no proxy"
+    EXPECT_TRUE(isHandledByTransition(none, 3, 4));
+    EXPECT_FALSE(isHandledByTransition(none, 4, 4));
+    EXPECT_FALSE(isHandledByTransition(http, 3, 4));
 }
 
 TEST(ProxyPolicy, SnapshotAndDecisions)
@@ -1498,4 +1529,306 @@ TEST_F(ProxyTransitionDns, DestroyedDuringATransitionDoesNotHang)
         }
         destroyer.join();
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The final hand-off to curl, with the whitelist-IPs callback blocking the event loop as the engine's
+// does (engine.cpp: it waits until the engine thread has updated the firewall). The engine sets the
+// proxy meanwhile; afterwards no direct connection may start.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+enum class ProxyChange { kProxy, kRefusal, kProxyThenNone };
+
+struct WhitelistLog {
+    std::mutex mutex;
+    std::vector<std::set<std::string>> calls;
+    std::set<std::string> last()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return calls.empty() ? std::set<std::string>() : calls.back();
+    }
+    size_t count()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return calls.size();
+    }
+};
+
+struct HandoffOutcome {
+    bool engineCallReturnedWhileBlocked = false;
+    bool finished = false;
+    std::shared_ptr<WSNetRequestError> error;
+    size_t directConnections = 0;
+    std::vector<std::string> proxyRecords;
+};
+
+// Installs a whitelist callback that records each call and blocks (once armed) like the engine's.
+std::shared_ptr<Rendezvous> installBlockingWhitelist(Harness &h, std::shared_ptr<WhitelistLog> log)
+{
+    auto pause = std::make_shared<Rendezvous>();
+    h.impl().setWhitelistIpsCallback(std::make_shared<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback>>(
+        [pause, log](const std::set<std::string> &ips) {
+            {
+                std::lock_guard<std::mutex> lock(log->mutex);
+                log->calls.push_back(ips);
+            }
+            pause->arrive(5000ms);
+        }));
+    return pause;
+}
+
+// The event loop (its own thread) starts `request`; the whitelist callback blocks it once the DNS answer
+// is in; the engine (this thread) applies `change` and must return while the loop is still blocked; the
+// event loop is then busy for a moment before the posted transition runs (as with other queued work).
+HandoffOutcome runHandoffRace(Harness &h, std::shared_ptr<Rendezvous> pause, FakeServer &direct, FakeServer &proxy,
+                              const std::shared_ptr<FakeRequest> &request, ProxyChange change)
+{
+    HandoffOutcome out;
+    {
+        std::lock_guard<std::mutex> lock(pause->mutex);
+        pause->armed = true;
+    }
+    std::shared_ptr<Result> r;
+    std::atomic<bool> started{false};
+    std::thread loop([&] {
+        r = h.start(request);
+        started = true;
+        h.waitFinished(r, 8000ms);
+    });
+    for (int i = 0; i < 300 && !pause->isReached(); ++i)
+        std::this_thread::sleep_for(10ms);
+    if (!pause->isReached()) {
+        ADD_FAILURE() << "the whitelist callback was not reached";
+        pause->release();
+        loop.join();
+        return out;
+    }
+    boost::asio::post(h.io(), [] { std::this_thread::sleep_for(300ms); });   // the loop is busy afterwards
+    std::atomic<bool> engineDone{false};
+    std::thread engine([&] {
+        switch (change) {
+        case ProxyChange::kProxy:
+            h.impl().setProxySettingsFromCaller(proxy.url("http"), "", "");
+            break;
+        case ProxyChange::kRefusal:
+            h.impl().setProxySettingsFromCaller("blocked:invalid-proxy-settings", "", "");
+            break;
+        case ProxyChange::kProxyThenNone:
+            h.impl().setProxySettingsFromCaller(proxy.url("http"), "", "");
+            h.impl().setProxySettingsFromCaller("", "", "");
+            break;
+        }
+        engineDone = true;
+    });
+    for (int i = 0; i < 300 && !engineDone; ++i)
+        std::this_thread::sleep_for(10ms);
+    out.engineCallReturnedWhileBlocked = engineDone;
+    pause->release();
+    engine.join();
+    loop.join();
+    h.pumpWithoutDns(500ms);
+    out.finished = r && r->finished;
+    out.error = r ? r->error : nullptr;
+    out.directConnections = direct.records().size();
+    out.proxyRecords = proxy.records();
+    return out;
+}
+
+std::shared_ptr<FakeRequest> whitelistedRequest(std::uint16_t port)
+{
+    auto request = std::make_shared<FakeRequest>(kApiHost, port, "http");
+    request->setIsWhiteListIps(true);
+    return request;
+}
+
+void expectThroughProxyOnly(const HandoffOutcome &out)
+{
+    EXPECT_TRUE(out.engineCallReturnedWhileBlocked) << "setProxySettings() waited for the event loop";
+    EXPECT_TRUE(out.finished);
+    EXPECT_EQ(out.directConnections, 0u) << "a direct connection started after setProxySettings() returned";
+    ASSERT_EQ(out.proxyRecords.size(), 1u);
+    EXPECT_NE(out.proxyRecords[0].find(kApiHost), std::string::npos);
+}
+
+} // namespace
+
+TEST_F(ProxiedRequests, HandoffAfterTheWhitelistCallbackFollowsAProxySetMeanwhile)
+{
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto log = std::make_shared<WhitelistLog>();
+    auto pause = installBlockingWhitelist(h, log);
+    expectThroughProxyOnly(runHandoffRace(h, pause, direct, proxy, whitelistedRequest(direct.port()), ProxyChange::kProxy));
+}
+
+TEST_F(ProxiedRequests, HandoffAfterTheWhitelistCallbackIsRefusedByInvalidSettingsSetMeanwhile)
+{
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto log = std::make_shared<WhitelistLog>();
+    auto pause = installBlockingWhitelist(h, log);
+    const HandoffOutcome out = runHandoffRace(h, pause, direct, proxy, whitelistedRequest(direct.port()), ProxyChange::kRefusal);
+    EXPECT_TRUE(out.engineCallReturnedWhileBlocked);
+    EXPECT_TRUE(out.finished);
+    ASSERT_TRUE(out.error);
+    EXPECT_FALSE(out.error->isSuccess());
+    EXPECT_EQ(out.directConnections, 0u);
+    EXPECT_TRUE(out.proxyRecords.empty());
+}
+
+TEST_F(ProxiedRequests, HandoffAfterTheWhitelistCallbackWithProxyThenNoneGoesThroughTheProxy)
+{
+    // The second call restores "no proxy" before the event loop runs either transition: reading the
+    // current proxy again would see "none"; the request decided before the proxy still must not go direct.
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto log = std::make_shared<WhitelistLog>();
+    auto pause = installBlockingWhitelist(h, log);
+    expectThroughProxyOnly(runHandoffRace(h, pause, direct, proxy, whitelistedRequest(direct.port()), ProxyChange::kProxyThenNone));
+}
+
+TEST_F(ProxiedRequests, HandoffWithACachedDnsAnswerFollowsAProxySetMeanwhile)
+{
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto log = std::make_shared<WhitelistLog>();
+    auto pause = installBlockingWhitelist(h, log);
+    // fill the DNS cache (not whitelisted, so the cached request's IP is new to the whitelist)
+    auto warm = std::make_shared<FakeRequest>(kApiHost, direct.port(), "http");
+    warm->setUseDnsCache(true);
+    auto rWarm = h.start(warm);
+    ASSERT_TRUE(h.waitFinished(rWarm));
+    const size_t directBefore = direct.records().size();
+    auto request = whitelistedRequest(direct.port());
+    request->setUseDnsCache(true);
+    HandoffOutcome out = runHandoffRace(h, pause, direct, proxy, request, ProxyChange::kProxy);
+    EXPECT_EQ(h.resolver().lookups().size(), 1u);           // the second request was answered from the cache
+    out.directConnections -= directBefore;
+    expectThroughProxyOnly(out);
+}
+
+TEST_F(ProxiedRequests, HandoffWithAnOverrideIpFollowsAProxySetMeanwhile)
+{
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto log = std::make_shared<WhitelistLog>();
+    auto pause = installBlockingWhitelist(h, log);
+    auto request = whitelistedRequest(direct.port());
+    request->setOverrideIp("127.0.0.1");
+    expectThroughProxyOnly(runHandoffRace(h, pause, direct, proxy, request, ProxyChange::kProxy));
+    EXPECT_TRUE(h.resolver().lookups().empty());
+}
+
+TEST_F(ProxiedRequests, ObsoleteDirectHandoffRemovesOnlyTheWhitelistEntriesItAdded)
+{
+    // An earlier request whitelisted 127.0.0.1 (shared, kept); this one's answer adds 127.0.0.2, which is
+    // only there for its direct connection: once it goes through the proxy instead, that entry goes.
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto log = std::make_shared<WhitelistLog>();
+    auto pause = installBlockingWhitelist(h, log);
+    auto first = whitelistedRequest(direct.port());
+    auto rFirst = h.start(first);
+    ASSERT_TRUE(h.waitFinished(rFirst));                  // not armed yet: the callback does not block
+    ASSERT_EQ(log->last(), (std::set<std::string>{"127.0.0.1"}));
+    const size_t directBefore = direct.records().size();
+    h.resolver().setAnswer({"127.0.0.1", "127.0.0.2"});
+    HandoffOutcome out = runHandoffRace(h, pause, direct, proxy, whitelistedRequest(direct.port()), ProxyChange::kProxy);
+    out.directConnections -= directBefore;
+    expectThroughProxyOnly(out);
+    EXPECT_EQ(log->last(), (std::set<std::string>{"127.0.0.1"}));
+}
+
+TEST_F(ProxiedRequests, OlderPostedTransitionLeavesRequestsOfANewerDecisionAlone)
+{
+    // proxy, then none, from the engine; a request then starts under "none" before the event loop runs
+    // the first (proxy) transition: that transition must not move it to the proxy.
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    h.impl().setProxySettingsFromCaller(proxy.url("http"), "", "");
+    h.impl().setProxySettingsFromCaller("", "", "");
+    auto r = h.start(std::make_shared<FakeRequest>(kApiHost, direct.port(), "http"));
+    EXPECT_EQ(h.resolver().lookups().size(), 1u);        // "none": resolved locally
+    ASSERT_TRUE(h.waitFinished(r));
+    EXPECT_EQ(direct.records().size(), 1u);
+    EXPECT_TRUE(proxy.records().empty());
+}
+
+TEST_F(ProxiedRequests, EngineProxyKeepsFinishedResultsAndStopsDispatchedDirectRequestsWithoutReplay)
+{
+    // A finished request is not replayed; a direct request already in curl is stopped (its caller
+    // retries) and not resent through the proxy.
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer hold(FakeServer::Kind::kHold);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto done = std::make_shared<FakeRequest>("done.example.test", direct.port(), "http");
+    done->setOverrideIp("127.0.0.1");
+    auto rDone = h.start(done);
+    ASSERT_TRUE(h.waitFinished(rDone));
+    auto held = std::make_shared<FakeRequest>("held.example.test", hold.port(), "http");
+    held->setOverrideIp("127.0.0.1");
+    auto rHeld = h.start(held);
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return hold.records().size() == 1; }));
+    h.impl().setProxySettingsFromCaller(proxy.url("http"), "", "");
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return rHeld->finished; }));
+    h.pumpWithoutDns(300ms);
+    ASSERT_TRUE(rHeld->error);
+    EXPECT_FALSE(rHeld->error->isSuccess());
+    EXPECT_EQ(hold.records().size(), 1u);
+    EXPECT_EQ(direct.records().size(), 1u);
+    EXPECT_TRUE(proxy.records().empty());
+}
+
+TEST_F(ProxiedRequests, EngineProxyWaitsForAHandoffToCurlUnderWay)
+{
+    // The event loop is in the final hand-off of a direct request (decision checked, curl busy: its
+    // worker is held inside a transfer step) when the engine sets the proxy. The engine's call waits for
+    // that hand-off, so the request is registered with curl before the proxy is in force, and its
+    // transition then stops it. (Were the check and the hand-off not under one lock, the call could
+    // return in between and the request would go to curl afterwards.)
+    FakeServer direct(FakeServer::Kind::kDirect);
+    FakeServer hold(FakeServer::Kind::kHold);
+    FakeServer proxy(FakeServer::Kind::kHttpProxy);
+    Harness &h = Harness::create();
+    auto held = std::make_shared<FakeRequest>("held.example.test", hold.port(), "http");
+    held->setOverrideIp("127.0.0.1");
+    h.start(held);                                         // keeps curl's worker stepping
+    auto pause = std::make_shared<Rendezvous>();
+    h.impl().curlNetworkManagerForTests().testHookBeforePerform_ = [pause] { pause->arrive(5000ms); };
+    {
+        std::lock_guard<std::mutex> lock(pause->mutex);
+        pause->armed = true;
+    }
+    for (int i = 0; i < 300 && !pause->isReached(); ++i)
+        std::this_thread::sleep_for(10ms);
+    ASSERT_TRUE(pause->isReached());
+
+    auto request = std::make_shared<FakeRequest>(kApiHost, direct.port(), "http");
+    request->setOverrideIp("127.0.0.1");
+    std::shared_ptr<Result> r;
+    std::thread loop([&] { r = h.start(request); });       // waits in the hand-off for curl's mutex
+    std::this_thread::sleep_for(200ms);
+    std::atomic<bool> engineDone{false};
+    std::thread engine([&] {
+        h.impl().setProxySettingsFromCaller(proxy.url("http"), "", "");
+        engineDone = true;
+    });
+    std::this_thread::sleep_for(300ms);
+    EXPECT_FALSE(engineDone) << "the proxy came into force between the check and the hand-off";
+    pause->release();
+    loop.join();
+    engine.join();
+    ASSERT_TRUE(h.pumpWithoutDnsUntil([&] { return r && r->finished; }));
+    h.pumpWithoutDns(200ms);
+    EXPECT_TRUE(proxy.records().empty() || countOf(proxy.records(), kApiHost) == 0);   // not resent by wsnet
 }

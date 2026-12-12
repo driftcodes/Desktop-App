@@ -909,10 +909,10 @@ index cf47eb6..7bed3fe 100644
  
  std::shared_ptr<WSNetCancelableCallback> HttpNetworkManager::setWhitelistIpsCallback(WSNetHttpNetworkManagerWhitelistIpsCallback whitelistIpsCallback)
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
-index 8696b0c..3872d62 100644
+index 8696b0c..4436c3a 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
-@@ -35,32 +35,146 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+@@ -35,32 +35,155 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
          return;
      }
  
@@ -932,6 +932,7 @@ index 8696b0c..3872d62 100644
 +
 +    const std::uint64_t requestId = curRequestId_++;
 +    requestsMap_[requestId] = RequestData { request, id, callbacks, std::chrono::steady_clock::now(), {}, {}, proxy };
++    requestsMap_[requestId].decidedAt = restrictions_;
  
      // skip DNS-resolution if the overrideIp is settled
      if (!request->overrideIp().empty()) {
@@ -975,9 +976,9 @@ index 8696b0c..3872d62 100644
 +
 +void HttpNetworkManager_impl::setProxySettingsFromCaller(const std::string &address, const std::string &username, const std::string &password)
 +{
-+    const proxy_policy::ProxySnapshot proxy = beginProxyTransition(address, username, password);
-+    boost::asio::post(io_context_, [this, proxy] {
-+        finishProxyTransition(proxy);
++    const ProxyTransition transition = beginProxyTransition(address, username, password);
++    boost::asio::post(io_context_, [this, transition] {
++        finishProxyTransition(transition);
 +    });
 +}
 +
@@ -985,38 +986,46 @@ index 8696b0c..3872d62 100644
 +// proxy or refusal comes into force, no lookup of a request waiting to go direct is still pending in
 +// the resolver: they are cancelled as one group (every lookup in DnsCache belongs to such a request;
 +// proxied requests do no lookup). The requests themselves are moved by finishProxyTransition().
-+proxy_policy::ProxySnapshot HttpNetworkManager_impl::beginProxyTransition(const std::string &address, const std::string &username, const std::string &password)
++HttpNetworkManager_impl::ProxyTransition HttpNetworkManager_impl::beginProxyTransition(const std::string &address, const std::string &username, const std::string &password)
 +{
-+    proxy_policy::ProxySnapshot proxy = proxy_policy::makeSnapshot(address, username, password);
++    ProxyTransition transition { proxy_policy::makeSnapshot(address, username, password), 0 };
 +    {
++        // Also waits for a direct request's final hand-off to curl that is under way (see
++        // onDnsResolvedImpl): from here on, none that was decided earlier is handed over.
 +        std::lock_guard<std::mutex> lock(proxyMutex_);
-+        proxy_ = proxy;
++        proxy_ = transition.proxy;
++        if (transition.proxy.state != proxy_policy::ProxyState::kNone)
++            ++restrictions_;
++        transition.number = restrictions_;
 +    }
 +    // Without proxyMutex_: executeRequest() held it while handing its lookup to DnsCache, so every lookup
 +    // started under the old decision is there now.
-+    if (proxy.state != proxy_policy::ProxyState::kNone)
++    if (transition.proxy.state != proxy_policy::ProxyState::kNone)
 +        dnsCache_.cancelAll();
-+    return proxy;
++    return transition;
 +}
 +
-+// On the event loop: the requests started under an earlier decision follow `proxy`.
-+void HttpNetworkManager_impl::finishProxyTransition(const proxy_policy::ProxySnapshot &proxy)
++// On the event loop: the direct requests decided before this transition follow its proxy (or refusal).
++void HttpNetworkManager_impl::finishProxyTransition(const ProxyTransition &transition)
 +{
-+    if (proxy.isRefused())
++    if (transition.proxy.isRefused())
 +        g_logger->error("HttpNetworkManager: unusable proxy settings; requests are refused until they are corrected");
-+    if (proxy.state != proxy_policy::ProxyState::kNone)
-+        moveUnproxiedRequestsToProxy(proxy);
++    if (transition.proxy.state != proxy_policy::ProxyState::kNone)
++        moveUnproxiedRequestsToProxy(transition);
 +}
 +
 +// A proxy (or a refusal) is in force from now on, e.g. the VPN tunnel that carried the direct
 +// requests went down. No request may go on connecting directly: one still waiting for its DNS
 +// answer goes through the proxy (or is refused) at once, one whose direct connection is under way is
 +// cancelled with an error (its caller retries, through the proxy). Proxied requests are untouched.
-+void HttpNetworkManager_impl::moveUnproxiedRequestsToProxy(const proxy_policy::ProxySnapshot &proxy)
++void HttpNetworkManager_impl::moveUnproxiedRequestsToProxy(const ProxyTransition &transition)
 +{
++    const proxy_policy::ProxySnapshot &proxy = transition.proxy;
++    // Only the direct requests decided before this transition: a request started under a newer "no proxy"
++    // (proxy, then none, quickly) is not this transition's to move.
 +    std::vector<std::uint64_t> ids;
 +    for (const auto &it : requestsMap_) {
-+        if (proxy_policy::mustLeaveDirectPath(it.second.proxy, proxy))
++        if (proxy_policy::isHandledByTransition(it.second.proxy, it.second.decidedAt, transition.number))
 +            ids.push_back(it.first);
 +    }
 +    // First every pending lookup of these requests, as one group, before any per-request work (curl,
@@ -1066,7 +1075,7 @@ index 8696b0c..3872d62 100644
  }
  
  void HttpNetworkManager_impl::setWhitelistIpsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback>> callback)
-@@ -89,13 +203,24 @@ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result
+@@ -89,13 +212,24 @@ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result
  void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
  {
      auto request = requestsMap_.find(result.id);
@@ -1081,29 +1090,78 @@ index 8696b0c..3872d62 100644
      }
  
 +    {
-+        // A proxy or refusal set from the engine's thread whose transition has not reached the event loop
-+        // yet: this request must not go direct now. The transition, already posted, sends it through the
-+        // proxy (or refuses it).
++        // A proxy or refusal set from the engine's thread after this request's decision, whose transition
++        // has not reached the event loop yet: this request must not go direct. That transition, already
++        // posted, sends it through the proxy (or refuses it).
 +        std::lock_guard<std::mutex> lock(proxyMutex_);
-+        if (proxy_policy::mustLeaveDirectPath(request->second.proxy, proxy_))
++        if (proxy_policy::isDirectDecisionObsolete(request->second.proxy, request->second.decidedAt, restrictions_))
 +            return;
 +    }
 +
      if (!result.error->isSuccess()) {
          request->second.callbacks->callFinished(request->second.userDataId, (std::uint32_t)utils::since(request->second.startTime).count(), result.error, std::string());
          requestsMap_.erase(request);
-@@ -113,7 +238,8 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
-     if (request->second.request->isWhiteListIps())
-         whitelistIps(result.ips);
+@@ -110,10 +244,30 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
  
+     request->second.ips = result.ips;
+ 
++    // May block: the engine's callback waits until its thread has updated the firewall, and that thread
++    // can set the proxy meanwhile. No lock is held here.
++    std::vector<std::string> addedToWhitelist;
+     if (request->second.request->isWhiteListIps())
+-        whitelistIps(result.ips);
+-
 -    curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs);
-+    request->second.isDispatched = true;
-+    curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs, request->second.proxy);
++        addedToWhitelist = whitelistIps(result.ips);
++
++    {
++        // The final hand-off: decision checked again and the request registered with curl under
++        // proxyMutex_, so a proxy or refusal cannot come into force (beginProxyTransition) between the check
++        // and the hand-off. A direct request handed over here was still allowed to go direct; one whose
++        // decision is obsolete stays for its transition (already posted) to send through the proxy or refuse.
++        std::unique_lock<std::mutex> lock(proxyMutex_);
++        if (!proxy_policy::isDirectDecisionObsolete(request->second.proxy, request->second.decidedAt, restrictions_)) {
++            request->second.isDispatched = true;
++            curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs, request->second.proxy);
++            return;
++        }
++    }
++    // Obsolete. Through the proxy it needs no firewall exception for these addresses: take back the ones
++    // this request just added (nobody else had them; the event loop did nothing else since), keep shared
++    // ones, and forget its addresses so its completion removes nothing.
++    request->second.ips.clear();
++    if (!addedToWhitelist.empty())
++        removeWhitelistIps(addedToWhitelist);
  }
  
  void HttpNetworkManager_impl::onCurlFinishedCallback(std::uint64_t requestId, std::shared_ptr<WSNetRequestError> error)
+@@ -182,18 +336,22 @@ void HttpNetworkManager_impl::onCurlReadyDataCallbackImpl(std::uint64_t requestI
+     }
+ }
+ 
+-void HttpNetworkManager_impl::whitelistIps(const std::vector<std::string> &ips)
++std::vector<std::string> HttpNetworkManager_impl::whitelistIps(const std::vector<std::string> &ips)
+ {
++    std::vector<std::string> added;
+     bool bChanged = isWhitelistCallbackChanged_;
+     for (const auto &ip : ips) {
+         auto res = whitelistIps_.insert(ip);
+-        if (res.second)
++        if (res.second) {
+             bChanged = true;
++            added.push_back(ip);
++        }
+     }
+     if (bChanged && whitelistIpsCallback_) {
+         whitelistIpsCallback_->call(whitelistIps_);
+         isWhitelistCallbackChanged_ = false;
+     }
++    return added;
+ }
+ 
+ void HttpNetworkManager_impl::removeWhitelistIps(const std::vector<std::string> &ips)
 diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.h b/src/httpnetworkmanager/httpnetworkmanager_impl.h
-index 67ea691..2dd4bd8 100644
+index 67ea691..a59203a 100644
 --- a/src/httpnetworkmanager/httpnetworkmanager_impl.h
 +++ b/src/httpnetworkmanager/httpnetworkmanager_impl.h
 @@ -6,6 +6,7 @@
@@ -1142,7 +1200,7 @@ index 67ea691..2dd4bd8 100644
  private:
      boost::asio::io_context &io_context_;
      DnsCache dnsCache_;
-@@ -47,8 +61,21 @@ private:
+@@ -47,7 +61,31 @@ private:
          std::chrono::steady_clock::time_point startTime;
          std::vector<std::string> ips;
          std::string data;
@@ -1151,33 +1209,48 @@ index 67ea691..2dd4bd8 100644
 +        proxy_policy::ProxySnapshot proxy;
 +        // handed to curl (a connection is under way)
 +        bool isDispatched = false;
-     };
- 
++        // restrictions_ when the proxy decision was taken (see proxy_policy::isDirectDecisionObsolete)
++        std::uint64_t decidedAt = 0;
++    };
++
 +    // the proxy for requests started from now on; set from any thread (setProxySettingsFromCaller), read
 +    // on the event loop
++    // proxyMutex_ also guards restrictions_ (the number of proxy/refusal transitions begun) and is held
++    // for a direct request's final hand-off to curl. Lock order: proxyMutex_ before DnsCache's mutex (and
++    // the resolver's) and before CurlNetworkManager's; never held while calling out (whitelist callback,
++    // completion callbacks) or while cancelling lookups.
 +    std::mutex proxyMutex_;
 +    proxy_policy::ProxySnapshot proxy_;
++    std::uint64_t restrictions_ = 0;
 +
-+    proxy_policy::ProxySnapshot beginProxyTransition(const std::string &address, const std::string &username, const std::string &password);
-+    void finishProxyTransition(const proxy_policy::ProxySnapshot &proxy);
-+
++    struct ProxyTransition {
++        proxy_policy::ProxySnapshot proxy;
++        std::uint64_t number;       // restrictions_ after it began (meaningful for a proxy or refusal)
+     };
++    ProxyTransition beginProxyTransition(const std::string &address, const std::string &username, const std::string &password);
++    void finishProxyTransition(const ProxyTransition &transition);
+ 
      std::map<std::uint64_t, RequestData> requestsMap_;
      std::uint64_t curRequestId_ = 0;
+@@ -65,9 +103,11 @@ private:
+     void onCurlProgressCallbackImpl(std::uint64_t requestId, std::uint64_t bytesReceived, std::uint64_t bytesTotal);
+     void onCurlReadyDataCallbackImpl(std::uint64_t requestId, const std::string &data);
  
-@@ -68,6 +95,7 @@ private:
-     void whitelistIps(const std::vector<std::string> &ips);
+-    void whitelistIps(const std::vector<std::string> &ips);
++    // returns the addresses this call added (not already whitelisted)
++    std::vector<std::string> whitelistIps(const std::vector<std::string> &ips);
      void removeWhitelistIps(const std::vector<std::string> &ips);
  
-+    void moveUnproxiedRequestsToProxy(const proxy_policy::ProxySnapshot &proxy);
++    void moveUnproxiedRequestsToProxy(const ProxyTransition &transition);
      void cancelAndRemoveRequest(const std::map<std::uint64_t, RequestData>::iterator &request);
  };
  
 diff --git a/src/httpnetworkmanager/proxypolicy.h b/src/httpnetworkmanager/proxypolicy.h
 new file mode 100644
-index 0000000..40a043e
+index 0000000..728fa5f
 --- /dev/null
 +++ b/src/httpnetworkmanager/proxypolicy.h
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,191 @@
 +#pragma once
 +
 +// Decisions for HTTP requests that go through a proxy (Windscribe desktop fork patch).
@@ -1334,6 +1407,23 @@ index 0000000..40a043e
 +inline bool mustLeaveDirectPath(const ProxySnapshot &requestProxy, const ProxySnapshot &current)
 +{
 +    return requestProxy.state == ProxyState::kNone && current.state != ProxyState::kNone;
++}
++
++// Proxy transitions are numbered: each time a proxy or refusal comes into force, `restrictions` grows.
++// A request records the number in force when it took its decision (`decidedAt`).
++//
++// A direct decision taken before a later proxy or refusal is obsolete: the request must not go direct
++// any more, even if "no proxy" is the current setting again (proxy, then none, quickly).
++inline bool isDirectDecisionObsolete(const ProxySnapshot &requestProxy, std::uint64_t decidedAt, std::uint64_t restrictions)
++{
++    return requestProxy.state == ProxyState::kNone && restrictions > decidedAt;
++}
++
++// The transition numbered `transition` handles the direct requests decided before it, and only those
++// (not a request started under a newer "no proxy").
++inline bool isHandledByTransition(const ProxySnapshot &requestProxy, std::uint64_t decidedAt, std::uint64_t transition)
++{
++    return requestProxy.state == ProxyState::kNone && decidedAt < transition;
 +}
 +
 +// curl's --resolve entry pins the name to the IPs we know; a proxied request without a pinned IP
