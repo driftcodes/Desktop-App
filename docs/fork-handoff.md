@@ -107,7 +107,9 @@ Windows CI ran, and the wsnet patch tests (57; the IPv6 one skips without IPv6 l
 skipped: dev-mode). Artifact `windscribe-proxy-fork-dev-mode-1fdc35f2e860e2cafd35fe5129b7ba2e7d69589d`
 (id `16617325903`, ~41 MB). The user installed it and logged in without problems. **Now: the VM tests
 (section 11.1)**, starting with OpenVPN UDP through SOCKS5 (flag `ws-openvpn-udp-over-socks`, firewall
-permit still missing, so the "did not answer … over UDP" result is expected with the firewall on).
+permit still missing). By reading the rules: with **Allow LAN on** (the user's setting) the weight-4 LAN
+permit covers a relay on the PC's own `192.168.x.x` for every program (the weight-6 carve-out blocks are
+scoped to the tunnel adapter), so it should pass; with Allow LAN off it is blocked. Not yet tested.
 
 *(Kept for reference, done:)* the Windows build of exactly `a442e46`, with the same configuration as the last good
 run #27 (`inputs[signing]=auto`, which builds dev-mode because no signing secret is set; section 8),

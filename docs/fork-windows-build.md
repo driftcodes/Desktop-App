@@ -280,12 +280,17 @@ Then, with a SOCKS5 proxy whose address is an IPv4 address (127.0.0.1 is fine):
 - A dead proxy, a wrong port or a wrong login stops at once, as for TCP.
 - The DCO driver stays off with a proxy, as for TCP.
 
-**Known limit (not finished yet):** with the Windscribe firewall on (Always On, or Before Connection),
-OpenVPN's UDP packets to the proxy's relay may be blocked: the relay is usually this PC's own network
-address (Throne answered `192.168.x.x`), not 127.0.0.1, and the firewall has no permit for it yet. That
-permit will be added after a test on your PC shows exactly what is blocked. Until then expect the
-"did not answer … over UDP" case, which in Automatic mode moves on to OpenVPN TCP after the connect
-timeout. Leave the option off for everyday use.
+**Known limit (not finished yet):** the relay Throne offers is usually this PC's own network address
+(Throne answered `192.168.x.x`), not 127.0.0.1, and the firewall has no permit made for it. Whether
+that matters depends on **Allow LAN Traffic** (by reading the firewall rules; not yet tested on Windows):
+- **Allow LAN on:** the firewall's LAN permit covers private addresses (10/8, 172.16/12, 192.168/16)
+  for every program, so OpenVPN's UDP to a relay on `192.168.x.x` should pass. The blocks that keep LAN
+  addresses out of the tunnel apply only on the tunnel adapter, not to this. If it still fails, the
+  cause is more likely Throne (UDP not enabled on its SOCKS inbound) or the VLESS server not carrying UDP.
+- **Allow LAN off:** the firewall's LAN block drops it, so expect the "did not answer … over UDP" case,
+  which in Automatic mode moves on to OpenVPN TCP after the connect timeout.
+A permit made for the relay will be added only if the test on your PC shows one is needed. Leave the
+option off for everyday use until then.
 
 ### Reconnecting
 
