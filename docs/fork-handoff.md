@@ -102,7 +102,14 @@ tests pass on Linux (`tools/fork-linux-tests/run_all.sh`, section 7), including 
 (202), attempt-strategy (49) and OpenVPN connector (55) suites (Qt Test totals), which before only the
 Windows CI ran, and the wsnet patch tests (57; the IPv6 one skips without IPv6 loopback).
 
-**Next step:** the Windows build of exactly `a442e46`, with the same configuration as the last good
+**Built:** GitHub Actions run #28 (id `48968228227`) on `1fdc35f` (code identical to the reviewed
+`a442e46`; only docs differ): **success**, finished 2026-12-12 12:46 UTC, all steps green (signing
+skipped: dev-mode). Artifact `windscribe-proxy-fork-dev-mode-1fdc35f2e860e2cafd35fe5129b7ba2e7d69589d`
+(id `16617325903`, ~41 MB). The user installed it and logged in without problems. **Now: the VM tests
+(section 11.1)**, starting with OpenVPN UDP through SOCKS5 (flag `ws-openvpn-udp-over-socks`, firewall
+permit still missing, so the "did not answer … over UDP" result is expected with the firewall on).
+
+*(Kept for reference, done:)* the Windows build of exactly `a442e46`, with the same configuration as the last good
 run #27 (`inputs[signing]=auto`, which builds dev-mode because no signing secret is set; section 8),
 **only once the user says "start the build"** (a pasted review asking for it does not count). No code
 changes before that build, and no SOCKS5 UDP firewall permit. Then monitor the run, report the run
@@ -531,7 +538,11 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   `gh api repos/driftcodes/Desktop-App/actions/jobs/<job_id>/logs`; artifacts:
   `gh api repos/driftcodes/Desktop-App/actions/runs/<run_id>/artifacts`.)
 - Run history: #24 success (`f84729a`); #25 and #26 cancelled by the user (code was still changing);
-  **#27 success (`c2d353c`)**. Earlier runs were push-triggered and mostly superseded.
+  **#27 success (`c2d353c`)**; **#28 success (`1fdc35f`, the proxy phases 1-3 after five audits)**.
+  Earlier runs were push-triggered and mostly superseded.
+- The vcpkg binary cache is evicted by GitHub after 7 days without use; the next run then compiles all
+  dependencies from source (run #28: the build step took ~80 minutes instead of ~15). Tell the user to
+  expect that when more than a week has passed since the last run.
 - After triggering, schedule a check of the run (e.g. a one-shot reminder in ~20 minutes) rather
   than polling; if it fails, read the failing job log, fix, commit, push, and tell the user before
   starting another build.
