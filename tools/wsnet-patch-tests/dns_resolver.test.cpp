@@ -41,13 +41,14 @@ namespace {
 class FakeDnsServer
 {
 public:
-    explicit FakeDnsServer(std::set<std::string> answered, int answerFromQuery = 1)
-        : answered_(std::move(answered)), answerFromQuery_(answerFromQuery)
+    // lastOctet: listens on 127.0.0.<lastOctet>:53
+    explicit FakeDnsServer(std::set<std::string> answered, int answerFromQuery = 1, int lastOctet = 77)
+        : answered_(std::move(answered)), answerFromQuery_(answerFromQuery), lastOctet_(lastOctet)
     {
         fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(0x7F00004D);   // 127.0.0.77
+        addr.sin_addr.s_addr = htonl(0x7F000000u | static_cast<unsigned>(lastOctet));
         addr.sin_port = htons(53);
         isBound_ = ::bind(fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
         thread_ = std::thread([this] { run(); });
@@ -59,7 +60,14 @@ public:
         ::close(fd_);
     }
     bool isBound() const { return isBound_; }
-    std::string address() const { return "127.0.0.77"; }
+    std::string address() const { return "127.0.0." + std::to_string(lastOctet_); }
+
+    // when the first query for name arrived (zero if none yet)
+    std::chrono::steady_clock::time_point firstQueryAt(const std::string &name)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return firstAt_[name];
+    }
 
     int queriesFor(const std::string &name)
     {
@@ -104,6 +112,8 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 count = ++counts_[name];
+                if (count == 1)
+                    firstAt_[name] = std::chrono::steady_clock::now();
             }
             cv_.notify_all();
             if (!answered_.count(name) || count < answerFromQuery_)
@@ -125,6 +135,8 @@ private:
 
     std::set<std::string> answered_;
     int answerFromQuery_;
+    int lastOctet_;
+    std::map<std::string, std::chrono::steady_clock::time_point> firstAt_;
     int fd_ = -1;
     bool isBound_ = false;
     std::atomic<bool> stop_{false};
@@ -274,6 +286,222 @@ TEST_F(DnsResolverCancel, ResolverKeepsWorkingAfterCancels)
     ASSERT_TRUE(c.wait(3000ms));
     EXPECT_TRUE(c.success);
     EXPECT_EQ(a.delivered() + b.delivered(), 0);
+}
+
+TEST_F(DnsResolverCancel, LateCancelJustBeforeTheRetryIsNotRetried)
+{
+    // Cancelled shortly before c-ares's retry (2 s after the first query), possibly while the worker
+    // waits in poll(): the retry must not go out once cancel() has returned. Three rounds.
+    FakeDnsServer server({});
+    start(server);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+    for (int round = 0; round < 3; ++round) {
+        const std::string name = "late" + std::to_string(round) + ".example.test";
+        Delivered d;
+        auto handle = resolver_.lookup(name, round, wsnet::IpFamily::kIpv4, d.callback());
+        ASSERT_TRUE(server.waitForQueries(name, 1, 3000ms));
+        std::this_thread::sleep_until(server.firstQueryAt(name) + 1950ms);
+        handle->cancel();
+        const int sentWhenCancelled = server.queriesFor(name);
+        std::this_thread::sleep_for(2500ms);
+        EXPECT_EQ(server.queriesFor(name), sentWhenCancelled) << "a query went out after cancel() returned (round " << round << ")";
+        EXPECT_EQ(sentWhenCancelled, 1) << "round " << round;
+        EXPECT_EQ(d.delivered(), 0);
+    }
+}
+
+namespace {
+// Pauses the resolver worker once, right after a poll() that ends at or after `from`.
+struct WorkerPause {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::time_point::max();
+    bool paused = false;
+    bool released = false;
+    void hook()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (paused || std::chrono::steady_clock::now() < from)
+            return;
+        paused = true;
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds(5), [this] { return released; });
+    }
+    bool waitPaused(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, timeout, [this] { return paused; });
+    }
+    void release()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        cv.notify_all();
+    }
+};
+} // namespace
+
+TEST_F(DnsResolverCancel, CancelBetweenPollAndProcessingStopsTheRetry)
+{
+    // Deterministic version: the worker is held between poll() and processing; the lookup is cancelled
+    // there and the worker is let go only after the retry deadline has passed.
+    FakeDnsServer server({});
+    // shared: the fixture's resolver (and so the hook) outlives this test body
+    auto pausePtr = std::make_shared<WorkerPause>();
+    WorkerPause &pause = *pausePtr;
+    resolver_.testHookAfterPoll_ = [pausePtr] { pausePtr->hook(); };
+    start(server);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+    Delivered d;
+    auto handle = resolver_.lookup(kSilent, 1, wsnet::IpFamily::kIpv4, d.callback());
+    ASSERT_TRUE(server.waitForQueries(kSilent, 1, 3000ms));
+    {
+        std::lock_guard<std::mutex> lock(pause.mutex);
+        pause.from = server.firstQueryAt(kSilent) + 1900ms;
+    }
+    ASSERT_TRUE(pause.waitPaused(3000ms));
+    handle->cancel();                                          // the worker is not in a c-ares step
+    std::this_thread::sleep_until(server.firstQueryAt(kSilent) + 2600ms);   // retry overdue
+    pause.release();
+    std::this_thread::sleep_for(1000ms);
+    EXPECT_EQ(server.queriesFor(kSilent), 1);
+    EXPECT_EQ(d.delivered(), 0);
+}
+
+TEST_F(DnsResolverCancel, CancelWaitsForTheStepInProgress)
+{
+    // cancel() is acknowledged by the worker: while the worker is inside a c-ares step (here held just
+    // before it processes the overdue retry) cancel() does not return; once it has returned nothing more
+    // is sent for the lookup.
+    FakeDnsServer server({});
+    auto pausePtr = std::make_shared<WorkerPause>();   // the fixture's resolver outlives this test body
+    WorkerPause &pause = *pausePtr;
+    resolver_.testHookBeforeProcess_ = [pausePtr] { pausePtr->hook(); };
+    start(server);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+    Delivered d;
+    auto handle = resolver_.lookup(kSilent, 1, wsnet::IpFamily::kIpv4, d.callback());
+    ASSERT_TRUE(server.waitForQueries(kSilent, 1, 3000ms));
+    {
+        std::lock_guard<std::mutex> lock(pause.mutex);
+        pause.from = server.firstQueryAt(kSilent) + 2100ms;   // the retry is due: this step sends it
+    }
+    ASSERT_TRUE(pause.waitPaused(4000ms));
+    std::atomic<bool> cancelReturned{false};
+    std::thread canceller([&] {
+        handle->cancel();
+        cancelReturned = true;
+    });
+    std::this_thread::sleep_for(300ms);
+    EXPECT_FALSE(cancelReturned) << "cancel() returned while the worker was inside a c-ares step";
+    pause.release();
+    canceller.join();
+    EXPECT_TRUE(cancelReturned);
+    std::this_thread::sleep_for(200ms);                    // what that step sent has arrived
+    const int atReturn = server.queriesFor(kSilent);
+    std::this_thread::sleep_for(3000ms);                   // well past any further retry
+    EXPECT_EQ(server.queriesFor(kSilent), atReturn);
+    EXPECT_LE(atReturn, 2);
+    EXPECT_EQ(d.delivered(), 0);
+}
+
+TEST_F(DnsResolverCancel, RepeatedCancellationsKeepOthersAndNewLookupsWorking)
+{
+    // several cancellations one after another: an unrelated lookup still completes once, a lookup queued
+    // afterwards is answered, and no cancelled one is sent again after its cancellation. Each restart re-sends
+    // the lookups still outstanding once, so drop<i> is sent once at first plus once per earlier restart.
+    FakeDnsServer server({kAnswered, "late.example.test"}, 2);   // first query of an answered name is "lost"
+    start(server);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+    Delivered kept;
+    resolver_.lookup(kAnswered, 100, wsnet::IpFamily::kIpv4, kept.callback());
+    std::vector<std::shared_ptr<wsnet::WSNetCancelableCallback>> handles;
+    std::vector<std::unique_ptr<Delivered>> dropped;
+    for (int i = 0; i < 5; ++i) {
+        dropped.push_back(std::make_unique<Delivered>());
+        handles.push_back(resolver_.lookup("drop" + std::to_string(i) + ".example.test", i, wsnet::IpFamily::kIpv4,
+                                           dropped.back()->callback()));
+    }
+    ASSERT_TRUE(server.waitForQueries("drop4.example.test", 1, 3000ms));
+    for (int i = 0; i < 5; ++i) {
+        // the previous restart's re-send has arrived before this lookup is cancelled
+        ASSERT_TRUE(server.waitForQueries("drop" + std::to_string(i) + ".example.test", i + 1, 1000ms)) << i;
+        handles[i]->cancel();
+        std::this_thread::sleep_for(150ms);   // one restart per cancellation
+    }
+    ASSERT_TRUE(kept.wait(5000ms));
+    Delivered late;
+    resolver_.lookup("late.example.test", 200, wsnet::IpFamily::kIpv4, late.callback());
+    ASSERT_TRUE(late.wait(5000ms));
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(kept.delivered(), 1);
+    EXPECT_TRUE(kept.success);
+    EXPECT_TRUE(late.success);
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(server.queriesFor("drop" + std::to_string(i) + ".example.test"), i + 1) << i;
+        EXPECT_EQ(dropped[i]->delivered(), 0) << i;
+    }
+}
+
+TEST_F(DnsResolverCancel, RestartedLookupsGoToTheCurrentServers)
+{
+    // The tunnel goes down: the DNS servers change while an unrelated lookup is outstanding at the old
+    // (tunnel) server, and an API lookup is cancelled. The unrelated one is sent again to the new
+    // server, not retried at the old one.
+    FakeDnsServer oldServer({});                // silent, like a tunnel DNS server that is gone
+    FakeDnsServer newServer({kAnswered}, 1, 78);
+    start(oldServer);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+    if (!newServer.isBound())
+        GTEST_SKIP() << "cannot bind 127.0.0.78:53";
+    Delivered api, other;
+    auto apiHandle = resolver_.lookup(kSilent, 1, wsnet::IpFamily::kIpv4, api.callback());
+    resolver_.lookup(kAnswered, 2, wsnet::IpFamily::kIpv4, other.callback());
+    ASSERT_TRUE(oldServer.waitForQueries(kAnswered, 1, 3000ms));
+    resolver_.setDnsServers({newServer.address()});
+    apiHandle->cancel();
+    ASSERT_TRUE(other.wait(3000ms));
+    EXPECT_TRUE(other.success);
+    std::this_thread::sleep_for(2500ms);
+    EXPECT_EQ(oldServer.queriesFor(kAnswered), 1) << "retried at the old server";
+    EXPECT_EQ(oldServer.queriesFor(kSilent), 1);
+    EXPECT_EQ(newServer.queriesFor(kSilent), 0);
+    EXPECT_EQ(api.delivered(), 0);
+}
+
+TEST_F(DnsResolverCancel, ServerChangeLeavesUncancelledLookupsBoundedAtTheOldServer)
+{
+    // Pins a documented limit (upstream behaviour): with no cancellation, a DNS server change waits until
+    // the outstanding queries are finished, so an uncancelled lookup may still be retried at the old
+    // server: at most once (tries = 2, one server), and it completes once. Lookups started afterwards
+    // use the new server only.
+    FakeDnsServer oldServer({});
+    FakeDnsServer newServer({kAnswered}, 1, 78);
+    start(oldServer);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+    if (!newServer.isBound())
+        GTEST_SKIP() << "cannot bind 127.0.0.78:53";
+    Delivered outstanding;
+    resolver_.lookup(kSilent, 1, wsnet::IpFamily::kIpv4, outstanding.callback());
+    ASSERT_TRUE(oldServer.waitForQueries(kSilent, 1, 3000ms));
+    resolver_.setDnsServers({newServer.address()});
+    ASSERT_TRUE(outstanding.wait(8000ms));
+    EXPECT_FALSE(outstanding.success);
+    Delivered later;
+    resolver_.lookup(kAnswered, 2, wsnet::IpFamily::kIpv4, later.callback());
+    ASSERT_TRUE(later.wait(3000ms));
+    EXPECT_TRUE(later.success);
+    std::this_thread::sleep_for(500ms);
+    EXPECT_LE(oldServer.queriesFor(kSilent), 2);
+    EXPECT_EQ(outstanding.delivered(), 1);
+    EXPECT_EQ(oldServer.queriesFor(kAnswered), 0);
+    EXPECT_EQ(newServer.queriesFor(kSilent), 0);
 }
 
 namespace {

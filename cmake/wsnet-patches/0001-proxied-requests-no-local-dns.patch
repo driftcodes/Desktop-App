@@ -1,5 +1,5 @@
 diff --git a/src/dnsresolver/dnsresolver_cares.cpp b/src/dnsresolver/dnsresolver_cares.cpp
-index d1457db..48915d9 100644
+index d1457db..4ff4a5e 100644
 --- a/src/dnsresolver/dnsresolver_cares.cpp
 +++ b/src/dnsresolver/dnsresolver_cares.cpp
 @@ -32,9 +32,14 @@ DnsResolver_cares::DnsResolver_cares() : curRequestId_(0)
@@ -19,14 +19,66 @@ index d1457db..48915d9 100644
      g_logger->info("DnsResolver_cares destructor finished");
  }
  
-@@ -178,24 +183,20 @@ void DnsResolver_cares::run()
+@@ -57,7 +62,7 @@ void DnsResolver_cares::setDnsServers(const std::vector<std::string> &dnsServers
+ std::shared_ptr<WSNetCancelableCallback> DnsResolver_cares::lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback)
+ {
+     std::lock_guard locker(mutex_);
+-    auto cancelableCallback = std::make_shared<CancelableCallback<WSNetDnsResolverCallback>>(callback);
++    auto cancelableCallback = std::make_shared<LookupCallback>(callback, gate_);
+ 
+     QueueItem qi;
+     qi.hostname = hostname;
+@@ -152,48 +157,29 @@ void DnsResolver_cares::run()
              }
          }
  
+-        // Check if the list of DNS-servers has changed
+-        // We must to cancel current requests before installing new DNS-servers
+-        if (dnsServersInstalled.isEmpty()) {    // Use default system DNS-servers
+-
+-            DnsServers dnsServersDefaultConfiguration = getDefaultSystemConfiguration();
+-            if (dnsServersInChannel != dnsServersDefaultConfiguration) {
+-                ares_cancel(channel);
+-                status = ares_set_servers_csv(channel, dnsServersDefaultConfiguration.getAsCsv().c_str());
+-                assert(status == ARES_SUCCESS);
+-                dnsServersInChannel = dnsServersDefaultConfiguration;
+-
+-                g_logger->info("DNS servers in channel are changed: {}", dnsServersInChannel.getAsCsv());
+-            }
+-        } else {
+-            if (dnsServersInChannel != dnsServersInstalled) {
+-                ares_cancel(channel);
+-                status = ares_set_servers_csv(channel, dnsServersInstalled.getAsCsv().c_str());
+-                if (status != ARES_SUCCESS) {
+-                    g_logger->error("Failed to set DNS servers to channel: {}", dnsServersInstalled.getAsCsv());
+-                } else {
+-                    dnsServersInChannel = dnsServersInstalled;
+-                    g_logger->info("DNS servers in channel are changed: {}", dnsServersInChannel.getAsCsv());
++        // Every c-ares step that can send a query runs under the gate, which a lookup's cancel() also
++        // takes (LookupCallback): once cancel() has returned, the next step sees the cancellation before
++        // it submits, retries or processes anything for that lookup. The gate is not held during poll().
++        {
++            std::lock_guard<std::recursive_mutex> gate(gate_->mutex);
++
++            // Check if the list of DNS-servers has changed
++            // We must to cancel current requests before installing new DNS-servers
++            applyDnsServers(channel, dnsServersInstalled, dnsServersInChannel);
++
++            // start new requests from the queue; a lookup cancelled while queued is never sent
++            while (!localQueue.empty()) {
++                QueueItem qi = localQueue.front();
++                localQueue.pop();
++                if (qi.callback->isCanceled()) {
++                    forgetRequest(qi.requestId);
++                    continue;
+                 }
++                submit(channel, qi);
+             }
+-        }
+ 
 -        // start new requests from the queue
-+        // start new requests from the queue; a lookup cancelled while queued is never sent
-         while (!localQueue.empty()) {
-             QueueItem qi = localQueue.front();
+-        while (!localQueue.empty()) {
+-            QueueItem qi = localQueue.front();
 -            ArgToCaresCallback *arg = new ArgToCaresCallback();     // will be deleted in caresAddrInfoCallback
 -            arg->this_ = this;
 -            arg->qi = qi;
@@ -39,21 +91,13 @@ index d1457db..48915d9 100644
 -                case IpFamily::kBoth: hints.ai_family = AF_UNSPEC; break;
 -            }
 -            ares_getaddrinfo(channel, arg->qi.hostname.c_str(), nullptr, &hints, caresAddrInfoCallback, arg);
-             localQueue.pop();
-+            if (qi.callback->isCanceled()) {
-+                forgetRequest(qi.requestId);
-+                continue;
-+            }
-+            submit(channel, qi);
+-            localQueue.pop();
++            // stop the queries of lookups cancelled since they were sent (before c-ares retries them)
++            restartAfterCancellations(channel, dnsServersInstalled, dnsServersInChannel);
          }
  
-+        // stop the queries of lookups cancelled since they were sent (before c-ares retries them)
-+        cancelLookupsForRestart(channel);
-+
          // process
-         ares_socket_t sockets[ARES_GETSOCK_MAXNUM];
-         int bitmask = ares_getsock(channel, sockets, ARES_GETSOCK_MAXNUM);
-@@ -220,8 +221,8 @@ void DnsResolver_cares::run()
+@@ -220,9 +206,28 @@ void DnsResolver_cares::run()
          }
          
          if (nfds > 0) {
@@ -62,9 +106,29 @@ index d1457db..48915d9 100644
 +            // do not block for longer than kCancelCheckIntervalMs, to notice cancelled lookups in time
 +            int timeout_ms = (std::min)(kTimeoutMs, kCancelCheckIntervalMs);   // parenthesised: <windows.h> may define min
              poll(pfds, nfds, timeout_ms);
++        }
++
++#ifdef WSNET_PATCH_TEST_HOOKS
++        if (testHookAfterPoll_)
++            testHookAfterPoll_();
++#endif
++
++        std::lock_guard<std::recursive_mutex> gate(gate_->mutex);
++        // A lookup cancelled while poll() waited: stop it before c-ares processes timeouts (its retry)
++        // or events. The poll results may name sockets ares_cancel() just closed: not processed.
++        if (restartAfterCancellations(channel, dnsServersInstalled, dnsServersInChannel))
++            continue;
++
++#ifdef WSNET_PATCH_TEST_HOOKS
++        if (testHookBeforeProcess_)
++            testHookBeforeProcess_();
++#endif
++
++        if (nfds > 0) {
              
              // Convert poll events to ares_fd_events_t for ares_process_fds
-@@ -253,9 +254,72 @@ void DnsResolver_cares::run()
+             ares_fd_events_t events[ARES_GETSOCK_MAXNUM];
+@@ -253,9 +258,110 @@ void DnsResolver_cares::run()
      ares_destroy(channel);
  }
  
@@ -92,7 +156,7 @@ index d1457db..48915d9 100644
 +    activeRequests_.erase(requestId);
 +}
 +
-+void DnsResolver_cares::cancelLookupsForRestart(ares_channel channel)
++bool DnsResolver_cares::restartAfterCancellations(ares_channel channel, DnsServers &dnsServersInstalled, DnsServers &dnsServersInChannel)
 +{
 +    bool anyCancelled = false;
 +    for (const auto &it : submitted_) {
@@ -102,11 +166,19 @@ index d1457db..48915d9 100644
 +        }
 +    }
 +    if (!anyCancelled)
-+        return;
++        return false;
 +
 +    isRestarting_ = true;
 +    ares_cancel(channel);   // calls caresAddrInfoCallback for every outstanding query, on this thread
 +    isRestarting_ = false;
++
++    // The other lookups go out again to the DNS servers configured now (e.g. those of the disconnected
++    // state after the tunnel went down), not to the ones they were first sent to.
++    {
++        std::lock_guard locker(mutex_);
++        dnsServersInstalled = dnsServers_;
++    }
++    applyDnsServers(channel, dnsServersInstalled, dnsServersInChannel);
 +
 +    std::vector<QueueItem> restart;
 +    restart.swap(restart_);
@@ -115,6 +187,36 @@ index d1457db..48915d9 100644
 +            forgetRequest(qi.requestId);
 +        else
 +            submit(channel, qi);
++    }
++    return true;
++}
++
++void DnsResolver_cares::applyDnsServers(ares_channel channel, const DnsServers &dnsServersInstalled, DnsServers &dnsServersInChannel)
++{
++    int status;
++    if (dnsServersInstalled.isEmpty()) {    // Use default system DNS-servers
++
++        DnsServers dnsServersDefaultConfiguration = getDefaultSystemConfiguration();
++        if (dnsServersInChannel != dnsServersDefaultConfiguration) {
++            ares_cancel(channel);
++            status = ares_set_servers_csv(channel, dnsServersDefaultConfiguration.getAsCsv().c_str());
++            assert(status == ARES_SUCCESS);
++            (void)status;
++            dnsServersInChannel = dnsServersDefaultConfiguration;
++
++            g_logger->info("DNS servers in channel are changed: {}", dnsServersInChannel.getAsCsv());
++        }
++    } else {
++        if (dnsServersInChannel != dnsServersInstalled) {
++            ares_cancel(channel);
++            status = ares_set_servers_csv(channel, dnsServersInstalled.getAsCsv().c_str());
++            if (status != ARES_SUCCESS) {
++                g_logger->error("Failed to set DNS servers to channel: {}", dnsServersInstalled.getAsCsv());
++            } else {
++                dnsServersInChannel = dnsServersInstalled;
++                g_logger->info("DNS servers in channel are changed: {}", dnsServersInChannel.getAsCsv());
++            }
++        }
 +    }
 +}
 +
@@ -138,29 +240,69 @@ index d1457db..48915d9 100644
      {
          std::lock_guard locker(pars->this_->mutex_);
 diff --git a/src/dnsresolver/dnsresolver_cares.h b/src/dnsresolver/dnsresolver_cares.h
-index f57ce25..f54911e 100644
+index f57ce25..f3a82f9 100644
 --- a/src/dnsresolver/dnsresolver_cares.h
 +++ b/src/dnsresolver/dnsresolver_cares.h
-@@ -2,6 +2,8 @@
+@@ -2,6 +2,10 @@
  
  #include <thread>
  #include <atomic>
++#include <functional>
 +#include <map>
++#include <memory>
 +#include <vector>
  #include <mutex>
  #include <queue>
  #include <set>
-@@ -36,6 +38,9 @@ private:
+@@ -18,6 +22,28 @@ namespace wsnet {
+ // Thread safe
+ class DnsResolver_cares : public WSNetDnsResolver
+ {
++    // Held by the worker for every c-ares step that can send a query, and by a lookup's cancel(); shared
++    // with the handles so a handle that outlives the resolver stays valid. Recursive: a completion
++    // callback (run under it) may cancel another lookup.
++    struct Gate
++    {
++        std::recursive_mutex mutex;
++    };
++
++    // The handle lookup() returns: cancel() synchronises with the worker (see run()).
++    class LookupCallback : public CancelableCallback<WSNetDnsResolverCallback>
++    {
++    public:
++        LookupCallback(WSNetDnsResolverCallback func, std::shared_ptr<Gate> gate)
++            : CancelableCallback<WSNetDnsResolverCallback>(func), gate_(std::move(gate)) {}
++        void cancel() override
++        {
++            std::lock_guard<std::recursive_mutex> locker(gate_->mutex);
++            CancelableCallback<WSNetDnsResolverCallback>::cancel();
++        }
++    private:
++        std::shared_ptr<Gate> gate_;
++    };
+ 
+ public:
+     explicit DnsResolver_cares();
+@@ -36,6 +62,18 @@ private:
  
      static constexpr int kTimeoutMs = 2000;  // default value in c-ares, let's leave it as it is
      static constexpr int kTries = 2; // the number of tries the resolver will try contacting each name server before giving up.
 +    // While queries are outstanding the worker wakes at least this often to notice cancelled lookups
 +    // (well before c-ares's next retry, kTimeoutMs).
 +    static constexpr int kCancelCheckIntervalMs = 100;
++
++public:
++#ifdef WSNET_PATCH_TEST_HOOKS
++    // Tests only: called by the worker after each poll(), before it takes the gate.
++    std::function<void()> testHookAfterPoll_;
++    // Tests only: called by the worker holding the gate, just before c-ares processes timeouts and events.
++    std::function<void()> testHookBeforeProcess_;
++#endif
++private:
  
      struct QueueItem
      {
-@@ -74,6 +79,21 @@ private:
+@@ -74,6 +112,25 @@ private:
      DnsServers dnsServers_;
      std::uint64_t curRequestId_;
  
@@ -172,12 +314,16 @@ index f57ce25..f54911e 100644
 +    bool isRestarting_ = false;
 +    std::vector<QueueItem> restart_;
 +
++    std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
++
 +    void submit(ares_channel channel, const QueueItem &qi);
 +    void forgetRequest(std::uint64_t requestId);
 +    // A cancelled lookup must stop producing DNS traffic. c-ares cannot cancel one query, so when a
 +    // submitted lookup has been cancelled, all outstanding queries are cancelled and the others are
-+    // submitted again at once (one extra query each); their callers see nothing of it.
-+    void cancelLookupsForRestart(ares_channel channel);
++    // submitted again at once (one extra query each), to the DNS servers configured now; their callers
++    // see nothing of it. Returns whether it did so. Called with the gate held.
++    bool restartAfterCancellations(ares_channel channel, DnsServers &dnsServersInstalled, DnsServers &dnsServersInChannel);
++    void applyDnsServers(ares_channel channel, const DnsServers &dnsServersInstalled, DnsServers &dnsServersInChannel);
 +
      void logDnsServersFromSystemConfigurationFrameworkIfChanged(const std::string &servers);
      DnsServers getDefaultSystemConfiguration();
