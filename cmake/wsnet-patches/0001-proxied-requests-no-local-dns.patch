@@ -732,10 +732,32 @@ index 534b8d6..9914568 100644
  
  } // namespace wsnet
 diff --git a/src/httpnetworkmanager/dnscache.cpp b/src/httpnetworkmanager/dnscache.cpp
-index 414c994..4ba39b1 100644
+index 414c994..50018e4 100644
 --- a/src/httpnetworkmanager/dnscache.cpp
 +++ b/src/httpnetworkmanager/dnscache.cpp
-@@ -34,6 +34,22 @@ DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname,
+@@ -12,10 +12,18 @@ DnsCache::DnsCache(WSNetDnsResolver *dnsResolver, DnsCacheCallback callback) :
+ 
+ DnsCache::~DnsCache()
+ {
+-    std::lock_guard locker(mutex_);
+-    for (auto &it : activeRequests_) {
+-        it.second->cancel();
++    // Take the pending lookups out under mutex_, cancel them without it. A resolver delivering an
++    // answer holds the callback's own mutex while it calls onDnsResolved(), which needs mutex_:
++    // cancelling with mutex_ held deadlocked against it. cancel() waits for such a delivery to finish
++    // (onDnsResolved then finds no entry and returns) and stops any later one, so no callback reaches
++    // this object after the destructor.
++    std::map<std::uint64_t, std::shared_ptr<WSNetCancelableCallback>> pending;
++    {
++        std::lock_guard locker(mutex_);
++        pending.swap(activeRequests_);
+     }
++    for (auto &it : pending)
++        it.second->cancel();
+ }
+ 
+ DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname, IpFamily ipFamily, bool bypassCache)
+@@ -34,6 +42,22 @@ DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname,
      return DnsCacheResult { id, false, std::vector<std::string>(), 0, RequestError::createCaresSuccess() };
  }
  
@@ -758,7 +780,7 @@ index 414c994..4ba39b1 100644
  void DnsCache::clear()
  {
      std::lock_guard locker(mutex_);
-@@ -45,7 +61,8 @@ void DnsCache::onDnsResolved(std::uint64_t id, const std::string &hostname, IpFa
+@@ -45,7 +69,8 @@ void DnsCache::onDnsResolved(std::uint64_t id, const std::string &hostname, IpFa
  {
      std::lock_guard locker(mutex_);
      auto it = activeRequests_.find(id);

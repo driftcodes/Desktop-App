@@ -28,6 +28,8 @@
 #include <spdlog/spdlog.h>
 
 #include "dnsresolver/dnsresolver_cares.h"
+#include "httpnetworkmanager/dnscache.h"
+#include "utils/cancelablecallback.h"
 #include "utils/requesterror.h"
 #include "utils/wsnet_logger.h"
 
@@ -538,4 +540,65 @@ TEST(Shutdown, DnsResolverStartAndStopNeverHangs)
             ASSERT_TRUE(resolver.init());
         }
     }, std::chrono::seconds(60), "20000 resolver start/stop cycles");
+}
+
+namespace {
+// Hands out a real CancelableCallback and delivers its answer from a thread of its own; the delivery
+// pauses inside the callback (holding the callback's mutex, as DnsResolver_cares does) before it
+// calls into the cache.
+class PausingDeliveryResolver : public wsnet::WSNetDnsResolver
+{
+public:
+    void setDnsServers(const std::vector<std::string> &) override {}
+    std::shared_ptr<wsnet::WSNetCancelableCallback> lookup(const std::string &, std::uint64_t, wsnet::IpFamily,
+                                                           wsnet::WSNetDnsResolverCallback callback) override
+    {
+        auto wrapped = [this, callback](std::uint64_t id, const std::string &host, std::shared_ptr<wsnet::WSNetDnsRequestResult> r) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                inCall = true;
+                cv.notify_all();
+            }
+            std::this_thread::sleep_for(300ms);   // the cache's destructor starts meanwhile
+            callback(id, host, r);
+        };
+        pending = std::make_shared<wsnet::CancelableCallback<wsnet::WSNetDnsResolverCallback>>(wrapped);
+        return pending;
+    }
+    std::shared_ptr<wsnet::WSNetDnsRequestResult> lookupBlocked(const std::string &, wsnet::IpFamily) override { return nullptr; }
+
+    std::shared_ptr<wsnet::CancelableCallback<wsnet::WSNetDnsResolverCallback>> pending;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool inCall = false;
+};
+
+class OkResult : public wsnet::WSNetDnsRequestResult
+{
+public:
+    std::vector<std::string> ips() const override { return {"192.0.2.1"}; }
+    std::uint32_t elapsedMs() const override { return 1; }
+    std::shared_ptr<wsnet::WSNetRequestError> error() const override { return wsnet::RequestError::createCaresSuccess(); }
+};
+} // namespace
+
+TEST(Shutdown, DnsCacheDestroyedWhileAnAnswerIsBeingDeliveredDoesNotDeadlock)
+{
+    static auto logger = std::make_shared<spdlog::logger>("cache-test", std::make_shared<spdlog::sinks::null_sink_mt>());
+    g_logger = logger.get();
+    PausingDeliveryResolver resolver;
+    std::atomic<int> cacheCallbacks{0};
+    auto cache = std::make_unique<wsnet::DnsCache>(&resolver, [&](const wsnet::DnsCacheResult &) { ++cacheCallbacks; });
+    cache->resolve(1, "a.example.test", wsnet::IpFamily::kIpv4, true);
+    ASSERT_TRUE(resolver.pending);
+
+    std::thread delivery([&] { resolver.pending->call(1, std::string("a.example.test"), std::make_shared<OkResult>()); });
+    {
+        std::unique_lock<std::mutex> lock(resolver.mutex);
+        ASSERT_TRUE(resolver.cv.wait_for(lock, 3s, [&] { return resolver.inCall; }));
+    }
+    withWatchdog([&] { cache.reset(); }, std::chrono::seconds(10), "destroying the DNS cache during a delivery");
+    delivery.join();
+    EXPECT_EQ(cacheCallbacks.load(), 0) << "the destroyed cache's pending request must not complete";
+    EXPECT_TRUE(resolver.pending->isCanceled());
 }
