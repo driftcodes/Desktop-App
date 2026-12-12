@@ -50,9 +50,7 @@ OpenVPNConnection::OpenVPNConnection(QObject *parent, Helper *helper, types::Pro
     proxyProbeTimer_.setSingleShot(true);
     connect(&proxyProbeTimer_, &QTimer::timeout, this, [this]() {
         const QString reason = "no answer within " + QString::number(kProxyProbeTimeoutMs) + " ms";
-        // Connected but silent: the port is not a SOCKS5 proxy (or it is stuck); not connected: unreachable.
-        onProxyProbeFinished(isProxyProbeConnected_ && socksHandshake_ ? ConnectError::kProxyHandshakeFailed
-                                                                       : ConnectError::kProxyUnreachable, reason);
+        onProxyProbeFinished(probeSilentEndError(), reason);
     });
 
     stunnelManager_ = new StunnelManager(this, helper);
@@ -177,6 +175,13 @@ bool OpenVPNConnection::isProxyForwarded() const
                                     proxy_carriage::isIpv4Address(sessionParams_.proxySettings.address()));
 }
 
+bool OpenVPNConnection::isSocksUdpNoResponseLine(const QString &logLine)
+{
+    // OpenVPN ssl.c: "TLS Error: TLS key negotiation failed to occur within %d seconds (check your
+    // network connectivity)", logged when no TLS packet came back in time (then "TLS handshake failed").
+    return logLine.contains("TLS key negotiation failed to occur", Qt::CaseInsensitive);
+}
+
 bool OpenVPNConnection::isSocksUdpForwarded() const
 {
     return isProxyForwarded() && descr_.protocol == types::Protocol::OPENVPN_UDP;
@@ -233,10 +238,9 @@ void OpenVPNConnection::finishPrepare()
     });
     connect(socket, &QAbstractSocket::errorOccurred, this, [this, socket](QAbstractSocket::SocketError) {
         if (socket == proxyProbeSocket_) {
-            // Closed or reset after connecting, in the middle of the SOCKS5 handshake: the proxy refused it.
-            onProxyProbeFinished(isProxyProbeConnected_ && socksHandshake_ ? ConnectError::kProxyHandshakeFailed
-                                                                           : ConnectError::kProxyUnreachable,
-                                 socket->errorString());
+            // Closed or reset after connecting: during the greeting or login the proxy refused the
+            // handshake; while the UDP association was awaited it cannot carry UDP.
+            onProxyProbeFinished(probeSilentEndError(), socket->errorString());
         }
     });
     proxyProbeTimer_.start(kProxyProbeTimeoutMs);
@@ -277,6 +281,20 @@ void OpenVPNConnection::onSocksProbeData(QTcpSocket *socket)
     } else {
         onProxyProbeFinished(ConnectError::kProxyHandshakeFailed, QString::fromLatin1(socks5::toString(outcome)));
     }
+}
+
+ConnectError OpenVPNConnection::probeSilentEndError() const
+{
+    switch (socks5::silentEnd(isProxyProbeConnected_, socksHandshake_.get())) {
+    case socks5::SilentEnd::kUnreachable:
+        return ConnectError::kProxyUnreachable;
+    case socks5::SilentEnd::kHandshakeFailed:
+        return ConnectError::kProxyHandshakeFailed;
+    case socks5::SilentEnd::kUdpUnavailable:
+        // ConnectionManager moves on to OpenVPN TCP when the walk has it
+        return ConnectError::kSocksUdpUnavailable;
+    }
+    return ConnectError::kProxyUnreachable;
 }
 
 void OpenVPNConnection::closeProxyProbe()
@@ -1044,11 +1062,12 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 emit error(ConnectError::kTransientTunnelFailure);
             }
             else if (isSocksUdpForwarded() && getCurrentState() != STATUS_CONNECTED &&
-                     (serverReply.contains("TLS key negotiation failed to occur", Qt::CaseInsensitive) ||
-                      serverReply.contains("TLS handshake failed", Qt::CaseInsensitive)))
+                     isSocksUdpNoResponseLine(serverReply))
             {
                 // OpenVPN UDP through the SOCKS5 relay got no answer from the server: the relay (or the
                 // proxy's upstream) does not carry UDP. ConnectionManager moves on to OpenVPN TCP.
+                // Only the negotiation timeout counts: "TLS handshake failed" also follows certificate
+                // and other TLS errors, which are not about UDP.
                 qCWarning(LOG_CONNECTION) << "No answer from the server through the SOCKS5 proxy over UDP";
                 emit error(ConnectError::kSocksUdpNoResponse);
             }

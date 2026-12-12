@@ -1019,6 +1019,8 @@ void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefused_data()
     QTest::newRow("command not supported") << QByteArray::fromHex("05070001000000000000");
     QTest::newRow("relay 0.0.0.0") << QByteArray::fromHex("05000001000000001f90");
     QTest::newRow("IPv6 relay") << QByteArray::fromHex("0500000400000000000000000000000000000001" "1f90");
+    // after the method step the proxy closes instead of answering UDP ASSOCIATE
+    QTest::newRow("closed while awaiting the relay") << QByteArray();
 }
 
 void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefused()
@@ -1037,6 +1039,45 @@ void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefused()
     QVERIFY(failedSpy.wait(5000));
     QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kSocksUdpUnavailable);
     QCOMPARE(preparedSpy.count(), 0);
+}
+
+void TestOpenVPNConnection::testPrepareUdpWithSocksUdpTimeout()
+{
+    // method accepted, then no answer to UDP ASSOCIATE within the probe timeout: UDP unavailable (the
+    // walk may move on to TCP), not a handshake failure
+    ScriptedSocksServer proxy({3}, {QByteArray::fromHex("0500")});
+    QVERIFY(proxy.listen());
+    OpenVpnSessionParams params = makeSocksSessionParams(proxy.port(), "", "");
+    params.isSocksUdpEnabled = true;
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, params);
+    QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+    conn.prepare(makeUdpDescr(), makeEnv());
+    QVERIFY(failedSpy.wait(OpenVPNConnection::kProxyProbeTimeoutMs + 3000));
+    QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kSocksUdpUnavailable);
+}
+
+void TestOpenVPNConnection::testPrepareUdpWithSocksLoginSilenceIsHandshakeFailure()
+{
+    // no answer to the login (before the UDP stage): still a terminal handshake failure
+    ScriptedSocksServer proxy({3}, {QByteArray::fromHex("0502")});
+    QVERIFY(proxy.listen());
+    OpenVpnSessionParams params = makeSocksSessionParams(proxy.port(), "user", "pass");
+    params.isSocksUdpEnabled = true;
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, params);
+    QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+    conn.prepare(makeUdpDescr(), makeEnv());
+    QVERIFY(failedSpy.wait(OpenVPNConnection::kProxyProbeTimeoutMs + 3000));
+    QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kProxyHandshakeFailed);
+}
+
+void TestOpenVPNConnection::testSocksUdpNoResponseLine()
+{
+    QVERIFY(OpenVPNConnection::isSocksUdpNoResponseLine(
+        ">LOG:1792769252,,TLS Error: TLS key negotiation failed to occur within 60 seconds (check your network connectivity)"));
+    // generic TLS failures (certificates, plaintext errors) are not "no UDP"
+    QVERIFY(!OpenVPNConnection::isSocksUdpNoResponseLine(">LOG:1792769252,,TLS Error: TLS handshake failed"));
+    QVERIFY(!OpenVPNConnection::isSocksUdpNoResponseLine(">LOG:1792769252,,VERIFY ERROR: depth=0, error=certificate has expired"));
+    QVERIFY(!OpenVPNConnection::isSocksUdpNoResponseLine(">LOG:1792769252,,TLS Error: TLS object -> incoming plaintext read error"));
 }
 
 QTEST_MAIN(TestOpenVPNConnection)

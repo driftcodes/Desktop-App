@@ -211,6 +211,7 @@ public:
     IConnection *createConnection(types::Protocol protocol, QObject *parent, const ConnectRequest & /*request*/) override
     {
         createdCount_++;
+        createdProtocols_.append(protocol);
         // Snapshot the outgoing connector's teardown count so tests can pin that teardown() ran
         // before the replacement was created.
         prevTeardownCountAtCreate_ = lastCreated_ ? lastCreated_->teardownCount() : -1;
@@ -230,6 +231,7 @@ public:
     // event loop runs; snapshot it before triggering a reconnect if comparing old vs new.
     FakeConnection *lastCreated() const { return lastCreated_.data(); }
     int createdCount() const { return createdCount_; }
+    const QVector<types::Protocol> &createdProtocols() const { return createdProtocols_; }
     int removeIkev2Count() const { return removeIkev2Count_; }
     int removeStoredConfigCount() const { return removeStoredConfigCount_; }
     void setHasUsableStoredConfig(bool value) { hasUsableStoredConfig_ = value; }
@@ -252,6 +254,7 @@ private:
     bool hasUsableStoredConfig_ = false;
     int removeStoredConfigCount_ = 0;
     int createdCount_ = 0;
+    QVector<types::Protocol> createdProtocols_;
     int removeIkev2Count_ = 0;
     int prevTeardownCountAtCreate_ = -1;
     int teardownTotal_ = 0;
@@ -337,7 +340,14 @@ class FakeConnectionAttemptStrategy : public IConnectionAttemptStrategy
 public:
     void reset() override { resetCount_++; }
     void debugLocationInfoToLog() const override {}
-    void putFailedConnection() override { putFailedConnectionCount_++; }
+    void putFailedConnection() override
+    {
+        putFailedConnectionCount_++;
+        if (isTcpPending_) {
+            currentConnectionDescr_.protocol = types::Protocol::OPENVPN_TCP;
+            isTcpPending_ = false;
+        }
+    }
     bool isFailed() const override { return isFailed_; }
     CurrentConnectionDescr getCurrentConnectionSettings() const override { return currentConnectionDescr_; }
     bool isAutomaticMode() override { return isAutomaticMode_; }
@@ -361,6 +371,12 @@ public:
         if (dropUdpTotal_) {
             (*dropUdpTotal_)++;
         }
+        // Like the real strategies: the next attempt is OpenVPN TCP, and no UDP attempt with TCP after
+        // it is left (CustomConfigConnectionAttemptStrategy reports false from then on).
+        if (dropMovesToTcp_ && hasTcpAttemptAfterUdp_) {
+            isTcpPending_ = true;
+            hasTcpAttemptAfterUdp_ = false;
+        }
     }
 
     void setCurrentConnectionSettings(const CurrentConnectionDescr &descr) { currentConnectionDescr_ = descr; }
@@ -373,6 +389,7 @@ public:
     void setRetryOnAttemptFailure(bool value) { retryOnAttemptFailure_ = value; }
     void setHasTcpAttemptAfterUdp(bool value) { hasTcpAttemptAfterUdp_ = value; }
     void setDropUdpTotal(int *total) { dropUdpTotal_ = total; }
+    void setDropMovesToTcp(bool value) { dropMovesToTcp_ = value; }
     void driveProtocolStatusChanged() { emit protocolStatusChanged({}, isAutomaticMode_); }
     // Bounded so a budget-accounting regression fails assertions instead of hanging the suite.
     void exhaustCachedConfigBudget()
@@ -394,6 +411,8 @@ private:
     bool waitForNetwork_ = true;
     bool retryOnAttemptFailure_ = false;
     bool hasTcpAttemptAfterUdp_ = false;
+    bool dropMovesToTcp_ = false;
+    bool isTcpPending_ = false;
     int *dropUdpTotal_ = nullptr;
     int resetCount_ = 0;
     int putFailedConnectionCount_ = 0;
@@ -426,6 +445,7 @@ public:
         lastCreated_->setRetryOnAttemptFailure(retryOnAttemptFailure_);
         lastCreated_->setHasTcpAttemptAfterUdp(hasTcpAttemptAfterUdp_);
         lastCreated_->setDropUdpTotal(&dropUdpTotal_);
+        lastCreated_->setDropMovesToTcp(dropMovesToTcp_);
         lastSocksUdpEnabled_ = isSocksUdpEnabled;
         // Mirror the production factory: the fresh strategy receives the availability snapshot.
         lastCreated_->setCachedConfigAvailability(hasUsableCachedWgConfig);
@@ -444,6 +464,7 @@ public:
     void setWaitForNetwork(bool value) { waitForNetwork_ = value; }
     void setRetryOnAttemptFailure(bool value) { retryOnAttemptFailure_ = value; }
     void setHasTcpAttemptAfterUdp(bool value) { hasTcpAttemptAfterUdp_ = value; }
+    void setDropMovesToTcp(bool value) { dropMovesToTcp_ = value; }
     // Across every strategy handed out (CM recreates them).
     int dropUdpTotal() const { return dropUdpTotal_; }
     bool lastSocksUdpEnabled() const { return lastSocksUdpEnabled_; }
@@ -451,6 +472,7 @@ public:
 private:
     QPointer<FakeConnectionAttemptStrategy> lastCreated_;
     bool hasTcpAttemptAfterUdp_ = false;
+    bool dropMovesToTcp_ = false;
     int dropUdpTotal_ = 0;
     bool lastSocksUdpEnabled_ = false;
     CurrentConnectionDescr templateDescr_;

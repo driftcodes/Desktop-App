@@ -91,6 +91,8 @@ private:
     bool isProxyForwarded() const;
     // OpenVPN UDP through the SOCKS5 proxy (isProxyForwarded() for a UDP attempt).
     bool isSocksUdpForwarded() const;
+    // The OpenVPN log line that means "no answer from the server" (TLS negotiation timeout).
+    static bool isSocksUdpNoResponseLine(const QString &logLine);
     bool isLoopbackProxy() const;
     // Final prepare step: when the proxy will be used, confirm it accepts a TCP connection before
     // OpenVPN is launched, so an unavailable proxy is reported instead of hanging in reconnect. A
@@ -102,6 +104,8 @@ private:
     void onProxyProbeFinished(ConnectError err, const QString &reason);
     void onSocksProbeData(QTcpSocket *socket);
     void closeProxyProbe();
+    // The error for a probe that ended without a reply (timeout, closed or reset), by how far it got.
+    ConnectError probeSilentEndError() const;
 
     static constexpr int kProxyProbeTimeoutMs = 3000;
     QPointer<QTcpSocket> proxyProbeSocket_;

@@ -3190,6 +3190,42 @@ void TestConnectionManager::testSocksUdpNoResponseWithoutTcpStops()
     QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kSocksUdpNoResponse);
 }
 
+void TestConnectionManager::testSocksUdpNoResponseReportedTwiceMovesOnToTcpOnce()
+{
+    // OpenVPN logs one negotiation timeout as two lines; both can arrive before disconnected(). The
+    // first moves the imported profile on to its TCP remote, after which the strategy reports no TCP
+    // left: the second must not turn that pending fallback into a terminal error.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    attemptStrategyFactory_->setAutomaticMode(false);
+    attemptStrategyFactory_->setHasTcpAttemptAfterUdp(true);
+    attemptStrategyFactory_->setDropMovesToTcp(true);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    FakeConnection *udp = connectionFactory_->lastCreated();
+    QVERIFY(udp != nullptr);
+    QTRY_VERIFY(udp->startConnectCount() > 0);
+    udp->setAutoEmitDisconnected(false);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    udp->driveError(ConnectError::kSocksUdpNoResponse);
+    udp->driveError(ConnectError::kSocksUdpNoResponse);
+    QTest::qWait(50);
+    QCOMPARE(attemptStrategyFactory_->dropUdpTotal(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+
+    udp->driveDisconnected();
+
+    // the next attempt: OpenVPN TCP, still through the SOCKS5 proxy (the request is unchanged)
+    QTRY_VERIFY(connectionFactory_->createdCount() > createdBefore);
+    QCOMPARE(connectionFactory_->createdProtocols().last(), types::Protocol(types::Protocol::OPENVPN_TCP));
+    FakeConnection *tcp = connectionFactory_->lastCreated();
+    QVERIFY(tcp != nullptr);
+    QTRY_VERIFY(tcp->startConnectCount() > 0);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+}
+
 void TestConnectionManager::testErrorQueuedBeforeSleepIgnoredInSleeping()
 {
     platformPolicy_->setNeedsSleepEventAwareDisconnect(true);

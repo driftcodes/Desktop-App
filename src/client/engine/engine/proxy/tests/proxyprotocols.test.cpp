@@ -236,6 +236,40 @@ void testHandshakeWithUdpProbe()
     }
 }
 
+void testSilentEnd()
+{
+    using socks5::SilentEnd;
+    // never connected, or an HTTP proxy (no handshake)
+    VERIFY(socks5::silentEnd(false, nullptr) == SilentEnd::kUnreachable);
+    socks5::Handshake tcp("", "", false);
+    VERIFY(socks5::silentEnd(false, &tcp) == SilentEnd::kUnreachable);
+    VERIFY(socks5::silentEnd(true, nullptr) == SilentEnd::kUnreachable);
+    // no answer to the greeting
+    tcp.start();
+    VERIFY(socks5::silentEnd(true, &tcp) == SilentEnd::kHandshakeFailed);
+    // no answer to the login: still the handshake, a hard stop
+    socks5::Handshake login("u", "p", true);
+    login.start();
+    login.onReceived(bytes({0x05, 0x02}));
+    VERIFY(!login.isAwaitingUdpReply());
+    VERIFY(socks5::silentEnd(true, &login) == SilentEnd::kHandshakeFailed);
+    // login accepted, no answer to UDP ASSOCIATE: the proxy cannot carry UDP
+    login.onReceived(bytes({0x01, 0x00}));
+    VERIFY(login.isAwaitingUdpReply());
+    VERIFY(socks5::silentEnd(true, &login) == SilentEnd::kUdpUnavailable);
+    socks5::Handshake noAuth("", "", true);
+    noAuth.start();
+    noAuth.onReceived(bytes({0x05, 0x00}));
+    VERIFY(socks5::silentEnd(true, &noAuth) == SilentEnd::kUdpUnavailable);
+    // a partial UDP reply then silence: still the UDP stage
+    noAuth.onReceived(bytes({0x05, 0x00, 0x00}));
+    VERIFY(socks5::silentEnd(true, &noAuth) == SilentEnd::kUdpUnavailable);
+    // finished handshakes are not awaiting anything
+    noAuth.onReceived(bytes({0x01, 127, 0, 0, 1, 0x04, 0x38}));
+    VERIFY(noAuth.outcome() == Outcome::kOk);
+    VERIFY(!noAuth.isAwaitingUdpReply());
+}
+
 // ---- Which proxy carries which protocol ---------------------------------------------------------
 
 void testCanCarry()
@@ -357,6 +391,7 @@ int main()
     testUdpAssociateRequest();
     testUdpAssociateReply();
     testHandshakeWithUdpProbe();
+    testSilentEnd();
     testCanCarry();
     testCarriesUdpAndWalk();
     testUdpToTcpPositions();

@@ -185,6 +185,7 @@ private slots:
     void testSocksUdpUnavailableWithoutTcpStops();
     void testSocksUdpNoResponseMovesOnToTcp();
     void testSocksUdpNoResponseWithoutTcpStops();
+    void testSocksUdpNoResponseReportedTwiceMovesOnToTcpOnce();
     void testErrorQueuedBeforeSleepIgnoredInSleeping();
     void testErrorAfterBlockingDisconnectIgnored();
     void testClassifyPrepareErrorMatrix();

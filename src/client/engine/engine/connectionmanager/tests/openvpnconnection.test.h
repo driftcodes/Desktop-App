@@ -63,6 +63,9 @@ private slots:
     void testPrepareUdpWithSocksProbesUdpAssociate();
     void testPrepareUdpWithSocksUdpRefused_data();
     void testPrepareUdpWithSocksUdpRefused();
+    void testPrepareUdpWithSocksUdpTimeout();
+    void testPrepareUdpWithSocksLoginSilenceIsHandshakeFailure();
+    void testSocksUdpNoResponseLine();
 private:
     Helper *helper_ = nullptr;
 

@@ -142,6 +142,15 @@ inline Outcome parseUdpAssociateReply(const Bytes &reply, UdpRelay *relay = null
     return Outcome::kOk;
 }
 
+class Handshake;
+
+// What a probe that ended without a reply (timeout, or the proxy closed or reset the connection) means.
+enum class SilentEnd {
+    kUnreachable,      // never connected
+    kHandshakeFailed,  // connected, but the greeting or login got no answer: not a (working) SOCKS5 proxy
+    kUdpUnavailable,   // the login worked; the UDP association got no answer: the proxy cannot carry UDP
+};
+
 // Drives the exchange: feed it every received byte; it says what to send next and when it is done.
 class Handshake
 {
@@ -211,6 +220,8 @@ public:
 
     Outcome outcome() const { return outcome_; }
     bool isDone() const { return outcome_ != Outcome::kPending; }
+    // The method (and login) succeeded and the UDP ASSOCIATE reply is awaited.
+    bool isAwaitingUdpReply() const { return outcome_ == Outcome::kPending && step_ == Step::kAwaitUdpReply; }
     // The relay of a successful UDP probe (OpenVPN asks for its own association, which may differ).
     UdpRelay udpRelay() const { return relay_; }
 
@@ -237,5 +248,13 @@ private:
     Outcome outcome_ = Outcome::kPending;
     Bytes buffer_;
 };
+
+// handshake: null for an HTTP proxy (only the TCP connection is checked).
+inline SilentEnd silentEnd(bool isConnected, const Handshake *handshake)
+{
+    if (!isConnected || !handshake)
+        return SilentEnd::kUnreachable;
+    return handshake->isAwaitingUdpReply() ? SilentEnd::kUdpUnavailable : SilentEnd::kHandshakeFailed;
+}
 
 } // namespace socks5

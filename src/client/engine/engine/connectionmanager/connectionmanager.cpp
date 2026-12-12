@@ -955,15 +955,19 @@ bool ConnectionManager::handleSocksUdpFailure(ConnectError err, bool isRuntime)
     if (!proxy_carriage::isSocksUdpFailure(err)) {
         return false;
     }
+    // The attempt is already being retired (an earlier error, e.g. OpenVPN reports one timeout as two
+    // log lines): no new decision, and no second change to the strategy, which the first one already
+    // moved on to TCP (a second look would find no TCP left and stop with the error instead).
+    if (isRuntime && bIgnoreConnectionErrors_) {
+        qCDebug(LOG_CONNECTION) << "OpenVPN UDP through SOCKS5 failure while the attempt is already being retired, ignored";
+        return true;
+    }
     const bool hasTcpFallback = attemptStrategy_->hasTcpAttemptAfterUdp();
     if (classifyPrepareError(err, attemptStrategy_->isAutomaticMode(), hasTcpFallback) == PrepareErrorRouting::Failover) {
         qCInfo(LOG_CONNECTION) << "OpenVPN UDP through the SOCKS5 proxy is not usable (error" << (int)err << ")"
                                << (hasTcpFallback ? "- moving on to OpenVPN TCP through the same proxy" : "- moving on");
         // The relay, not the node, failed: the second UDP attempt would fail the same way.
         attemptStrategy_->dropRemainingUdpAttempts();
-        if (isRuntime && bIgnoreConnectionErrors_) {
-            return true;    // the attempt is already being retired
-        }
         startFailoverReconnect();
         return true;
     }
