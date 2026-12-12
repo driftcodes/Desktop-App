@@ -275,7 +275,13 @@ Earlier status (kept for history):
   only gets stricter: when a proxy or refusal comes into force (tunnel down → the engine sets the proxy
   again), DNS-pending unproxied requests go through the proxy at once and unproxied requests already in
   curl are stopped with an error (`moveUnproxiedRequestsToProxy`); proxied requests are never moved off
-  their proxy. Proxied requests skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
+  their proxy. The transition is complete when `setProxySettings()` returns on the wsnet event loop: the
+  curl worker holds its mutex across the whole transfer step, so a cancelled direct handle takes no
+  further step (no new connection, no more data); a request curl had already finished keeps its real
+  result. A cancelled DNS lookup is never submitted if still queued, and one already submitted stops
+  being retried (`ares_cancel` + resubmission of the other lookups, checked every 100 ms while queries
+  are outstanding). Shutdown hangs in `~CurlNetworkManager`/`~DnsResolver_cares` fixed. Proxied requests
+  skip `DnsCache::resolve`, no `CURLOPT_RESOLVE` with an empty list, `CURLOPT_NOPROXY ""`,
   socks5→socks5h / socks4→socks4a, connect timeout 5 s capped by the request's; a set but malformed
   proxy address refuses the request (`CURLE_COULDNT_RESOLVE_PROXY`). Pure rules in the patch's
   `src/httpnetworkmanager/proxypolicy.h`. Fronting (`sniUrl()` + `Host:`) and ECH unchanged.
@@ -284,8 +290,9 @@ Earlier status (kept for history):
 - `overrideIp` callers: wsnet `pingmethod_http.cpp` (HTTP ping) and engine `httpprobes.cpp` (diagnostic
   probes); through a proxy both go by host name. Neither relies on the pinned IP for security (TLS
   verifies the name). Unchanged.
-- Tests: `tools/wsnet-patch-tests/` (17 Google Test tests, the IPv6 one skips where the machine has no
-  IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
+- Tests: `tools/wsnet-patch-tests/` (29 Google Test tests: proxied requests, proxy transitions, curl
+  cancellation windows via test-only hooks, real-c-ares resolver submission counts against a fake DNS
+  server on 127.0.0.77:53 (needs root), shutdown stress; the IPv6 one skips without IPv6 loopback: real libcurl, fake resolver, fake HTTP/SOCKS5
   proxies on 127.0.0.1). wsnet's own suite is not public (its `src/private` is missing from the public
   repo), so the plan's "wsnet tests" live here. Not run by the Windows CI (POSIX sockets); the CI build
   compiles the patched wsnet with MSVC.
@@ -372,13 +379,15 @@ what they reference but never use on Linux; the CM tests that need the real conn
 skipped). It clones wsnet's headers at the pinned commit. Packages (Ubuntu 24.04): `qt6-base-dev
 qt6-base-dev-tools libspdlog-dev libboost-dev libboost-serialization-dev libssl-dev`. Expected at
 hand-off: every line "ok" (proxysettings 20 / 27 with CLI_ONLY, connectionmanager 202,
-connectionattemptstrategy 49, openvpnconnection 55; wsnet-patch 16 + 1 skipped without IPv6). Each run
-builds every suite from scratch; a suite that does not build is reported as FAIL with its log.
-With `CURL_PREFIX=<libcurl >= 8.14>` it also runs `tools/wsnet-patch-tests/run_tests.sh` (17 tests;
-also needs `libgtest-dev libc-ares-dev`). Ubuntu's libcurl 8.5 lacks `CURLOPT_SSL_SIGNATURE_ALGORITHMS`;
-build curl from source once (e.g. tag `curl-8_17_0`, `-DCURL_USE_OPENSSL=ON -DUSE_ECH=OFF`, about 2
-minutes). The test harness keeps each HTTP manager alive: upstream `~CurlNetworkManager` can miss its
-wake-up and hang in `join()` (a pre-existing wsnet race, not fixed by the patch).
+connectionattemptstrategy 49, openvpnconnection 55; wsnet-patch 28 + 1 skipped without IPv6). Each run
+builds every suite from scratch; a suite that does not build, exits non-zero or dies from a signal is
+FAIL whatever it printed; `run_all.sh --self-test` checks that logic.
+With `CURL_PREFIX=<libcurl >= 8.14>` and `CARES_PREFIX=<c-ares >= 1.34>` it also runs
+`tools/wsnet-patch-tests/run_tests.sh` (29 tests; also needs `libgtest-dev`). Ubuntu 24.04's libcurl
+8.5 lacks `CURLOPT_SSL_SIGNATURE_ALGORITHMS` and its c-ares 1.27 lacks `ares_process_fds`; build both
+from source once (curl tag `curl-8_17_0` with `-DCURL_USE_OPENSSL=ON -DUSE_ECH=OFF`; c-ares tag
+`v1.34.5`; a few minutes). In that harness curl's TLS setup fails at once (stock OpenSSL 3.0 does not
+know wsnet's post-quantum group), so tests that need a direct request to stay open use `http://`.
 
 The manual steps below still work for single suites.
 
@@ -531,6 +540,11 @@ Proxy plan (this session):
   only (the flag reads false elsewhere).
 - **The firewall permit for the UDP relay is deliberately missing** until the VM trace; with the
   firewall on, UDP through SOCKS5 is expected to time out and fall back to TCP.
+- **Cancelling a submitted DNS lookup restarts the other outstanding lookups** (c-ares has no per-query
+  cancel): each is sent once more, its caller sees one normal completion. Uncancelled lookups keep
+  upstream retry behaviour towards the servers they were sent to (up to ~4 s per server).
+- **A proxy transition may wait for one curl transfer step** (the worker's mutex is held across
+  `curl_multi_perform`): non-blocking, normally far below a millisecond.
 - **wsnet unproxied requests still honour `HTTPS_PROXY`/`ALL_PROXY` from the environment** (upstream
   curl behaviour, untouched; only proxied requests set `CURLOPT_NOPROXY ""`).
 
