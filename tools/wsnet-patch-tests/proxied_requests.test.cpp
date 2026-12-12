@@ -969,3 +969,41 @@ TEST_F(ProxiedRequests, HttpManagerStartAndStopNeverHangs)
     lock.unlock();
     worker.join();
 }
+
+namespace {
+// A loopback port nothing listens on (bound, then released).
+std::uint16_t closedPort()
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    socklen_t len = sizeof(addr);
+    ::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len);
+    ::close(fd);
+    return ntohs(addr.sin_port);
+}
+} // namespace
+
+TEST_F(ProxiedRequests, CompletionReportsCurlsOwnResult)
+{
+    // The result is copied from curl's message before the handle is removed (the message does not
+    // survive the removal). Several requests failing in the same transfer step each report it.
+    const std::uint16_t port = closedPort();
+    Harness &h = Harness::create();
+    std::vector<std::shared_ptr<Result>> results;
+    for (int i = 0; i < 5; ++i) {
+        auto request = std::make_shared<FakeRequest>(kApiHost, port, "http");
+        request->setOverrideIp("127.0.0.1");   // straight to curl, all in one go
+        results.push_back(h.start(request));
+    }
+    const std::string refused = curl_easy_strerror(CURLE_COULDNT_CONNECT);
+    for (auto &r : results) {
+        ASSERT_TRUE(h.waitFinished(r));
+        ASSERT_TRUE(r->error);
+        EXPECT_FALSE(r->error->isSuccess());
+        EXPECT_TRUE(r->error->isCurlError());
+        EXPECT_NE(r->error->toString().find(refused), std::string::npos) << r->error->toString();
+    }
+}

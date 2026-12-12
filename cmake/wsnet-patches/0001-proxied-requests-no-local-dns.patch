@@ -329,7 +329,7 @@ index f57ce25..f3a82f9 100644
      DnsServers getDefaultSystemConfiguration();
  };
 diff --git a/src/httpnetworkmanager/curlnetworkmanager.cpp b/src/httpnetworkmanager/curlnetworkmanager.cpp
-index 6e95db5..335fd89 100644
+index 6e95db5..b5b37f4 100644
 --- a/src/httpnetworkmanager/curlnetworkmanager.cpp
 +++ b/src/httpnetworkmanager/curlnetworkmanager.cpp
 @@ -45,9 +45,22 @@ CurlNetworkManager::CurlNetworkManager(CurlFinishedCallback finishedCallback, Cu
@@ -437,7 +437,7 @@ index 6e95db5..335fd89 100644
              // check for need to be deleted requests (for cases when the function abort() was called)
              for (auto it = activeRequests_.begin(); it != activeRequests_.end(); /*++it*/) {  // should not increment it in the for loop
                  if (it->second->isNeedRemoveFromMultiHandle) {
-@@ -168,38 +185,47 @@ void CurlNetworkManager::run()
+@@ -168,38 +185,49 @@ void CurlNetworkManager::run()
                      ++it;
                  }
              }
@@ -478,19 +478,21 @@ index 6e95db5..335fd89 100644
 +                int msgq = 0;
 +                curlMsg = curl_multi_info_read(multiHandle_, &msgq);
 +                if (curlMsg && (curlMsg->msg == CURLMSG_DONE)) {
++                    // Copy what is needed from curlMsg first: it does not survive curl_multi_remove_handle()
++                    // (curl_multi_info_read documentation). Below only the pointer is tested, by the loop.
 +                    CURL *curlEasyHandle = curlMsg->easy_handle;
++                    const CURLcode result = curlMsg->data.result;
++
 +                    std::uint64_t *pointerId;
 +                    curl_easy_getinfo(curlEasyHandle, CURLINFO_PRIVATE, &pointerId);
 +                    assert(pointerId != nullptr);
-+
+ 
+-                curl_multi_remove_handle(multiHandle_, curlEasyHandle);
 +                    curl_off_t totalTime;
 +                    curl_easy_getinfo(curlEasyHandle, CURLINFO_TOTAL_TIME_T, &totalTime);
  
--                curl_multi_remove_handle(multiHandle_, curlEasyHandle);
-+                    curl_multi_remove_handle(multiHandle_, curlEasyHandle);
- 
 -                CURLcode result = curlMsg->data.result;
-+                    CURLcode result = curlMsg->data.result;
++                    curl_multi_remove_handle(multiHandle_, curlEasyHandle);
  
 -                long httpResponseCode = 0;
 -                curl_easy_getinfo(curlEasyHandle, CURLINFO_RESPONSE_CODE, &httpResponseCode);
@@ -510,7 +512,7 @@ index 6e95db5..335fd89 100644
                      auto it = activeRequests_.find(id);
                      assert(it != activeRequests_.end());
                      assert(it->second->curlEasyHandle == curlEasyHandle);
-@@ -231,18 +257,21 @@ void CurlNetworkManager::run()
+@@ -231,18 +259,21 @@ void CurlNetworkManager::run()
  
                      delete it->second;
                      activeRequests_.erase(id);
@@ -542,7 +544,7 @@ index 6e95db5..335fd89 100644
  
  
          // wait for activity or timeout
-@@ -250,8 +279,12 @@ void CurlNetworkManager::run()
+@@ -250,8 +281,12 @@ void CurlNetworkManager::run()
          curl_multi_poll(multiHandle_, NULL, 0, 1000, &numfds);
      }
  
@@ -556,7 +558,7 @@ index 6e95db5..335fd89 100644
      activeRequests_.clear();
  }
  
-@@ -325,7 +358,8 @@ int CurlNetworkManager::curlTrace(CURL *handle, curl_infotype type, char *data,
+@@ -325,7 +360,8 @@ int CurlNetworkManager::curlTrace(CURL *handle, curl_infotype type, char *data,
      return 0;
  }
  
@@ -566,7 +568,7 @@ index 6e95db5..335fd89 100644
  {
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_WRITEFUNCTION, writeDataCallback) != CURLE_OK) return false;
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_WRITEDATA, requestInfo) != CURLE_OK) return false;
-@@ -352,8 +386,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+@@ -352,8 +388,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
  
      // timeout for the connect phase, this timeout only limits the connection phase, it has no impact once libcurl has connected
      // I noticed that this time curl distributes equally between all IP addresses of the domain,
@@ -579,7 +581,7 @@ index 6e95db5..335fd89 100644
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_TIMEOUT_MS , timeoutMs) != CURLE_OK) return false;
  
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_XFERINFOFUNCTION, progressCallback) != CURLE_OK) return false;
-@@ -392,9 +428,9 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+@@ -392,9 +430,9 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
      requestInfo->curlLists.push_back(list);
      if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_HTTPHEADER, list) != CURLE_OK) return false;
  
@@ -591,7 +593,7 @@ index 6e95db5..335fd89 100644
  
      if (!request->echConfig().empty()) {
          std::string tempStr = "ecl:" + request->echConfig();
-@@ -435,9 +471,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+@@ -435,9 +473,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
      return true;
  }
  
@@ -604,7 +606,7 @@ index 6e95db5..335fd89 100644
          std::uint16_t port = request->port();
          if (port == 0) //  use 443 by default
              port = 443;
-@@ -461,7 +498,8 @@ bool CurlNetworkManager::setupResolveHosts(RequestInfo *requestInfo, const std::
+@@ -461,7 +500,8 @@ bool CurlNetworkManager::setupResolveHosts(RequestInfo *requestInfo, const std::
          if (hosts == NULL) return false;
          requestInfo->curlLists.push_back(hosts);
          if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_RESOLVE, hosts) != CURLE_OK) return false;
@@ -614,7 +616,7 @@ index 6e95db5..335fd89 100644
          assert(false);
      }
      return true;
-@@ -482,28 +520,29 @@ bool CurlNetworkManager::setupSslVerification(RequestInfo *requestInfo, const st
+@@ -482,28 +522,29 @@ bool CurlNetworkManager::setupSslVerification(RequestInfo *requestInfo, const st
      return true;
  }
  
