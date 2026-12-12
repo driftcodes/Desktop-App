@@ -45,20 +45,48 @@ ProxySettings::ProxySettings(const QJsonObject &json) : option_(PROXY_OPTION_NON
 }
 
 #ifdef CLI_ONLY
+std::optional<PROXY_OPTION> ProxySettings::proxyModeFromIni(const QString &text)
+{
+    const QString mode = text.trimmed().toLower();
+    if (mode.isEmpty() || mode == "none")
+        return PROXY_OPTION_NONE;
+    if (mode == "auto-detect" || mode == "autodetect")
+        return PROXY_OPTION_AUTODETECT;
+    if (mode == "http")
+        return PROXY_OPTION_HTTP;
+    if (mode == "socks" || mode == "socks5")
+        return PROXY_OPTION_SOCKS;
+    return std::nullopt;
+}
+
 void ProxySettings::fromIni(const QSettings &settings)
 {
-    const ProxySettings defaults;
     ProxySettings edited;
-    edited.option_ = enumFromString<PROXY_OPTION>(settings.value(kIniOptionProp, enumToString(defaults.option_)).toString());
+    const QString modeText = settings.value(kIniOptionProp).toString();
+    const std::optional<PROXY_OPTION> mode = proxyModeFromIni(modeText);
     edited.address_ = settings.value(kIniAddressProp).toString();
     edited.port_ = settings.value(kIniPortProp, 0).toUInt();
     edited.username_ = settings.value(kIniUsernameProp).toString();
     edited.password_ = settings.value(kIniPasswordProp).toString();
+    if (mode.has_value()) {
+        edited.option_ = mode.value();
+    } else {
+        // A ProxyMode nobody knows still says a proxy is wanted: fail closed with a selected proxy whose
+        // address is unusable (blocked), never "no proxy".
+        qCWarning(LOG_BASIC) << "ProxySettings: unknown ProxyMode in the INI file:" << modeText;
+        edited.option_ = PROXY_OPTION_HTTP;
+        edited.address_.clear();
+    }
 
-    // An INI edit that selects a proxy with invalid settings is rejected: the previous settings stay.
+    // An edit that selects a proxy with invalid settings never becomes a direct connection: a valid
+    // proxy already in place stays; otherwise the invalid selection is kept, which blocks connections
+    // and API requests until it is corrected (also on the first start, and when it was "none").
     if (edited.isProxyEnabled() && !edited.isValid()) {
-        qCWarning(LOG_BASIC) << "ProxySettings: the proxy settings in the INI file are invalid; keeping the previous settings";
-        return;
+        if (isProxyEnabled() && isValid()) {
+            qCWarning(LOG_BASIC) << "ProxySettings: the proxy settings in the INI file are invalid; keeping the previous proxy";
+            return;
+        }
+        qCWarning(LOG_BASIC) << "ProxySettings: the proxy settings in the INI file are invalid; connections stay blocked until they are corrected";
     }
     *this = edited;
 }
@@ -102,11 +130,13 @@ QString ProxySettings::curlAddress() const
 {
     if (isProxyEnabled() && !isValid())
         return kBlockedCurlAddress;
+    // An IPv6 literal goes in brackets in a URL ("http://[::1]:2080").
+    const QString host = address_.contains(':') ? "[" + address_ + "]" : address_;
     if (option_ == PROXY_OPTION_HTTP)
-        return "http://" + address_ + ":" + QString::number(port_);
+        return "http://" + host + ":" + QString::number(port_);
     else if (option_ == PROXY_OPTION_SOCKS)
         // socks5h: the proxy resolves the target name; curl must not look it up locally
-        return "socks5h://" + address_ + ":" + QString::number(port_);
+        return "socks5h://" + host + ":" + QString::number(port_);
     else
         return "";
 }
@@ -203,8 +233,14 @@ ProxySettings::Validity ProxySettings::validity() const
     if (!NetworkingValidation::isValidPort(static_cast<int>(port_)))
         return Validity::kInvalidPort;
     constexpr int kMaxCredentialLen = 255;
-    if (username_.size() > kMaxCredentialLen || username_.contains(QChar(0)) ||
-        password_.size() > kMaxCredentialLen || password_.contains(QChar(0)))
+    if (username_.contains(QChar(0)) || password_.contains(QChar(0)))
+        return Validity::kInvalidCredentials;
+    // SOCKS5 (RFC 1929, and OpenVPN) carries each in at most 255 bytes, sent as UTF-8. HTTP keeps
+    // upstream's limit of 255 characters.
+    const auto length = [this](const QString &s) {
+        return option_ == PROXY_OPTION_SOCKS ? static_cast<int>(s.toUtf8().size()) : static_cast<int>(s.size());
+    };
+    if (length(username_) > kMaxCredentialLen || length(password_) > kMaxCredentialLen)
         return Validity::kInvalidCredentials;
     return Validity::kValid;
 }

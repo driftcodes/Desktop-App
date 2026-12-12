@@ -111,6 +111,32 @@ void TestProxySettings::testCredentialOverflowKeptAndBlocked()
     }
 }
 
+void TestProxySettings::testSocksCredentialLimitIsUtf8Bytes()
+{
+    // 128 two-byte characters: 128 characters but 256 UTF-8 bytes, one too many for SOCKS5
+    const QString wide(128, QChar(0x0436));
+    types::ProxySettings socks = make(PROXY_OPTION_SOCKS, "1.2.3.4", 1080, wide, "pw");
+    socks.validate();
+    verifyKeptAndBlocked(socks, PROXY_OPTION_SOCKS, types::ProxySettings::Validity::kInvalidCredentials);
+    types::ProxySettings socksPassword = make(PROXY_OPTION_SOCKS, "1.2.3.4", 1080, "user", wide);
+    QCOMPARE(socksPassword.validity(), types::ProxySettings::Validity::kInvalidCredentials);
+    // 127 of them (254 bytes) fit
+    types::ProxySettings fits = make(PROXY_OPTION_SOCKS, "1.2.3.4", 1080, QString(127, QChar(0x0436)), "pw");
+    QVERIFY(fits.isValid());
+    // HTTP keeps the character limit
+    types::ProxySettings http = make(PROXY_OPTION_HTTP, "1.2.3.4", 8080, wide, "pw");
+    QVERIFY(http.isValid());
+}
+
+void TestProxySettings::testIpv6CurlAddressIsBracketed()
+{
+    QCOMPARE(make(PROXY_OPTION_HTTP, "::1", 2080).curlAddress(), QString("http://[::1]:2080"));
+    QCOMPARE(make(PROXY_OPTION_SOCKS, "::1", 2080).curlAddress(), QString("socks5h://[::1]:2080"));
+    QCOMPARE(make(PROXY_OPTION_SOCKS, "2001:db8::10", 1080).curlAddress(), QString("socks5h://[2001:db8::10]:1080"));
+    QCOMPARE(make(PROXY_OPTION_HTTP, "192.168.1.5", 3128).curlAddress(), QString("http://192.168.1.5:3128"));
+    QVERIFY(make(PROXY_OPTION_SOCKS, "::1", 2080).isValid());
+}
+
 void TestProxySettings::testCredentialNulKeptAndBlocked()
 {
     types::ProxySettings ps = make(PROXY_OPTION_SOCKS, "1.2.3.4", 8080, QString("us") + QChar(0) + "er", "pw");
@@ -211,6 +237,81 @@ void TestProxySettings::testIniInvalidEditKeepsPrevious()
     types::ProxySettings badPort = previous;
     badPort.fromIni(ini);
     QVERIFY(badPort == previous);
+}
+
+void TestProxySettings::testIniModeSpellings()
+{
+    using types::ProxySettings;
+    QCOMPARE(ProxySettings::proxyModeFromIni("SOCKS5"), std::optional<PROXY_OPTION>(PROXY_OPTION_SOCKS));
+    QCOMPARE(ProxySettings::proxyModeFromIni("socks5"), std::optional<PROXY_OPTION>(PROXY_OPTION_SOCKS));
+    QCOMPARE(ProxySettings::proxyModeFromIni("SOCKS"), std::optional<PROXY_OPTION>(PROXY_OPTION_SOCKS));
+    QCOMPARE(ProxySettings::proxyModeFromIni(" Http "), std::optional<PROXY_OPTION>(PROXY_OPTION_HTTP));
+    QCOMPARE(ProxySettings::proxyModeFromIni("None"), std::optional<PROXY_OPTION>(PROXY_OPTION_NONE));
+    QCOMPARE(ProxySettings::proxyModeFromIni(""), std::optional<PROXY_OPTION>(PROXY_OPTION_NONE));
+    QCOMPARE(ProxySettings::proxyModeFromIni("Auto-detect"), std::optional<PROXY_OPTION>(PROXY_OPTION_AUTODETECT));
+    QVERIFY(!ProxySettings::proxyModeFromIni("SOCKS4").has_value());
+    QVERIFY(!ProxySettings::proxyModeFromIni("socks 5").has_value());
+
+    QTemporaryDir dir;
+    QSettings ini(dir.filePath("cli.conf"), QSettings::IniFormat);
+    writeProxyIni(ini, "SOCKS5", "127.0.0.1", 2080);
+    types::ProxySettings ps;
+    ps.fromIni(ini);
+    QCOMPARE(ps.option(), PROXY_OPTION_SOCKS);
+    QVERIFY(ps.isValid());
+}
+
+void TestProxySettings::testIniInvalidEditFromNoneFailsClosed()
+{
+    // First start (defaults) or a previous "none": an invalid proxy selection is kept and blocks.
+    QTemporaryDir dir;
+    QSettings ini(dir.filePath("cli.conf"), QSettings::IniFormat);
+    writeProxyIni(ini, "SOCKS5", "proxy.example.com", 2080);
+    types::ProxySettings ps;
+    ps.fromIni(ini);
+    ps.validate();
+    verifyKeptAndBlocked(ps, PROXY_OPTION_SOCKS, types::ProxySettings::Validity::kInvalidAddress);
+
+    writeProxyIni(ini, "HTTP", "127.0.0.1", 0);
+    types::ProxySettings badPort;
+    badPort.fromIni(ini);
+    verifyKeptAndBlocked(badPort, PROXY_OPTION_HTTP, types::ProxySettings::Validity::kInvalidPort);
+
+    // a previous selection that was itself invalid is replaced, still blocked
+    types::ProxySettings previousInvalid = make(PROXY_OPTION_SOCKS, "nope", 1);
+    writeProxyIni(ini, "HTTP", "also-nope", 3128);
+    previousInvalid.fromIni(ini);
+    verifyKeptAndBlocked(previousInvalid, PROXY_OPTION_HTTP, types::ProxySettings::Validity::kInvalidAddress);
+}
+
+void TestProxySettings::testIniUnknownModeFailsClosed()
+{
+    QTemporaryDir dir;
+    QSettings ini(dir.filePath("cli.conf"), QSettings::IniFormat);
+    writeProxyIni(ini, "SOCKS4", "127.0.0.1", 2080);
+
+    types::ProxySettings fromNone;
+    fromNone.fromIni(ini);
+    QVERIFY(fromNone.isProxyEnabled());
+    QVERIFY(!fromNone.isValid());
+    QCOMPARE(fromNone.curlAddress(), types::ProxySettings::kBlockedCurlAddress);
+
+    // a valid proxy already in place stays
+    const types::ProxySettings previous = make(PROXY_OPTION_SOCKS, "127.0.0.1", 2080);
+    types::ProxySettings kept = previous;
+    kept.fromIni(ini);
+    QVERIFY(kept == previous);
+}
+
+void TestProxySettings::testIniRemovingTheProxyIsApplied()
+{
+    // turning the proxy off on purpose is not an invalid edit
+    QTemporaryDir dir;
+    QSettings ini(dir.filePath("cli.conf"), QSettings::IniFormat);
+    writeProxyIni(ini, "None", "", 0);
+    types::ProxySettings ps = make(PROXY_OPTION_SOCKS, "127.0.0.1", 2080);
+    ps.fromIni(ini);
+    QCOMPARE(ps.option(), PROXY_OPTION_NONE);
 }
 
 void TestProxySettings::testIniRoundTrip()

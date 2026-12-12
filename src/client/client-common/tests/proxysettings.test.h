@@ -17,6 +17,8 @@ private slots:
     void testInvalidPortKeptAndBlocked();
     void testCredentialOverflowKeptAndBlocked();
     void testCredentialNulKeptAndBlocked();
+    void testSocksCredentialLimitIsUtf8Bytes();
+    void testIpv6CurlAddressIsBracketed();
     void testOutOfRangeOptionReset();
     void testAutodetectReset();
     void testClearedWhenOptionNone();
@@ -26,5 +28,9 @@ private slots:
     void testIniValidEditApplied();
     void testIniInvalidEditKeepsPrevious();
     void testIniRoundTrip();
+    void testIniModeSpellings();
+    void testIniInvalidEditFromNoneFailsClosed();
+    void testIniUnknownModeFailsClosed();
+    void testIniRemovingTheProxyIsApplied();
 #endif
 };

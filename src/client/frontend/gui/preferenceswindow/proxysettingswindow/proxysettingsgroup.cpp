@@ -52,7 +52,8 @@ void ProxySettingsGroup::onAddressChanged(const QString &text)
 {
     if (settings_.address() != text) {
         if (NetworkingValidation::isIp(text.trimmed())) {
-            settings_.setAddress(text);
+            // stored as validated: surrounding spaces would make the saved address invalid
+            settings_.setAddress(text.trimmed());
             updateValidityWarning();
             emit proxySettingsChanged(settings_);
         } else {

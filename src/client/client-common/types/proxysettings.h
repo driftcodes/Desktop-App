@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <QJsonObject>
 #include <QNetworkProxy>
 #include <QSettings>
@@ -40,8 +41,8 @@ public:
     // never treated as "no proxy" (no direct connection), it blocks connections and API requests.
     bool isProxyEnabled() const;
 
-    // Whether an enabled proxy can be used: an IP address, a port 1-65535 and credentials of at most
-    // 255 characters without NUL. A disabled proxy (none/auto-detect) is always valid.
+    // Whether an enabled proxy can be used: an IP address, a port 1-65535 and credentials without NUL of
+    // at most 255 characters (HTTP) or 255 UTF-8 bytes (SOCKS5). A disabled proxy is always valid.
     enum class Validity { kValid, kInvalidAddress, kInvalidPort, kInvalidCredentials };
     Validity validity() const;
     bool isValid() const { return validity() == Validity::kValid; }
@@ -58,6 +59,8 @@ public:
     }
 
 #ifdef CLI_ONLY
+    // ProxyMode accepts None, Auto-detect, HTTP, SOCKS and SOCKS5 (any case); empty or missing = None.
+    static std::optional<PROXY_OPTION> proxyModeFromIni(const QString &text);
     void fromIni(const QSettings &settings);
     void toIni(QSettings &settings) const;
 #endif
