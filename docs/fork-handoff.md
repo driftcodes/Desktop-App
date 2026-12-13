@@ -103,7 +103,8 @@ during an outage test. They were asked to report whether the returned IP was the
 **Phase 2.1 (2026-12-13):** helper restart recovery, invalid-proxy login and CLI disconnect are
 implemented and pushed (section 5.6a; plan revision 3 in `udp-socks-test/PHASE2.1-PLAN.md`), **not
 built**. The first independent review of it (seven findings, `2678cc6`) is answered by the
-corrections listed in section 9, item 16. **Next: another independent review** of those corrections;
+corrections listed in section 9, item 16; the second (R1-R7, of `576f525`) by item 17 (5.6a,
+"Corrections after the second review"). **Next: another independent review** of those corrections;
 no Windows build ("start the build"), PR, VPS test or Phase 3 before it.
 
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
@@ -351,6 +352,59 @@ Corrections after the first review (section 9, item 16):
   objects all removed (`isFirewallOffComplete`); the callout removal is one transaction.
 - **Routes:** a recorded route whose lookup fails transiently is kept and retried
   (`planRecordedRoute`); ledger reads stop after 8 consecutive errors and are retried.
+
+Corrections after the second review (section 9, item 17; R1-R7):
+- **R1, a delayed clean-up belongs to its session.** `PendingFirewallWork`: `onFirewallOn`, `onRestored`
+  and the user's `requestTurnOff` clear a pending session clean-up; `onRestored` also cancels a pending
+  absence turn-off. Every retry re-checks the boot setting **and** presence (the retry reads presence
+  only while Always On is disabled; otherwise unknown): Always On or a client present cancels the
+  clean-up or adopts the firewall (no turn-off); unknown presence or an unreadable/pending setting
+  defers; only disabled + absent removes.
+- **R2, an ignored DNS disable is never replayed.** The helper answers `kIgnored` (not `kApplied`) to a
+  non-owner's disable and records nothing. `Helper_win` records a DNS enable/disable for the restore only
+  if `protection_report::SessionDnsIntent` (the same `DnsLeakFilterOwnership` rules, kept across helper
+  restarts) accepts it, whatever the helper answered (ignored, refused by the gate, lost): a connector's
+  late release while the engine owns the filter never becomes a disable in a fresh helper.
+- **R3, filter-by-filter verification.** The session DNS filter and the IPv6 block record the ids of
+  every filter their last committed rebuild added (each block rule: the outbound and the inbound filter),
+  and the report looks each one up (`Utils::lookupFilterIds`, `protection_report::checkRecordedRuleSet`):
+  any id gone, a block rule recorded with fewer than two filters, or fewer block rules than the plan has
+  → missing; a failed lookup → unreadable; a known empty plan → verified; a set this instance did not
+  build (kept from a previous one) → unknown until rebuilt. `checkInstalledBlocks` (a count) no longer
+  verifies anything.
+- **R4, exclusions and reconnect.** An excluded program that exists but could not be identified fails
+  the split step (`isSplitStepApplied`), so the restore does not run the firewall step and the kept rules
+  stay. The engine no longer reconnects a tunnel lost with the restart when the restore is taken: it
+  waits for a confirmed report (`ReconnectAfterRestore`, once; cancelled by a disconnect or a new connect).
+- **R5, first handshake and lost pipe.** The first pipe of the client is probed like a reopened one
+  (`InstanceGate::onFirstConnection`): nothing but queries and the restore goes before the instance is
+  known, and the instance found is this client's. A reconnect before any instance was known needs a
+  restore. The engine adopts a first report only if it is from that same instance. On a lost pipe the
+  engine marks the protection "restoring" at once and voids a planned restore; the frontend escalates to
+  "not confirmed" 15 s later on its own timer (`ProtectionDisplay`), whatever the engine thread is doing.
+  While not confirmed, the main window's connection badge shows the state instead of ON and the protocol,
+  the tray tooltip is replaced (not prefixed), and the CLI's Connection line shows it instead of
+  "Connected". Disconnect stays available.
+- **R6, login.** A blocked session login is retried also when its result arrives (the proxy may have
+  been fixed before), once (`takeRetry` consumes it). An ambiguous blocked result no longer drops held
+  credentials (`shouldDropCredentialsOnBlocked`); a token result with no credentials held is discarded
+  (`hasCredentialsForToken`) instead of asserting and dereferencing null.
+- **R7, recovery results.** The baseline is removed only with both its sublayers gone (the first
+  version's included, `isBaselineRemovalComplete`); a sublayer delete that fails (other than "not found")
+  aborts and reports failure in the session-DNS and baseline paths. `-firewall_off` prints what was
+  removed and also confirms that the main firewall, IPv6, session DNS, baseline and legacy sublayers are
+  gone from Windows before reporting success.
+
+What the tests guarantee (portable, run without Windows) and what still needs Windows:
+- Tested: the policy decisions above (`scopedpermits.test.cpp`: R1 retry/supersede cases, R2 intent and
+  replay, R3 every reviewer case, R4 split step and reconnect wait, R5 gate and display deadline, R7
+  results; `proxysettings.test.cpp`: R6 early correction, overlapping attempts, abandoned captcha, late
+  token, logout), and the reviewer's own four assertions.
+- Not yet checked on Windows (no build until "start the build"): the WFP ids recorded and looked up in
+  `dns_firewall.cpp` / `ipv6_firewall.cpp` against a real BFE (delete one filter by id, expect
+  `sessionDnsRules`/`ipv6Rules` missing); a real unresolvable excluded program; the reconnect after a
+  service restart waiting for confirmation (and not stalling: the replayed "not connected" status must
+  still confirm); the badge, tray and CLI texts; `-firewall_off` with a client running.
 
 ### 5.7 IPv6 block (`Ipv6Firewall`, blocks IPv6 outside the tunnel while connected)
 - `scoped_permits::Ipv6BlockSync`: requested block/unblock apart from installed. A lift always goes to
@@ -734,6 +788,13 @@ Roughly in order, each review's findings were verified and fixed with tests:
     before the reconnect check; `-firewall_off` ignored the baseline and callout results; overlapping
     logins shared one generation. All fixed (5.6a, "Corrections after the first review"; 10, login
     attribution). Also: transient route lookups no longer forget records; ledger enumeration is bounded.
+17. Phase 2.1 second review (of `576f525`, R1-R7; the reviewer's four extra assertions reproduced):
+    a failed session clean-up or absence turn-off could run under a new session; an ignored DNS disable
+    was recorded and replayed; one surviving block verified a whole rule set; unresolved exclusions and
+    the reconnect were checked after the fact; the first contact and a lost pipe left windows open and
+    the GUI/tray kept "Connected"; an early proxy fix missed the login retry and a late token could hit
+    null credentials; legacy-baseline and sublayer-delete failures were only logged. All fixed (5.6a,
+    "Corrections after the second review"); the gate is still released when the restore is taken (10).
 
 ---
 
@@ -813,11 +874,20 @@ Proxy plan (this session):
   request identity and cannot be cancelled except by logout. Each attempt (session, credentials,
   signup) records its kind and whether the proxy was invalid when it started; a result goes to the
   oldest attempt in flight, and only an unambiguous one (a single attempt in flight) arms the one
-  session-login retry. Ambiguity can only miss a retry, never send credentials or a signup again. An
-  abandoned captcha leaves its attempt in flight until logout (later results are then ambiguous).
-- **GUI "not confirmed":** the connect window itself still shows the connection state as the engine
-  reports it; the not-confirmed state is shown by a dialog and in the tray tooltip (and the CLI marks
-  Connection/Firewall). A connect-window badge needs a GUI change that has not been made.
+  session-login retry, also when the proxy was fixed before the result arrived. Ambiguity can only miss
+  a retry, never send credentials or a signup again; an ambiguous blocked result keeps held credentials
+  (they may be a newer attempt's) and a token result with none held is dropped. An abandoned captcha
+  leaves its attempt in flight until logout (later results are then ambiguous).
+- **The gate opens when the restore is taken, not when it is confirmed** (second review, R4): the
+  instance then holds this client's state, and disconnect and other commands must reach it; what waits
+  for confirmation is the reconnect and every "protected" claim. Holding the gate to confirmation would
+  make disconnect impossible while a restore cannot be confirmed (an unresolvable excluded program).
+- **Rules kept from a previous helper instance are "unknown"** (R3) until this instance rebuilds them:
+  only their filter ids recorded at commit can verify them. The restore rebuilds them.
+- **GUI "not confirmed":** a dialog, the connection badge (instead of ON and the protocol, while
+  connected), the tray tooltip (replaced) and the CLI (Protection line; Connection replaced while
+  connected). "Not confirmed" comes 15 s after protection stopped being confirmed, on the frontend's own
+  timer.
 - The build is unsigned dev-mode unless the user adds a signing certificate secret
   (`WINDOWS_SIGNING_PFX_BASE64`, `WINDOWS_SIGNING_PFX_PASSWORD`, letters and digits only).
 
