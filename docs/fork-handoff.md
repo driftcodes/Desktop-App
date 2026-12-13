@@ -100,6 +100,10 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
+**Phase 2.1 (2026-12-13):** helper restart recovery, invalid-proxy login and CLI disconnect are
+implemented and pushed (section 5.6a; plan revision 3 in `udp-socks-test/PHASE2.1-PLAN.md`), **not
+built**: an independent source review comes first, then a build only after "start the build".
+
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
 yet**. After five external audits (section 9, items 13-15 and the two before them), the reviewed and
 approved revision is **`a442e46`** (the docs commit after `f9cd4bc`); the reviewer's own 72-case
@@ -274,6 +278,32 @@ Earlier status (kept for history):
   (`BootSettingWrites`); the client logs a failure.
 - Standalone removal tool (`Utils::disableFirewall`) removes the main firewall first, and the DNS
   rules only if that worked.
+
+### 5.6a Helper restart inside a client's session (phase 2.1, run #29 finding 7.1)
+- Stop (`helper.cpp`): unless Windows is shutting down or no client runs (`Utils::clientPresence`:
+  `Windscribe.exe` from the helper's install directory; unreadable counts as running), every
+  protection stays for the next instance: the main firewall **with** its split-tunnel permits (no
+  all-zero connect status), the DNS baseline, the session DNS filter, the IPv6 block. The callout and
+  driver stop, the helper's own routes are deleted, OpenVPN ends.
+- Start (`applyFirewallStateAtStart`): Always On off and a client running (or unknown) → **keep for
+  client**: nothing removed, mutating commands refused (`isAllowedWhileKeeping`), presence re-checked
+  every 5 s; only a client found absent ends it (firewall off, then the session DNS filter and IPv6
+  block: "session clean-up"). No client → as before, plus that clean-up.
+- New commands (appended): `getHelperInstanceId`, `getProtectionReport` (`helper/common/protection_report.h`),
+  `restoreClientState` (the client's last commands replayed in a fixed order through their own
+  handlers; the firewall step must commit with every permit or it aborts and the kept rules stay).
+- Client: `Helper_win` records the last parameters of each restorable command (connect status always
+  without closing TCP sockets); the engine checks the report every 5 s and on reconnect
+  (`protection_report::HealthCheck`), restores at once for a new instance or a keep, after two checks
+  for missing protection in the same instance (BFE restart); rounds 0/2/5/10 s, then "not confirmed"
+  (GUI notice; the kept rules stay). A lost pipe is retried for 30 s before the old exit dialog.
+  `HelperBackend_win`: signals emitted outside its lock and connected queued; a watchdog cancels pipe
+  I/O past 5 s (probe), 60 s (restore), 120 s (others) and the handle is discarded.
+- Routes (`ip_routes.cpp`): each created route is recorded in a volatile HKLM key
+  (`...\HelperOwnedRoutes`) and adopted again after a restart if still exactly in place; a route that
+  could not be recorded is deleted again. `kAlreadyThere` routes are never recorded or deleted.
+- `executeTaskKill` fallback ends only `windscribeopenvpn.exe` from the install directory;
+  `-firewall_off` exits 1 unless every rule was removed.
 
 ### 5.7 IPv6 block (`Ipv6Firewall`, blocks IPv6 outside the tunnel while connected)
 - `scoped_permits::Ipv6BlockSync`: requested block/unblock apart from installed. A lift always goes to
