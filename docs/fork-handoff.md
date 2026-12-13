@@ -105,7 +105,9 @@ implemented and pushed (section 5.6a; plan revision 3 in `udp-socks-test/PHASE2.
 built**. The first independent review of it (seven findings, `2678cc6`) is answered by the
 corrections listed in section 9, item 16; the second (R1-R7, of `576f525`) by item 17 (5.6a,
 "Corrections after the second review"); the third (A-D, of `4fbc1fb`) by item 18 (5.6a,
-"Corrections after the third review"). **Next: another independent review** of those corrections;
+"Corrections after the third review"); the fourth (A1, A2, D of `ecb5900`; B and C passed) by
+item 19 (5.6a, "Corrections after the fourth review"). **Next: another independent review** of those
+corrections;
 no Windows build ("start the build"), PR, VPS test or Phase 3 before it.
 
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
@@ -448,6 +450,62 @@ Corrections after the third review (section 9, item 18; A-D):
   retry still once). Not on Windows yet: the off path through a real refused pipe and restore, the
   held redial through a real service restart, the reconnection time cap while held (it can end the
   session with "reconnection timeout", which stays fail-closed).
+
+Corrections after the fourth review (section 9, item 19; A1, A2, D; B and C passed and are unchanged):
+- **A1, off is confirmed from the report's own firewall fields.** The engine compared the report's
+  `firewall` (a `FirewallStatus`: 1 when off) with `Check::kAbsent` (4, the value of `firewallRules`),
+  so a real off report never matched; and it waited for the overall protection to be confirmed, which
+  an unidentifiable excluded program prevents. Now `isFirewallRemovalVerified` (protection_report.h)
+  checks, on the report of the current instance (`knownInstanceId`, keep ended): status off (read from
+  Windows: the sublayer not found), rules absent, the DNS baseline gone (`dnsBaselineRules` absent),
+  nothing pending, and the firewall command this instance last applied completely being the off this
+  client last sent (the same digest). `onFirewallOffReport` is what the engine calls at every poll and
+  restore result; the overall "not confirmed" warning stays separate. The report's wire order is one
+  list now (`protection_report_io.h`, used by the helper's writer and the client's reader), as is the
+  status-to-rules conversion (`firewallRulesCheckForStatus`).
+- **A1, no optimistic UI.** A GUI click no longer sets the firewall state (`FirewallStateHelper`); only
+  the engine does. The engine reports an off waiting for confirmation (`firewallOffPendingChanged`;
+  the firewall stays reported on meanwhile); the IPC server and windscribe-cli decide from the
+  established state and that flag (`types/firewallrequest.h`): an on request is never taken for
+  "already on" while an off waits, and is forwarded; an off already waiting is not resent. The CLI's
+  status shows "On (off requested, not confirmed yet)"; its non-blocking acknowledgement says
+  "requested", not "is on/off"; a blocking `firewall off` waits up to 30 s for the confirmation and
+  otherwise exits 1 saying the request stands. The DNS filter kept after a proxied session goes when
+  off is confirmed (the existing `firewallStateChanged(false)` handler), not before.
+- **A2, a pending off survives refreshes.** `FirewallController` records an off asked for since the last
+  on (`isFirewallOffRequested`); `isOnForRefresh()` is false then, so a location or whitelist update
+  (`firewall_policy::shouldSendFirewallOn`), leaving a connection (`leaveConnection`) and the connected
+  rules no longer resend `firewallOn` (which `Helper_win` would record over the off for the replay).
+  Actual on requests supersede it: the user's, and Automatic mode's own before/after connection.
+  Always On never asks for off, so nothing changes there. A fresh off that was not sent goes ahead of
+  the restore rounds' delays and the late-restore spacing, once per request
+  (`HealthCheck::onRemovalRequested`; a restore already scheduled is replaced by one now); a lost or
+  unreadable helper keeps its own bounded recovery.
+- **D, a captcha answer is bound to its challenge.** The token result that asks for a captcha opens a
+  challenge for the current attempt (`LoginWork::onChallengeShown`); its id goes with
+  `captchaRequired` to the GUI and, through the IPC state, to the CLI, and comes back with the answer
+  (`continueWithCaptcha(challengeId, ...)`, now queued onto the engine's thread). `answerCaptcha` sends
+  only for the challenge still open, once: not after a logout, not for an attempt that replaced it (one
+  waiting for its token included), not after a newer challenge. Token requests go one at a time
+  (`requestToken` / `onTokenResult`; wsnet's results carry no attempt and it takes one at a time): an
+  earlier attempt's result is ignored and the waiting request is sent then; a logged-in logout, whose
+  wsnet logout drops what was in flight, frees the slot. The connectivity callbacks retire only their
+  own wait; logout also clears a session login deferred until online.
+- Tested: `scopedpermits.test.cpp` (a report built as the helper builds it, written and read through the
+  shared field order: one off transition with the exclusion unresolved then resolved, the overall
+  verdict still incomplete; stale instance, no current instance, pending removal, unreadable status,
+  baseline in place, another command, superseded off, lost and cut-short replies all rejected; the
+  removal restore ahead of exhausted rounds and round delays, once), `firewallpolicy.test.cpp` (a
+  refused off through refreshes, teardown and exhausted retries, then the replay; an explicit on before
+  the replay wins; Always On unchanged; the kept DNS filter goes exactly at confirmation; the CLI and
+  IPC decisions), `proxysettings.test.cpp` (late answers after logout and with a newer login waiting
+  send nothing and keep its credentials; the current answer sends once; a newer challenge replaces the
+  old; token results one at a time; the once-only session retry). The Qt suites were also built and
+  run on Windows (MSVC, the static Qt) this time: firewallpolicy 45, proxysettings 32 and 39 (CLI).
+  Not checked: the IPC's real binary archive of the report (the test uses a tagged stream with the same
+  order contract), the GUI toggle while an off waits (it shows the firewall on; a click asks for off
+  again, and an on request while it waits comes from the CLI), and everything that needs Windows
+  running (section 10).
 
 ### 5.7 IPv6 block (`Ipv6Firewall`, blocks IPv6 outside the tunnel while connected)
 - `scoped_permits::Ipv6BlockSync`: requested block/unblock apart from installed. A lift always goes to
@@ -843,6 +901,11 @@ Roughly in order, each review's findings were verified and fixed with tests:
     automatic redials ignored the recovery state; a second restart charged the old instance and a late
     acknowledgement reopened commands; logout kept credentials and the connectivity wait. All fixed
     (5.6a, "Corrections after the third review"); the direct off stays gated (10).
+19. Phase 2.1 fourth review (of `ecb5900`; B and C passed; A1, A2 and D reproduced with the reviewer's
+    diagnostic, built here with MSVC and the static Qt): off confirmation read the wrong report field
+    and waited for unrelated protection, and the UI and CLI took requests and acknowledgements for
+    state; a background refresh could replace a pending off in the replayed request; a late captcha
+    answer could consume a newer login. All fixed (5.6a, "Corrections after the fourth review").
 
 ---
 
@@ -935,9 +998,19 @@ Proxy plan (this session):
 - **A direct firewall off is refused before the restore** (third review, A): it goes to the new
   instance only inside the restore, built for that instance and carrying the latest firewall request.
   A direct one could be a stale off, or follow a cache reset, and remove rules the new instance kept.
-  Until removal is confirmed the client reports the firewall on.
+  Until removal is confirmed the client reports the firewall on (fourth review: with "off requested,
+  not confirmed" in the CLI), and nothing but an actual on request replaces the recorded off.
+- **The GUI toggle shows what is in place** (fourth review, A1): while an off waits it shows on, and a
+  click asks for off again (re-triggering the immediate restore, once per click). It has no separate
+  "pending" look; the CLI's status has. A user who wants the firewall kept on while an off waits uses
+  the CLI's `firewall on` (forwarded, never "already on") or turns it on once the off is confirmed.
 - **Automatic attempts wait for the recovery; a user's connect does not** (third review, B). While
-  held, the reconnection time cap still runs and may end the session (fail-closed).
+  held, the reconnection time cap still runs and may end the session (fail-closed). That cap is one
+  hour (ConnectionManager); the lost-helper grace is 30 s (protection_report.h): test them apart on
+  Windows (fourth review).
+- **A captcha answer names its challenge** (fourth review, D): the GUI, the IPC state and the CLI's
+  login command carry the challenge id (both IPC messages gained a field: the CLI and the app must be
+  the same build, as before for `helperProtectionState_`).
 - **Rules kept from a previous helper instance are "unknown"** (R3) until this instance rebuilds them:
   only their filter ids recorded at commit can verify them. The restore rebuilds them.
 - **GUI "not confirmed":** a dialog, the connection badge (instead of ON and the protocol, while
