@@ -854,7 +854,8 @@ public:
         kNone,            // nothing now (keep what is installed)
         kTurnOff,         // remove the main firewall, then report it with onTurnedOff()
         kAdoptBaseline,   // the firewall kept from before: keep (or build) its DNS baseline
-        kRemoveBaseline   // the main firewall is off: the DNS baseline goes too
+        kRemoveBaseline,  // the main firewall is off: the DNS baseline goes too (then any session clean-up due)
+        kRetryBaselineRemoval  // a baseline removal that failed, again (nothing else); onBaselineRemoved()
     };
 
     // Service start (and its retries): the Always On setting and the firewall's state, each of which
@@ -898,10 +899,16 @@ public:
         isAbsenceTurnOff_ = false;
         return Action::kRemoveBaseline;
     }
-    // The client's firewallOn: it rebuilds everything.
+    // Review round 5, 2: the result of removing the DNS baseline (both its sublayers, the current and the
+    // first version's) after a kRemoveBaseline or kRetryBaselineRemoval. Until it is removed, the work is
+    // pending (no removal is reported done, isPending()) and retry() removes it again.
+    void onBaselineRemoved(bool isRemoved) { isBaselineRemovalPending_ = !isRemoved; }
+    bool isBaselineRemovalPending() const { return isBaselineRemovalPending_; }
+    // The client's firewallOn: it rebuilds everything (the baseline included).
     // A clean-up decided without a client is superseded: the new client owns what is installed.
     void onFirewallOn()
     {
+        isBaselineRemovalPending_ = false;
         isDecisionPending_ = false;
         isTurnOffPending_ = false;
         isAbsenceTurnOff_ = false;
@@ -942,6 +949,7 @@ public:
                     isTurnOffPending_ = false;
                     isAbsenceTurnOff_ = false;
                     isSessionCleanupDue_ = false;
+                    isBaselineRemovalPending_ = false;  // the firewall stays, and its baseline with it
                     isKeepingForClient_ = presence == ClientPresence::kPresent && setting != BootSetting::kEnabled;
                     return Action::kAdoptBaseline;
                 }
@@ -961,16 +969,17 @@ public:
             // The firewall is off; its baseline removal and the session clean-up after it, again,
             // revalidated like the removal: a client back, or Always On enabled since, supersedes it
             // (what is installed stays); not known either way: nothing now.
+            // A baseline removal that failed is retried in any case (the main firewall is off already).
             if (setting == BootSetting::kEnabled || presence == ClientPresence::kPresent) {
                 isSessionCleanupDue_ = false;
-                return Action::kNone;
+                return baselineRetry();
             }
             if (setting != BootSetting::kDisabled || presence != ClientPresence::kAbsent) {
-                return Action::kNone;
+                return baselineRetry();
             }
             return Action::kRemoveBaseline;
         }
-        return Action::kNone;
+        return baselineRetry();
     }
     // While keeping for a client: the presence and the Always On setting read now, under the same lock
     // (effectiveBootSetting: a write still pending counts as unreadable). Present or unknown keeps.
@@ -1004,9 +1013,14 @@ public:
             isSessionCleanupDue_ = false;
         }
     }
-    bool isPending() const { return isTurnOffPending_ || isDecisionPending_ || isSessionCleanupDue_; }
+    bool isPending() const
+    {
+        return isTurnOffPending_ || isDecisionPending_ || isSessionCleanupDue_ || isBaselineRemovalPending_;
+    }
 
 private:
+    Action baselineRetry() const { return isBaselineRemovalPending_ ? Action::kRetryBaselineRemoval : Action::kNone; }
+
     // fromAbsence: decided by the helper (no client), not asked for by one; see retry().
     Action turnOff(bool fromAbsence)
     {
@@ -1022,6 +1036,7 @@ private:
         isDecisionPending_ = status == FirewallStatus::kUnknown;
         switch (status) {
         case FirewallStatus::kOn:
+            isBaselineRemovalPending_ = false;  // the firewall in place keeps (or rebuilds) its baseline
             return Action::kAdoptBaseline;
         case FirewallStatus::kOff:
             return Action::kRemoveBaseline;
@@ -1035,6 +1050,40 @@ private:
     bool isAbsenceTurnOff_ = false;
     bool isKeepingForClient_ = false;
     bool isSessionCleanupDue_ = false;
+    bool isBaselineRemovalPending_ = false;
+};
+
+// Review round 5, 2: the client's firewallOff whose removal (the main firewall, then the DNS baseline)
+// did not complete at once. It is recorded as applied (the report's applied digest) when a retry
+// completes the removal, once; a firewallOn supersedes it. Before, an off that failed was never
+// recorded however its retry ended, and one whose baseline removal failed was recorded at once.
+class PendingOffRecord
+{
+public:
+    // The firewallOff's answer: isOff is that nothing of the removal is pending.
+    void onOffAnswered(const std::string &pars, bool isOff)
+    {
+        if (isOff) {
+            pars_.reset();
+        } else {
+            pars_ = pars;
+        }
+    }
+    void onFirewallOn() { pars_.reset(); }
+    // After a retry: the parameters to record as applied now, once the removal is no longer pending.
+    std::optional<std::string> takeCompleted(bool isRemovalPending)
+    {
+        if (!pars_ || isRemovalPending) {
+            return std::nullopt;
+        }
+        std::optional<std::string> done = std::move(pars_);
+        pars_.reset();
+        return done;
+    }
+    bool isWaiting() const { return pars_.has_value(); }
+
+private:
+    std::optional<std::string> pars_;
 };
 
 // Commands the helper takes while it keeps a client's protection after a restart: the client must

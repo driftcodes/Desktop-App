@@ -350,6 +350,16 @@ std::optional<FirewallOnRequest> g_lanHeldRequest;
 // The startup decision while the firewall's state could not be read, and a removal of the main
 // firewall that failed; retried by retryPendingFirewallWork().
 scoped_permits::PendingFirewallWork g_pendingFirewallWork;
+// Review round 5, 2: an off whose removal is still being retried (scoped_permits::PendingOffRecord).
+scoped_permits::PendingOffRecord g_pendingOff;
+// With g_firewallOnMutex held, after a retry.
+void publishCompletedOff()
+{
+    if (const auto pars = g_pendingOff.takeCompleted(g_pendingFirewallWork.isPending())) {
+        recordApplied(protection_report::kStepFirewall, HelperCommand::firewallOff, *pars, true);
+        spdlog::info("firewallOff: the removal completed on retry");
+    }
+}
 // The client's Always On setting, until written to the registry.
 scoped_permits::BootSettingWrites g_bootSettingWrites;
 // Service start without a DNS baseline: the firewall kept from before must lose its LAN permit until
@@ -414,8 +424,16 @@ void runFirewallAction(scoped_permits::PendingFirewallWork::Action action)
         }
         action = g_pendingFirewallWork.onTurnedOff(isOff);
     }
+    if (action == Action::kRemoveBaseline || action == Action::kRetryBaselineRemoval) {
+        // Review round 5, 2: both baseline sublayers must go; until they do the removal is pending
+        // (the off is not reported done, nor recorded as applied) and retried.
+        const bool isBaselineRemoved = DnsFirewall::instance().setBaselineEnabled(false);
+        if (!isBaselineRemoved) {
+            spdlog::error("The DNS baseline could not be removed completely; the firewall off stays pending, retrying");
+        }
+        g_pendingFirewallWork.onBaselineRemoved(isBaselineRemoved);
+    }
     if (action == Action::kRemoveBaseline) {
-        DnsFirewall::instance().setBaselineEnabled(false);
         // No client owns the session's rules any more (a keep that ended without a client, or a
         // start without one): the session DNS filter and the IPv6 block go after the firewall.
         if (g_pendingFirewallWork.isSessionCleanupDue()) {
@@ -586,7 +604,10 @@ void initHelperInstanceId()
     GUID guid;
     if (::CoCreateGuid(&guid) == S_OK) {
         const std::wstring id = Utils::guidToStr(guid);
-        g_helperInstanceId.assign(id.begin(), id.end());
+        g_helperInstanceId.clear();
+        for (const wchar_t c : id) {
+            g_helperInstanceId.push_back(static_cast<char>(c));  // a GUID string is ASCII
+        }
     } else {
         // Still unique enough to tell two instances apart.
         g_helperInstanceId = std::to_string(::GetCurrentProcessId()) + "-" + std::to_string(::GetTickCount64());
@@ -610,6 +631,7 @@ void retryPendingFirewallWork()
         ? Utils::clientPresence() : scoped_permits::ClientPresence::kUnknown;
     const bool wasKeeping = g_pendingFirewallWork.isKeepingForClient();
     runFirewallAction(g_pendingFirewallWork.retry(setting, FirewallFilter::instance().firewallStatus(), presence));
+    publishCompletedOff();
     updateSplitSyncHold();
     if (!wasKeeping && g_pendingFirewallWork.isKeepingForClient()) {
         startClientKeepWatcher();
@@ -683,6 +705,7 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     registerBaselineReadyCallback();
     g_isStartupLanHoldPending = false;
     g_pendingFirewallWork.onFirewallOn();
+    g_pendingOff.onFirewallOn();  // superseded
     updateSplitSyncHold();
     DnsFirewall::instance().clearPendingLanHold();  // this request rebuilds the firewall
     bool prevStatus = FirewallFilter::instance().currentStatus();
@@ -739,6 +762,7 @@ std::string firewallOff(const std::string &pars)
     updateSplitSyncHold();
     const bool isOff = !g_pendingFirewallWork.isPending();
     recordApplied(protection_report::kStepFirewall, HelperCommand::firewallOff, pars, isOff);
+    g_pendingOff.onOffAnswered(pars, isOff);  // if not off: recorded when a retry completes it
     if (prevStatus != scoped_permits::FirewallStatus::kOff) {
         SplitTunneling::instance().updateState();
     }

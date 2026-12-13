@@ -415,7 +415,25 @@ protection_report::Check DnsFirewall::verifyBaseline()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     if (!isBaselineEnabled_) {
-        return protection_report::Check::kAbsent;
+        // Review round 5, 2: turned off is not removed. Absent only when no removal failed since (the
+        // monitor's retry clears isBaselineDirty_) and both sublayers, the current and the first
+        // version's, read back from Windows as gone.
+        if (isBaselineDirty_) {
+            return protection_report::removedRuleSetCheck(true, true, false);
+        }
+        HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
+        bool isReadable = true;
+        bool areGone = true;
+        for (const GUID *subLayer : {&baselineSubLayerGUID_, &legacyBaselineSubLayerGUID_}) {
+            bool isGone = false;
+            if (!Utils::isSublayerGone(hEngine, *subLayer, isGone)) {
+                isReadable = false;
+            } else if (!isGone) {
+                areGone = false;
+            }
+        }
+        fwmpWrapper_.unlock();
+        return protection_report::removedRuleSetCheck(false, isReadable, areGone);
     }
     bool isV4Found = false;
     bool isV6Found = false;

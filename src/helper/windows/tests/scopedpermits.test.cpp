@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <map>
 #include <set>
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -916,6 +917,11 @@ struct FakeHelperFirewallState {
     // The session's DNS filter and IPv6 block (no client owns them after a start without one).
     bool isSessionRulesIn = true;
     int failNextSessionCleanups = 0;
+    // Review round 5, 2: the baseline's two sublayers, each of whose removal may fail.
+    bool isLegacyBaselineIn = false;
+    int failNextLegacyRemovals = 0;
+    int failNextCurrentRemovals = 0;
+    int baselineRemovals = 0;
 
     scoped_permits::FirewallStatus readStatus()
     {
@@ -941,8 +947,18 @@ struct FakeHelperFirewallState {
             }
             action = work.onTurnedOff(isOff);
         }
+        if (action == Action::kRemoveBaseline || action == Action::kRetryBaselineRemoval) {
+            // As runFirewallAction: both baseline sublayers (the current and the first version's) must go.
+            ++baselineRemovals;
+            const bool isLegacyRemoved = failNextLegacyRemovals == 0;
+            const bool isCurrentRemoved = failNextCurrentRemovals == 0;
+            failNextLegacyRemovals = std::max(0, failNextLegacyRemovals - 1);
+            failNextCurrentRemovals = std::max(0, failNextCurrentRemovals - 1);
+            isLegacyBaselineIn = isLegacyBaselineIn && !isLegacyRemoved;
+            isBaselineIn = isBaselineIn && !isCurrentRemoved;
+            work.onBaselineRemoved(scoped_permits::isBaselineRemovalComplete(isLegacyRemoved, isCurrentRemoved));
+        }
         if (action == Action::kRemoveBaseline) {
-            isBaselineIn = false;
             // As runFirewallAction: the session clean-up after the firewall and the baseline.
             if (work.isSessionCleanupDue()) {
                 const bool isDone = failNextSessionCleanups == 0;
@@ -3088,6 +3104,140 @@ void testFreshRemovalRestoresAheadOfBackoff()
     VERIFY(lost.isRemovalDue());
 }
 
+// Review round 5, 2: the helper's firewallOff, its periodic retry and its report, as process_command
+// runs them (runFirewallAction, firewallOff's answer and recorded digest, retryPendingFirewallWork
+// with publishCompletedOff, protectionReport), with each baseline sublayer's removal able to fail.
+using protection_report::Check;
+using protection_report::Wanted;
+constexpr int kOnCmd = 10;   // command ids for the digests (their values do not matter here)
+constexpr int kOffCmd = 11;
+struct OffService {
+    FakeHelperFirewallState fw;
+    scoped_permits::PendingOffRecord pendingOff;
+    std::vector<uint64_t> applied = std::vector<uint64_t>(protection_report::kStepCount, 0);
+    std::string offPars = "off-pars";
+    std::string onPars = "on-pars";
+
+    uint64_t offDigest() const { return protection_report::stepDigest(kOffCmd, offPars); }
+    bool clientOff()  // firewallOff's answer
+    {
+        fw.clientOff();
+        const bool isOff = !fw.work.isPending();
+        applied[protection_report::kStepFirewall] = isOff ? offDigest() : 0;
+        pendingOff.onOffAnswered(offPars, isOff);
+        return isOff;
+    }
+    void clientOn()
+    {
+        fw.clientOn();
+        pendingOff.onFirewallOn();
+        applied[protection_report::kStepFirewall] = protection_report::stepDigest(kOnCmd, onPars);
+    }
+    void retry()  // retryPendingFirewallWork
+    {
+        fw.retry();
+        if (const auto pars = pendingOff.takeCompleted(fw.work.isPending())) {
+            applied[protection_report::kStepFirewall] = protection_report::stepDigest(kOffCmd, *pars);
+        }
+    }
+    ProtectionReport report() const
+    {
+        ProtectionReport r;
+        r.instanceId = "B";
+        r.firewall = fw.isFirewallOn ? 0 : protection_report::kFirewallStatusOff;
+        r.firewallRules = int(protection_report::firewallRulesCheckForStatus(r.firewall, [] { return Check::kVerified; }));
+        r.isFirewallWorkPending = fw.work.isPending();
+        r.isDnsBaselineInPlace = false;  // disabled
+        r.dnsBaselineRules = int(protection_report::removedRuleSetCheck(fw.work.isBaselineRemovalPending(), true,
+                                                                        !fw.isBaselineIn && !fw.isLegacyBaselineIn));
+        r.appliedDigests = applied;
+        return r;
+    }
+    Wanted wantedOff() const
+    {
+        Wanted w;
+        w.digests.assign(protection_report::kStepCount, 0);
+        w.digests[protection_report::kStepFirewall] = offDigest();
+        return w;
+    }
+};
+
+void testFailedBaselineRemovalKeepsOffPending()
+{
+    using protection_report::isFirewallRemovalVerified;
+    // Before: the main firewall's removal committed, the baseline's failed, and the off answered done
+    // with the baseline shown absent and the removal verified.
+    for (int failing : {0, 1}) {  // the first version's sublayer, then the current one
+        OffService s;
+        s.fw.isFirewallOn = true;
+        s.fw.isBaselineIn = true;
+        s.fw.isLegacyBaselineIn = true;
+        (failing == 0 ? s.fw.failNextLegacyRemovals : s.fw.failNextCurrentRemovals) = 2;
+        VERIFY(!s.clientOff());                                      // the immediate answer: not off
+        VERIFY(!s.fw.isFirewallOn);                                  // the main firewall is gone
+        ProtectionReport r = s.report();
+        VERIFY(r.isFirewallWorkPending);                             // pending status
+        VERIFY(r.dnsBaselineRules == int(Check::kNotRemoved));       // not shown absent
+        VERIFY(r.appliedDigests[protection_report::kStepFirewall] == 0);  // not recorded as applied
+        VERIFY(!isFirewallRemovalVerified("B", true, r, s.wantedOff()));
+        s.retry();                                                   // fails again
+        VERIFY(s.fw.work.isPending() && !isFirewallRemovalVerified("B", true, s.report(), s.wantedOff()));
+        s.retry();                                                   // succeeds
+        VERIFY(!s.fw.isBaselineIn && !s.fw.isLegacyBaselineIn);
+        r = s.report();
+        VERIFY(!r.isFirewallWorkPending && r.dnsBaselineRules == int(Check::kAbsent));
+        VERIFY(r.appliedDigests[protection_report::kStepFirewall] == s.offDigest());  // published
+        VERIFY(isFirewallRemovalVerified("B", true, r, s.wantedOff()));
+        const int removals = s.fw.baselineRemovals;
+        s.applied[protection_report::kStepFirewall] = 7;             // published once: not again
+        s.retry();
+        VERIFY(s.fw.baselineRemovals == removals && s.applied[protection_report::kStepFirewall] == 7);
+    }
+    // A superseding on: the retry stops, and no late completion records the old off.
+    OffService s;
+    s.fw.isLegacyBaselineIn = true;
+    s.fw.failNextCurrentRemovals = 5;
+    VERIFY(!s.clientOff());
+    s.clientOn();
+    VERIFY(!s.fw.work.isPending());
+    const int removals = s.fw.baselineRemovals;
+    s.retry();
+    VERIFY(s.fw.baselineRemovals == removals);
+    VERIFY(s.applied[protection_report::kStepFirewall] == protection_report::stepDigest(kOnCmd, s.onPars));
+    VERIFY(!s.pendingOff.isWaiting());
+    // A removal that completes at once is answered off and recorded at once, as before.
+    OffService ok;
+    VERIFY(ok.clientOff() && isFirewallRemovalVerified("B", true, ok.report(), ok.wantedOff()));
+    // A removal of the main firewall that failed and is completed by a retry is recorded then (before,
+    // it never was).
+    OffService late;
+    late.fw.failNextOffs = 1;
+    VERIFY(!late.clientOff() && late.fw.isFirewallOn);
+    late.retry();
+    VERIFY(!late.fw.isFirewallOn && isFirewallRemovalVerified("B", true, late.report(), late.wantedOff()));
+}
+
+void testRemovedBaselineIsReadBack()
+{
+    using protection_report::removedRuleSetCheck;
+    VERIFY(removedRuleSetCheck(true, true, true) == Check::kNotRemoved);    // a failed removal, even if read gone
+    VERIFY(removedRuleSetCheck(false, false, true) == Check::kUnreadable);  // not known
+    VERIFY(removedRuleSetCheck(false, true, false) == Check::kNotRemoved);  // a sublayer still there
+    VERIFY(removedRuleSetCheck(false, true, true) == Check::kAbsent);
+    // The client's check: anything but absent is not a verified removal.
+    ProtectionReport r;
+    r.instanceId = "B"; r.firewall = protection_report::kFirewallStatusOff; r.firewallRules = int(Check::kAbsent);
+    r.isFirewallWorkPending = false; r.isDnsBaselineInPlace = false;
+    Wanted w; w.digests.assign(protection_report::kStepCount, 0); w.digests[protection_report::kStepFirewall] = 9;
+    r.appliedDigests = w.digests;
+    for (Check c : {Check::kNotRemoved, Check::kUnreadable, Check::kMissing}) {
+        r.dnsBaselineRules = int(c);
+        VERIFY(!protection_report::isFirewallRemovalVerified("B", true, r, w));
+    }
+    r.dnsBaselineRules = int(Check::kAbsent);
+    VERIFY(protection_report::isFirewallRemovalVerified("B", true, r, w));
+}
+
 int main()
 {
     testWindscribeOnlyPermitsNeedKnownPrograms();
@@ -3174,6 +3324,8 @@ int main()
     testSecondRestartRetargetsTheNewInstance();
     testFreshOffReportConfirmsRemovalOnce();
     testFreshRemovalRestoresAheadOfBackoff();
+    testFailedBaselineRemovalKeepsOffPending();
+    testRemovedBaselineIsReadBack();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

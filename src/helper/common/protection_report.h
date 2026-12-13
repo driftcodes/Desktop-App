@@ -46,8 +46,23 @@ enum class Check {
     kMissing = 1,    // (partly) gone
     kUnreadable = 2, // could not be read: not known to be in place
     kUnknownSet = 3, // kept from a previous instance: this one has no record of it (or no report field)
-    kAbsent = 4      // not installed, and not expected to be
+    kAbsent = 4,     // not installed, and not expected to be
+    kNotRemoved = 5  // no longer expected, but its removal has not completed (still installed, or not known)
 };
+
+// Review round 5, 2: a rule set that was turned off (the DNS baseline after the main firewall went),
+// checked against Windows rather than taken from the intent: absent only when its removal committed
+// and every sublayer it may have used (the current and the first version's) reads back as gone.
+inline Check removedRuleSetCheck(bool isRemovalPending, bool isReadable, bool areSublayersGone)
+{
+    if (isRemovalPending) {
+        return Check::kNotRemoved;
+    }
+    if (!isReadable) {
+        return Check::kUnreadable;
+    }
+    return areSublayersGone ? Check::kAbsent : Check::kNotRemoved;
+}
 
 // A count of the block filters a sublayer holds can show a set is gone (none left) but never that it
 // is whole: one surviving inbound block says nothing about the outbound one, nor one target about the
@@ -617,6 +632,75 @@ inline bool onFirewallOffReport(FirewallOffConfirmation &confirmation, const std
                                 bool hasReport, const ProtectionReport &r, const Wanted &w)
 {
     return confirmation.onReport(isFirewallRemovalVerified(currentInstanceId, hasReport, r, w), !w.isFirewallOn);
+}
+
+// Review round 5, 1: an on request (the user's, or Automatic mode's) that the helper did not confirm as
+// applied completely: its answer was false (absent, partly installed, the DNS baseline or a permit
+// missing) or lost (an empty reply). The firewall is then neither claimed on nor guessed off: the app
+// keeps what it last established and shows the on as requested, not confirmed; a later firewall update
+// that applies completely, or a report that verifies it, confirms it (once); an off request supersedes it.
+class FirewallOnConfirmation
+{
+public:
+    // true: claim "on" now.
+    bool onRequested(bool isApplied)
+    {
+        isAwaiting_ = !isApplied;
+        return isApplied;
+    }
+    // A later update of the firewall (a resend, a refresh) that the helper applied completely, or a
+    // report while waiting (isOnVerified from isFirewallOnVerified). true: claim "on" now (once).
+    bool onConfirmation(bool isOnVerified, bool isOnWanted)
+    {
+        if (!isAwaiting_) {
+            return false;
+        }
+        if (!isOnWanted) {
+            isAwaiting_ = false;  // turned off meanwhile: superseded
+            return false;
+        }
+        if (!isOnVerified) {
+            return false;  // checked again
+        }
+        isAwaiting_ = false;
+        return true;
+    }
+    void onFirewallOffRequested() { isAwaiting_ = false; }
+    bool isAwaiting() const { return isAwaiting_; }
+
+private:
+    bool isAwaiting_ = false;
+};
+
+// Review round 5, 1: the current helper instance has the firewall this client last asked for in place,
+// completely: its status on (read from Windows) with every recorded filter installed, the DNS baseline
+// in place and verified, nothing pending (no LAN permit held for the baseline, no removal), the keep
+// ended, and the firewall command it last applied completely being this client's last firewallOn. The
+// split tunneling exclusions are not part of it: the overall protection verdict keeps its own warning.
+inline bool isFirewallOnVerified(const std::string &currentInstanceId, bool hasReport, const ProtectionReport &r,
+                                 const Wanted &w)
+{
+    if (!hasReport || currentInstanceId.empty() || r.instanceId != currentInstanceId || r.isKeepingForClient) {
+        return false;
+    }
+    if (!w.isFirewallOn || r.firewall != 0 || r.firewallRules != static_cast<int>(Check::kVerified) ||
+        r.isFirewallWorkPending) {
+        return false;
+    }
+    if (!r.isDnsBaselineInPlace || r.dnsBaselineRules != static_cast<int>(Check::kVerified)) {
+        return false;
+    }
+    const size_t step = static_cast<size_t>(kStepFirewall);
+    if (w.digests.size() <= step || w.digests[step] == 0) {
+        return false;
+    }
+    return r.appliedDigests.size() > step && r.appliedDigests[step] == w.digests[step];
+}
+
+inline bool onFirewallOnReport(FirewallOnConfirmation &confirmation, const std::string &currentInstanceId,
+                               bool hasReport, const ProtectionReport &r, const Wanted &w)
+{
+    return confirmation.onConfirmation(isFirewallOnVerified(currentInstanceId, hasReport, r, w), w.isFirewallOn);
 }
 
 // Review round 3, C: a restore's answer from another instance than the one it was built for (that one
