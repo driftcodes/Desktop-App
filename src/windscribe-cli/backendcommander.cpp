@@ -1,4 +1,5 @@
 #include "backendcommander.h"
+#include "clidisconnectgate.h"
 
 #include <QProcess>
 #include <QTimer>
@@ -176,11 +177,9 @@ void BackendCommander::sendCommand(IPC::CliCommands::State *state)
         connection_->sendCommand(cmd);
     }
     else if (cliArgs_.cliCommand() == CLI_COMMAND_DISCONNECT) {
-        if (state->loginState_ != LOGIN_STATE_LOGGED_IN) {
-            emit finished(1, notLoggedInString());
-            return;
-        }
-        if (state->connectState_.connectState == CONNECT_STATE_DISCONNECTED) {
+        if (cli_disconnect::decide(state->loginState_ == LOGIN_STATE_LOGGED_IN,
+                                   state->connectState_.connectState == CONNECT_STATE_DISCONNECTED) ==
+            cli_disconnect::Action::kAlreadyDisconnected) {
             emit finished(0, QString("Already disconnected"));
             return;
         }

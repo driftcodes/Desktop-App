@@ -9,6 +9,7 @@
 #include "types/proxysettings.h"
 #include "utils/hardcodedsettings.h"
 #include "../../../../../helper/common/dns_filter_ownership.h"
+#include "../../../../../windscribe-cli/clidisconnectgate.h"
 
 namespace {
 
@@ -1534,4 +1535,13 @@ void TestFirewallPolicy::testSocksProxyExceptions()
     QVERIFY(ips.contains("192.168.1.20"));
     QVERIFY(!ips.contains("104.20.0.1"));
     QVERIFY(exceptions.getIPAddressesForFirewallForConnectedState().contains("192.168.1.20"));
+}
+
+void TestFirewallPolicy::testCliDisconnectIgnoresLoginState()
+{
+    // Before: refused with "not logged in" while a connection was up (run #29, invalid proxy).
+    QVERIFY(cli_disconnect::decide(false, false) == cli_disconnect::Action::kSendDisconnect);
+    QVERIFY(cli_disconnect::decide(true, false) == cli_disconnect::Action::kSendDisconnect);
+    QVERIFY(cli_disconnect::decide(false, true) == cli_disconnect::Action::kAlreadyDisconnected);
+    QVERIFY(cli_disconnect::decide(true, true) == cli_disconnect::Action::kAlreadyDisconnected);
 }

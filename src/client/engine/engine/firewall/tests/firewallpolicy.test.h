@@ -45,4 +45,6 @@ private slots:
     void testMissingVlessRouteIsNotConfirmed();
     void testInvalidProxyKeepsProxiedExceptions();
     void testSocksProxyExceptions();
+    // Phase 2.1
+    void testCliDisconnectIgnoresLoginState();
 };
