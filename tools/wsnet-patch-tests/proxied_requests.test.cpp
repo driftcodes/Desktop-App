@@ -350,11 +350,21 @@ public:
     // Never destroyed, so a test's late curl callbacks cannot reach a dead harness. (The hang in
     // upstream ~CurlNetworkManager that first required this is fixed by the patch; see
     // HttpManagerStartAndStopNeverHangs.)
-    static Harness &create() { return *new Harness(); }
+    //
+    // Test hooks are plain std::function members read by curl's worker, which init() starts and which
+    // then iterates even when idle. Install them in beforeInit (before that thread exists), never later,
+    // and let them act only once armed through synchronized state (Rendezvous). Since the harness
+    // outlives the test body, a hook must not capture the test's locals by reference.
+    static Harness &create(const std::function<void(HttpNetworkManager_impl &)> &beforeInit = nullptr)
+    {
+        return *new Harness(beforeInit);
+    }
 
 private:
-    Harness() : impl_(io_, &resolver_)
+    explicit Harness(const std::function<void(HttpNetworkManager_impl &)> &beforeInit) : impl_(io_, &resolver_)
     {
+        if (beforeInit)
+            beforeInit(impl_);
         EXPECT_TRUE(impl_.init());
     }
 
@@ -835,11 +845,13 @@ TEST_F(ProxiedRequests, NoDirectConnectionStepAfterTheCancelIsAcknowledged)
     // acknowledged), curl must not create a socket for the direct request.
     FakeServer direct(FakeServer::Kind::kHold);
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
-    Harness &h = Harness::create();
+    auto windowPtr = std::make_shared<Rendezvous>();   // shared: the hook outlives this test body
+    Rendezvous &window = *windowPtr;
+    Harness &h = Harness::create([windowPtr](HttpNetworkManager_impl &impl) {
+        impl.curlNetworkManagerForTests().testHookBeforePerform_ = [windowPtr] { windowPtr->arrive(500ms); };
+    });
     SocketLog sockets;
     h.impl().setWhitelistSocketsCallback(sockets.callback());
-    Rendezvous window;
-    h.impl().curlNetworkManagerForTests().testHookBeforePerform_ = [&] { window.arrive(500ms); };
     {
         std::lock_guard<std::mutex> lock(window.mutex);
         window.armed = true;
@@ -866,11 +878,13 @@ TEST_F(ProxiedRequests, DirectRequestCancelledBeforeItsFirstStepNeverConnects)
     // opens a socket.
     FakeServer direct(FakeServer::Kind::kHold);
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
-    Harness &h = Harness::create();
+    auto startPtr = std::make_shared<Rendezvous>();   // shared: the hook outlives this test body
+    Rendezvous &start = *startPtr;
+    Harness &h = Harness::create([startPtr](HttpNetworkManager_impl &impl) {
+        impl.curlNetworkManagerForTests().testHookIterationStart_ = [startPtr] { startPtr->arrive(3000ms); };
+    });
     SocketLog sockets;
     h.impl().setWhitelistSocketsCallback(sockets.callback());
-    Rendezvous start;
-    h.impl().curlNetworkManagerForTests().testHookIterationStart_ = [&] { start.arrive(3000ms); };
     {
         std::lock_guard<std::mutex> lock(start.mutex);
         start.armed = true;
@@ -1083,6 +1097,9 @@ struct RealDnsRig {
     wsnet::DnsResolver_cares resolver;
     std::unique_ptr<HttpNetworkManager_impl> impl;
     std::uint64_t nextId = 1;
+    // Installs curl test hooks before curl's worker starts (see Harness::create). Resolver hooks are set
+    // on `resolver` before init(), which starts the resolver's worker.
+    std::function<void(HttpNetworkManager_impl &)> beforeCurlInit;
 
     bool init(const std::string &dnsServer)
     {
@@ -1090,6 +1107,8 @@ struct RealDnsRig {
             return false;
         resolver.setDnsServers({dnsServer});
         impl = std::make_unique<HttpNetworkManager_impl>(io, &resolver);
+        if (beforeCurlInit)
+            beforeCurlInit(*impl);
         return impl->init();
     }
 
@@ -1182,12 +1201,14 @@ std::shared_ptr<FakeRequest> apiRequest(const std::string &host, std::uint16_t p
 // while none is outstanding (upstream), so the second can end up queued behind the first; then the
 // setup starts over. Returns null if that keeps happening.
 std::unique_ptr<RealDnsRig> rigWithTwoApiLookups(FakeDnsServer &dns, std::uint16_t port, std::shared_ptr<Result> &ra,
-                                                 std::shared_ptr<Result> &rb, std::function<void()> onAFinished = nullptr)
+                                                 std::shared_ptr<Result> &rb, std::function<void()> onAFinished = nullptr,
+                                                 std::function<void(HttpNetworkManager_impl &)> beforeCurlInit = nullptr)
 {
     for (int attempt = 0; attempt < 10; ++attempt) {
         const int a0 = dns.queriesFor(kApiA);
         const int b0 = dns.queriesFor(kApiB);
         auto rig = std::make_unique<RealDnsRig>();
+        rig->beforeCurlInit = beforeCurlInit;
         if (!rig->init(dns.address()))
             return nullptr;
         ra = rig->start(apiRequest(kApiA, port), onAFinished);
@@ -1226,7 +1247,10 @@ TEST_F(ProxyTransitionDns, ResolverRestartBetweenRequestsDoesNotResendTheOtherAp
     FakeServer hold(FakeServer::Kind::kHold);
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
     std::shared_ptr<Result> ra, rb;
-    auto rigPtr = rigWithTwoApiLookups(oldDns_, direct.port(), ra, rb);
+    auto pause = std::make_shared<Rendezvous>();   // installed before curl's worker starts, armed below
+    auto rigPtr = rigWithTwoApiLookups(oldDns_, direct.port(), ra, rb, nullptr, [pause](HttpNetworkManager_impl &impl) {
+        impl.curlNetworkManagerForTests().testHookBeforePerform_ = [pause] { pause->arrive(3000ms); };
+    });
     ASSERT_TRUE(rigPtr);
     RealDnsRig &rig = *rigPtr;
     const int oldB = oldDns_.queriesFor(kApiB);
@@ -1243,8 +1267,6 @@ TEST_F(ProxyTransitionDns, ResolverRestartBetweenRequestsDoesNotResendTheOtherAp
     auto held = std::make_shared<FakeRequest>("held.example.test", hold.port(), "http");
     held->setOverrideIp("127.0.0.1");
     rig.start(held);
-    auto pause = std::make_shared<Rendezvous>();
-    rig.impl->curlNetworkManagerForTests().testHookBeforePerform_ = [pause] { pause->arrive(3000ms); };
     {
         std::lock_guard<std::mutex> lock(pause->mutex);
         pause->armed = true;
@@ -1315,11 +1337,16 @@ TEST_F(ProxyTransitionDns, QueuedApiLookupsAreNotSubmittedToTheNewServer)
     FakeServer hold(FakeServer::Kind::kHold);
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
     RealDnsRig rig;
+    // hooks installed before the workers start (rig.init), armed below
+    auto dnsPause = std::make_shared<Rendezvous>();
+    rig.resolver.testHookAfterPoll_ = [dnsPause] { dnsPause->arrive(5000ms); };
+    auto curlPause = std::make_shared<Rendezvous>();
+    rig.beforeCurlInit = [curlPause](HttpNetworkManager_impl &impl) {
+        impl.curlNetworkManagerForTests().testHookBeforePerform_ = [curlPause] { curlPause->arrive(5000ms); };
+    };
     ASSERT_TRUE(rig.init(oldAnswering.address()));
 
     // hold the resolver's worker after its first poll for the other lookup, before it processes the answer
-    auto dnsPause = std::make_shared<Rendezvous>();
-    rig.resolver.testHookAfterPoll_ = [dnsPause] { dnsPause->arrive(5000ms); };
     {
         std::lock_guard<std::mutex> lock(dnsPause->mutex);
         dnsPause->armed = true;
@@ -1336,8 +1363,6 @@ TEST_F(ProxyTransitionDns, QueuedApiLookupsAreNotSubmittedToTheNewServer)
     auto held = std::make_shared<FakeRequest>("held.example.test", hold.port(), "http");
     held->setOverrideIp("127.0.0.1");
     rig.start(held);
-    auto curlPause = std::make_shared<Rendezvous>();
-    rig.impl->curlNetworkManagerForTests().testHookBeforePerform_ = [curlPause] { curlPause->arrive(5000ms); };
     {
         std::lock_guard<std::mutex> lock(curlPause->mutex);
         curlPause->armed = true;
@@ -1799,12 +1824,13 @@ TEST_F(ProxiedRequests, EngineProxyWaitsForAHandoffToCurlUnderWay)
     FakeServer direct(FakeServer::Kind::kDirect);
     FakeServer hold(FakeServer::Kind::kHold);
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
-    Harness &h = Harness::create();
+    auto pause = std::make_shared<Rendezvous>();
+    Harness &h = Harness::create([pause](HttpNetworkManager_impl &impl) {
+        impl.curlNetworkManagerForTests().testHookBeforePerform_ = [pause] { pause->arrive(5000ms); };
+    });
     auto held = std::make_shared<FakeRequest>("held.example.test", hold.port(), "http");
     held->setOverrideIp("127.0.0.1");
     h.start(held);                                         // keeps curl's worker stepping
-    auto pause = std::make_shared<Rendezvous>();
-    h.impl().curlNetworkManagerForTests().testHookBeforePerform_ = [pause] { pause->arrive(5000ms); };
     {
         std::lock_guard<std::mutex> lock(pause->mutex);
         pause->armed = true;
