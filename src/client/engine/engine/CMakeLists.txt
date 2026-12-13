@@ -9,6 +9,7 @@ target_sources(engine PRIVATE
     getdeviceid.h
     packetsizecontroller.cpp
     packetsizecontroller.h
+    shutdownawarewait.h
     testvpntunnel.cpp
     testvpntunnel.h
 )
@@ -46,3 +47,17 @@ add_subdirectory(sleepevents)
 add_subdirectory(splittunnelextension)
 add_subdirectory(vpnshare)
 add_subdirectory(wireguardconfig)
+
+if(IS_BUILD_TESTS)
+    # The hand-off Engine uses for wsnet's whitelist callback across cleanup. Pure, no Qt.
+    add_executable(shutdownawarewait.test
+        tests/shutdownawarewait.test.cpp
+    )
+    target_include_directories(shutdownawarewait.test PRIVATE
+        ${PROJECT_DIRECTORY}/engine
+    )
+    find_package(Threads REQUIRED)
+    target_link_libraries(shutdownawarewait.test PRIVATE Threads::Threads)
+    set_target_properties(shutdownawarewait.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(shutdownawarewait)
+endif(IS_BUILD_TESTS)

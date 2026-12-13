@@ -18,6 +18,7 @@
 #include "firewall/firewallpolicy.h"
 #include "requestproxysettings.h"
 #include "proxy/proxyowner.h"
+#include "shutdownawarewait.h"
 #include "api_responses/notification.h"
 #include "bridgeapi/bridgeapimanager.h"
 #include "locationsmodel/enginelocationsmodel.h"
@@ -455,8 +456,9 @@ private:
 
     QMutex mutex_;
 
-    QMutex mutexForOnHostIPsChanged_;
-    QWaitCondition waitConditionForOnHostIPsChanged_;
+    // wsnet's whitelist-IPs callback waits here for the engine thread's firewall update; cleanupImpl()
+    // releases it before WSNet::cleanup() joins wsnet's thread (see shutdownawarewait.h).
+    ShutdownAwareWait hostIpsHandOff_;
 
     std::atomic<bool> isBlockConnect_;
     std::atomic<bool> isCleanupFinished_;

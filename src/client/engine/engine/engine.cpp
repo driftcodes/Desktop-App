@@ -684,28 +684,29 @@ void Engine::initPart2()
     // do not return from this function until Engine::onHostIPsChanged() is finished
     // callback comes from another thread, so synchronization is needed
     WSNet::instance()->httpNetworkManager()->setWhitelistIpsCallback([this](const std::set<std::string> &ips) {
-        // skip handling if cleanup started
-        if (isCleanup_) {
+        // No hand-off once cleanup started; a wait already under way is released by cleanupImpl(), which
+        // then joins this (wsnet's) thread: otherwise the work queued here, behind the cleanup, would
+        // never run and the join would never end.
+        const auto ticket = hostIpsHandOff_.begin();
+        if (!ticket) {
             return;
         }
-        mutexForOnHostIPsChanged_.lock();
         QPointer<Engine> self(this);
-        QMetaObject::invokeMethod(this, [self, ips] {
+        QMetaObject::invokeMethod(this, [self, ips, ticket] {
             if (!self) {
-                return;
+                return;   // cleanupImpl() released the waiter before the engine went away
             }
-            QMutexLocker locker(&self->mutexForOnHostIPsChanged_);
-            QSet<QString> hostIps;
-            for (const auto &ip : ips) {
-                hostIps.insert(QString::fromStdString(ip));
+            if (!self->hostIpsHandOff_.isShutdown()) {
+                QSet<QString> hostIps;
+                for (const auto &ip : ips) {
+                    hostIps.insert(QString::fromStdString(ip));
+                }
+                self->onHostIPsChanged(hostIps);
             }
-            self->onHostIPsChanged(hostIps);
             // resume callback from wsnet
-            self->waitConditionForOnHostIPsChanged_.wakeAll();
-
+            self->hostIpsHandOff_.finish(ticket);
         });
-        waitConditionForOnHostIPsChanged_.wait(&mutexForOnHostIPsChanged_);
-        mutexForOnHostIPsChanged_.unlock();
+        hostIpsHandOff_.wait(ticket);
     });
 
     WSNet::instance()->serverAPI()->setTryingBackupEndpointCallback([this]() {
@@ -941,6 +942,9 @@ void Engine::cleanupImpl(bool isUpdating)
     qCDebug(LOG_BASIC) << "Cleanup started";
 
     isCleanup_ = true;
+    // Before WSNet::cleanup() joins wsnet's thread: a whitelist callback waiting for the engine thread
+    // (busy here) must return first.
+    hostIpsHandOff_.shutdown();
     saveWsnetSettings();
     // stop all network requests here, because we won't have callback's called for deleted objects
     WSNet::cleanup();
