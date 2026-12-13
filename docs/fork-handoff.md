@@ -443,8 +443,22 @@ Earlier status (kept for history):
   nothing. With the core not excluded the relay is on 127.0.0.1 and the existing localhost permit covers
   it. Traffic to the PC's own adapter address is local traffic (dropped at ALE connect with source =
   destination = the adapter address), so the planned loopback-flag shape should match if ever needed.
-- Refusal text: `kProxyRequiresTcp` still says "only OpenVPN TCP can use it" (GUI and CLI) also when the
-  flag allows OpenVPN UDP through SOCKS5 (seen on the VM; cosmetic, not changed yet).
+- Refusal text (Phase 1, C2): the engine picks the refusal from the request's carriage policy
+  (`proxy_carriage::refusalFor`): `kProxyRequiresOpenVpn` ("only OpenVPN (UDP or TCP)") when the proxy is
+  SOCKS5 on an IPv4 address with the flag on, else `kProxyRequiresTcp`. Which attempts are refused is
+  unchanged. Tests: `proxyprotocols` (refusalFor), `connectionmanager`
+  (`testProxyRefusalWordingFollowsCarriage`, data-driven: HTTP, flag off/on, IPv6 proxy, WireGuard,
+  IKEv2, imported profiles; `testEmptyWalkUnderUdpCapableSocksSaysOpenVpn`).
+- Proxy-owner warning (Phase 1, C1, Windows): on an OpenVPN UDP attempt through a loopback IPv4 SOCKS5
+  proxy with Exclusive split tunneling active, `Engine::onSocksUdpAttemptStarting` looks up the process
+  listening on the proxy port (`proxy/proxyowner_win.cpp`: exact or wildcard listener, table read
+  twice, image path with 8.3 names expanded) and compares it with the enabled excluded programs
+  (`proxy/proxyowner.h`, pure). Only when every owner is excluded: a log warning and one GUI notice per
+  distinct finding (`OnceGate`). Lookup failure, ambiguity, no listener: logged only. The attempt and
+  the exclusions never change. A non-loopback relay from a loopback proxy is logged as a clue (the
+  probe's association is not OpenVPN's). Tests: `proxyowner` (portable), `connectionmanager`
+  (`testSocksUdpAttemptSignals*`). Checked live on the VPS against Throne's listener (core excluded,
+  8.3 spelling: excluded; only the GUI excluded: not excluded).
 
 macOS and Linux keep upstream behaviour for all of the Windows-specific protection (the SOCKS
 credentials, helper refusals and the INI rule apply to them too).
@@ -797,6 +811,46 @@ If something fails, ask for: the Wireshark capture (or the packet lines), the cl
 `C:\Users\<user>\AppData\Local\Windscribe\Windscribe2`, the service log
 `C:\Program Files\Windscribe\windscribe_service.log` (the logs are held open; a plain size check shows
 0 bytes, read them with share flags), and which case/server type it was.
+
+### 11.4 Phase 1 (stabilisation, 2026-12-12) and the next Windows regression checklist
+
+Commits after `6e3031ee` (not built on CI yet; build only on the user's "start the build"):
+docs (shared CDN exclusions, T20 as observed silence), C2 refusal wording, wsnet patch tests' hook
+race (test-only), C1 proxy-owner warning, engine cleanup deadlock.
+
+- **Test hooks (test-only):** `proxied_requests.test.cpp` assigned curl/resolver hooks (plain
+  `std::function`) after `init()` started the worker threads, which iterate even when idle: a data race.
+  Two hooks also captured stack locals although the harness (and its worker) outlives the test.
+  Hooks are now installed before `init()` (`Harness::create(beforeInit)`, `RealDnsRig::beforeCurlInit`)
+  and armed through the `Rendezvous` mutex. Not run (Linux-only suite).
+- **Cleanup deadlock (upstream pattern, fixed):** wsnet's event-loop thread waited in the whitelist
+  callback, with no timeout, for work queued to the engine thread while `cleanupImpl()` on the engine
+  thread joined that event-loop thread (`WSNet::cleanup` → `~WSNet_impl` → `thread_.join`). Fixed with
+  `ShutdownAwareWait` (released in `cleanupImpl()` before `WSNet::cleanup()`); `isCleanup_` is now
+  engine-thread only. Regression test `shutdownawarewait` (bounded waits, cleanup-join order). A
+  scratch model of the old pattern hung in the join (3 s bound), as predicted.
+- **API transition race (follow-up 1): untested.** No isolated machine: the VPS is the session's own
+  RDP-only machine, and the CLI's API-generating commands are account actions.
+
+Checklist for the next Windows round (disruptive items only on a machine with console/recovery access):
+1. TCP baseline: Throne's core excluded as an app, **no** CDN IP or hostname exclusions, flag off;
+   Automatic and manual OpenVPN TCP connect; API by name through Throne; no Windscribe DNS or direct
+   sockets on the adapter.
+2. Same with the flag on: UDP attempt, the new proxy-owner notice shown once (not again on retry or
+   reconnect), log warning plus the relay clue, TCP fallback; then the core GUI-only excluded: no notice.
+3. C2: manual WireGuard / IKEv2 / an imported WireGuard profile with SOCKS5 + flag (message names
+   OpenVPN UDP or TCP), with flag off, with an IPv6 SOCKS address and with HTTP (TCP-only message).
+4. Mixed imports (UDP-only, TCP, multi-remote) under SOCKS5 and HTTP.
+5. Invalid saved proxy settings (edit the settings file, restart): refused, nothing direct.
+6. Always On: connect, disconnect, DNS leak checks; then Always On at boot (reboot).
+7. LAN DNS (a router resolver, Allow LAN on and off) and IPv6 on the adapter.
+8. Reconnect: pull the network, sleep/wake, server drop.
+9. Helper service restart while connected and disconnected.
+10. API transition (follow-up 1): generate API traffic (e.g. a server-list refresh) at Disconnect and at
+    a forced tunnel loss; capture the physical adapter (DNS and first SYNs separately), loopback and the
+    TAP adapter with process events and Throne's log; tell requests already handed to curl from newly
+    dispatched ones.
+11. App exit while API requests are in flight (exercises the cleanup fix): exit repeatedly; no hang.
 
 ### 11.3 VM results, run #28 build (2026-12-12)
 
