@@ -107,7 +107,8 @@ corrections listed in section 9, item 16; the second (R1-R7, of `576f525`) by it
 "Corrections after the second review"); the third (A-D, of `4fbc1fb`) by item 18 (5.6a,
 "Corrections after the third review"); the fourth (A1, A2, D of `ecb5900`; B and C passed) by
 item 19 (5.6a, "Corrections after the fourth review"); the fifth (findings 1-4 of `6397b1f`) by
-item 20 (5.6a, "Corrections after the fifth review"). **Next: another independent review** of those
+item 20 (5.6a, "Corrections after the fifth review"); the sixth (one finding, of `64419ef`) by item 21
+(5.6a, "Correction after the sixth review"). **Next: another independent review** of those
 corrections;
 no Windows build ("start the build"), PR, VPS test or Phase 3 before it.
 
@@ -571,6 +572,34 @@ unchanged):
   signup. Not checked: the GUI toggle while an on waits (it shows what was established, without a
   pending look), and everything that needs Windows running (section 10).
 
+Correction after the sixth review (section 9, item 21; the fifth review's fixes passed and are unchanged):
+- **An off after an unconfirmed on is sent.** A confirmed off, then an on the helper did not confirm
+  (partly installed, absent, or applied with the reply lost: `Helper_win::firewallOn` false), then off
+  again on the same instance: `FirewallController_win::firewallOn` did not commit the failed on, so the
+  committed state was still the first off, and the second off compared equal and answered "removed"
+  without calling the helper. The rules stayed, `Helper_win` never recorded the off (a restore would
+  replay the on), and the app showed off. Also after a verified report had shown the on (the engine's
+  display, not the controller's cache). Now a firewallOn the helper did not apply completely
+  invalidates the committed state (`invalidateCommittedState`, as an unconfirmed off already did): the
+  next firewallOn or firewallOff is sent whatever it is. A second off that is itself refused or pending
+  stays pending through `FirewallOffConfirmation` (not cleared by the first one). A genuinely redundant
+  off (confirmed off, then off) still skips the helper. The base class's static-IP port cache has its
+  own flag now (`isPortsInitialized_`): it used to set `bInitialized_`, which would have revalidated an
+  invalidated firewall state (every platform overrides `whitelistPorts`, so only a direct call reached
+  it).
+- Tested: `firewallcontrollerwin.test.cpp`, a new Qt suite that compiles the real
+  `firewallcontroller_win.cpp` against a scripted helper (`tools/fork-linux-tests/stubs/fwwin`, found
+  before the real `engine/helper/helper.h`; it records the replay intent before answering, as
+  `Helper_win` does): the second off reaches the helper and the replay's intent ends off (partial,
+  lost reply, absent, and after a verified on report); a second off refused or pending stays pending
+  and a third is sent; the redundant off skips the helper; the port cache does not revalidate. Against
+  the unfixed controller three of its four tests fail, and the port test fails with only the controller
+  fixed. It runs in `run_all.sh` (3b) and was built here with MSVC and the static Qt (6 passed); it is
+  not a CMake target (it replaces the helper, which the engine library links). The reviewer's
+  reproducer, built here: before `secondOffCalls=0 claimedRemoved=1 installed=1 replayOn=1`, after
+  `secondOffCalls=1 claimedRemoved=1 installed=0 replayOn=0`. Rerun unchanged: helper suite,
+  firewallpolicy 46, proxysettings 34 and 41 (CLI), the round-2, round-3 and round-5 diagnostics.
+
 ### 5.7 IPv6 block (`Ipv6Firewall`, blocks IPv6 outside the tunnel while connected)
 - `scoped_permits::Ipv6BlockSync`: requested block/unblock apart from installed. A lift always goes to
   Windows unless this process confirmed it (fixes leftovers from an earlier process) and is confirmed
@@ -781,7 +810,8 @@ credentials, helper refusals and the INI rule apply to them too).
 ## 7. Running the tests on Linux
 
 **Everything at once (preferred):** `tools/fork-linux-tests/run_all.sh [work-dir]` builds and runs the
-portable tests, firewallpolicy, proxysettings (also with `CLI_ONLY`), and the connection-manager,
+portable tests, firewallpolicy, the Windows firewall controller (`firewallcontrollerwin`, against a
+scripted helper), proxysettings (also with `CLI_ONLY`), and the connection-manager,
 attempt-strategy and OpenVPN connector suites (stubs in `tools/fork-linux-tests/stubs/` stand in for
 what they reference but never use on Linux; the CM tests that need the real connector factory are
 skipped). It clones wsnet's headers at the pinned commit. Packages (Ubuntu 24.04): `qt6-base-dev
@@ -975,6 +1005,10 @@ Roughly in order, each review's findings were verified and fixed with tests:
     reported and verified as done; a signup after a failed login sent the login's credentials (and a
     signup without a captcha an empty token); the CLI's blocking firewall wait was unreachable. Fixed
     (5.6a, "Corrections after the fifth review"); the CLI stays non-blocking, the docs corrected.
+21. Phase 2.1 sixth review (of `64419ef`; the earlier findings passed): after an on the helper did not
+    confirm, a second off was answered from the stale committed off without reaching the helper
+    (rules kept, the replay still on, the app showing off). Fixed (5.6a, "Correction after the sixth
+    review"), with a suite that runs the real Windows controller.
 
 ---
 
