@@ -4,6 +4,7 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <string>
 
 #include "types/proxysettings.h"
 #include "../../engine/engine/loginproxypolicy.h"
@@ -361,30 +362,43 @@ struct FakeLoginEngine
     login_proxy::SessionLoginRecovery recovery;
     login_proxy::LoginWork work{recovery};
     bool isProxyUsable = false;
-    bool hasLoginCredentials = false;  // Engine's loginCredentials_ pointer
+    bool hasLoginCredentials = false;   // Engine's loginCredentials_ pointer
+    bool hasSignupCredentials = false;  // Engine's signupCredentials_ pointer
     int sessionLoginsSent = 0;
-    int credentialSends = 0;
+    int credentialSends = 0;  // logins sent with credentials
+    int signupSends = 0;
     int ignoredTokenResults = 0;
     int tokenRequestsSent = 0;  // to wsnet (one at a time: login_proxy::LoginWork::requestToken)
+    std::string sentToken;      // the token the last login or signup went out with
+    std::string heldToken;      // the token kept with the credentials for a captcha
 
     login_proxy::LoginAttempt startSession(bool isRetry = false)
     {
         ++sessionLoginsSent;
         return recovery.onLoginStarted(login_proxy::LoginKind::kSession, !isProxyUsable, isRetry);
     }
-    login_proxy::LoginAttempt startCredentials()
+    // Engine::loginImpl with credentials: one kind per attempt (a signup's are dropped).
+    void startCredentials()
     {
+        hasSignupCredentials = false;
         hasLoginCredentials = true;  // held until the token result continues the login
-        work.begin();
-        const login_proxy::LoginAttempt attempt = recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, !isProxyUsable);
-        requestToken();
-        return attempt;
+        work.begin(login_proxy::TokenKind::kLogin);
+        requestToken(login_proxy::TokenKind::kLogin);
     }
-    // Engine::callAuthTokenLogin.
-    void requestToken()
+    // Engine::signupImpl (a login's credentials are dropped).
+    void startSignup()
     {
-        if (work.requestToken(login_proxy::TokenKind::kLogin)) {
+        hasLoginCredentials = false;
+        hasSignupCredentials = true;
+        work.begin(login_proxy::TokenKind::kSignup);
+        requestToken(login_proxy::TokenKind::kSignup);
+    }
+    // Engine::callAuthTokenLogin / callAuthTokenSignup.
+    void requestToken(login_proxy::TokenKind kind = login_proxy::TokenKind::kLogin)
+    {
+        if (work.requestToken(kind)) {
             ++tokenRequestsSent;
+            work.onTokenSent(recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, !isProxyUsable).id);
         }
     }
     void retryIfUsable()
@@ -409,39 +423,85 @@ struct FakeLoginEngine
         recovery.onBlocked(attempt, isUnambiguous);
         if (login_proxy::shouldDropCredentialsOnBlocked(attempt, isUnambiguous)) {
             hasLoginCredentials = false;
+            hasSignupCredentials = false;
             work.onCredentialsUsed();
         }
         retryIfUsable();
     }
-    // The token result of the request in flight (onApiResourcesManagerAuthTokenFinished): an earlier
-    // attempt's is ignored and the waiting request goes; the current attempt's continues the login, or
-    // opens a captcha challenge (its id returned; 0 otherwise).
-    uint64_t onTokenResult(bool isCaptchaRequired = false)
+    // Engine::sendDeferredTokenRequest.
+    void sendDeferred()
     {
-        if (!work.onTokenResult() || !login_proxy::hasCredentialsForToken(hasLoginCredentials, false)) {
+        const login_proxy::TokenKind kind = work.takeDeferredToken();
+        if ((kind == login_proxy::TokenKind::kLogin && hasLoginCredentials) ||
+            (kind == login_proxy::TokenKind::kSignup && hasSignupCredentials)) {
+            requestToken(kind);
+        }
+    }
+    // The token result of the request in flight (onApiResourcesManagerAuthTokenFinished): an earlier
+    // attempt's is ignored (its attempt retired) and the waiting request goes; the current attempt's
+    // continues its own credentials, or opens a captcha challenge (its id returned; 0 otherwise).
+    uint64_t onTokenResult(bool isCaptchaRequired = false, const std::string &token = "token")
+    {
+        const login_proxy::TokenKind continuation =
+            work.onTokenResult() ? login_proxy::tokenContinuation(work, hasLoginCredentials, hasSignupCredentials)
+                                 : login_proxy::TokenKind::kNone;
+        if (continuation == login_proxy::TokenKind::kNone) {
             ++ignoredTokenResults;
-            if (work.takeDeferredToken() == login_proxy::TokenKind::kLogin && hasLoginCredentials) {
-                requestToken();
-            }
+            recovery.retire(work.finishedTokenAttempt());
+            sendDeferred();
             return 0;
         }
         if (isCaptchaRequired) {
+            heldToken = token;
             return work.onChallengeShown();
         }
-        ++credentialSends;
-        hasLoginCredentials = false;  // sent once, then dropped
-        work.onCredentialsUsed();
+        sentToken = token;
+        send(continuation);
         return 0;
+    }
+    // A final failure of the current attempt's token (no connectivity, no API, a malformed or invalid
+    // answer, rate limited): its result is taken and its credentials retired.
+    void onTokenFailed()
+    {
+        if (!work.onTokenResult() ||
+            login_proxy::tokenContinuation(work, hasLoginCredentials, hasSignupCredentials) == login_proxy::TokenKind::kNone) {
+            ++ignoredTokenResults;
+            recovery.retire(work.finishedTokenAttempt());
+            sendDeferred();
+            return;
+        }
+        login_proxy::LoginAttempt attempt;
+        bool isUnambiguous = false;
+        recovery.onResult(attempt, isUnambiguous);
+        hasLoginCredentials = false;
+        hasSignupCredentials = false;
+        work.onFailed();
+    }
+    void send(login_proxy::TokenKind kind)
+    {
+        if (kind == login_proxy::TokenKind::kLogin) {
+            ++credentialSends;
+            hasLoginCredentials = false;  // sent once, then dropped
+        } else {
+            ++signupSends;
+            hasSignupCredentials = false;
+        }
+        work.onCredentialsUsed();
     }
     // Engine::continueWithCaptchaImpl, the sender a fake.
     bool answerCaptcha(uint64_t challengeId)
     {
-        return login_proxy::answerCaptcha(work, challengeId, hasLoginCredentials, false,
+        return login_proxy::answerCaptcha(work, challengeId, hasLoginCredentials, hasSignupCredentials,
                                           [this]() {
                                               ++credentialSends;
+                                              sentToken = heldToken;
                                               hasLoginCredentials = false;
                                           },
-                                          []() {});
+                                          [this]() {
+                                              ++signupSends;
+                                              sentToken = heldToken;
+                                              hasSignupCredentials = false;
+                                          });
     }
     // Engine::cancelLoginWork (LoginWork::cancel(), the recovery's reset included, then the pointers)
     // and, for a session that was logged in, wsnet's logout (which drops the requests in flight).
@@ -449,6 +509,7 @@ struct FakeLoginEngine
     {
         work.cancel();
         hasLoginCredentials = false;
+        hasSignupCredentials = false;
         if (isLoggedIn) {
             work.onTokenRequestsDropped();
         }
@@ -620,12 +681,110 @@ void TestProxySettings::testTokenRequestsGoOneAtATime()
     QCOMPARE(g.credentialSends, 0);
 }
 
+void TestProxySettings::testFailedLoginThenSignupUsesSignupCredentials()
+{
+    // Review round 5, 3. A login whose token fails (no connectivity); the user goes back and signs up;
+    // the signup's challenge is answered: the signup goes out, not the login.
+    FakeLoginEngine e;
+    e.startCredentials();
+    e.onTokenFailed();
+    QVERIFY(!e.hasLoginCredentials);  // retired with the failure
+    e.startSignup();
+    QCOMPARE(e.tokenRequestsSent, 2);
+    const uint64_t challenge = e.onTokenResult(true, "signup-token");
+    QVERIFY(challenge != 0);
+    QVERIFY(e.answerCaptcha(challenge));
+    QCOMPARE(e.credentialSends, 0);
+    QCOMPARE(e.signupSends, 1);
+    QCOMPARE(e.sentToken, std::string("signup-token"));
+    QVERIFY(!e.answerCaptcha(challenge));  // once
+    QCOMPARE(e.signupSends, 1);
+    // Without a captcha: the signup goes out with the token just received.
+    FakeLoginEngine n;
+    n.startCredentials();
+    n.onTokenFailed();
+    n.startSignup();
+    n.onTokenResult(false, "fresh-token");
+    QCOMPARE(n.credentialSends, 0);
+    QCOMPARE(n.signupSends, 1);
+    QCOMPARE(n.sentToken, std::string("fresh-token"));
+    // The reverse: a signup that failed, then a login, with and without a captcha.
+    FakeLoginEngine r;
+    r.startSignup();
+    r.onTokenFailed();
+    r.startCredentials();
+    const uint64_t loginChallenge = r.onTokenResult(true, "login-token");
+    QVERIFY(r.answerCaptcha(loginChallenge));
+    QCOMPARE(r.credentialSends, 1);
+    QCOMPARE(r.signupSends, 0);
+    FakeLoginEngine q;
+    q.startSignup();
+    q.onTokenFailed();
+    q.startCredentials();
+    q.onTokenResult();
+    QCOMPARE(q.credentialSends, 1);
+    QCOMPARE(q.signupSends, 0);
+    // A replacement before the first attempt's token returned: only the newer kind's credentials are
+    // held, and the first result (the login's) continues nothing.
+    FakeLoginEngine o;
+    o.startCredentials();
+    o.startSignup();
+    QVERIFY(!o.hasLoginCredentials && o.hasSignupCredentials);
+    QCOMPARE(o.onTokenResult(true), uint64_t(0));  // the login's token: ignored, the signup's request goes
+    QCOMPARE(o.ignoredTokenResults, 1);
+    QCOMPARE(o.tokenRequestsSent, 2);
+    const uint64_t signupChallenge = o.onTokenResult(true);
+    QVERIFY(o.answerCaptcha(signupChallenge));
+    QCOMPARE(o.credentialSends, 0);
+    QCOMPARE(o.signupSends, 1);
+    // The policy itself: a token result continues the attempt's own kind only.
+    login_proxy::SessionLoginRecovery recovery;
+    login_proxy::LoginWork work(recovery);
+    work.begin(login_proxy::TokenKind::kSignup);
+    QVERIFY(login_proxy::tokenContinuation(work, true, false) == login_proxy::TokenKind::kNone);
+    QVERIFY(login_proxy::tokenContinuation(work, true, true) == login_proxy::TokenKind::kSignup);
+    work.onFailed();
+    QVERIFY(login_proxy::tokenContinuation(work, true, true) == login_proxy::TokenKind::kNone);
+}
+
+void TestProxySettings::testDiscardedTokenAttemptLeavesTheQueue()
+{
+    // Review round 5, 3. A login is replaced while its token request is in flight; its result arrives
+    // and is discarded. Its attempt leaves the queue: a session login after it is attributed alone
+    // (unambiguous), so its once-only retry is kept.
+    FakeLoginEngine e;
+    e.startCredentials();            // attempt 1 in flight
+    e.logout();                      // not logged in: wsnet keeps the request (the queue is reset)
+    e.startCredentials();            // waits for 1's result
+    e.onTokenResult();               // 1's result: discarded; the new request goes (attempt 2)
+    QCOMPARE(e.ignoredTokenResults, 1);
+    QCOMPARE(e.recovery.inFlight(), size_t(1));
+    e.onTokenResult();               // 2 continues: its login is sent and stays in flight
+    QCOMPARE(e.credentialSends, 1);
+    // A replaced attempt still queued: retired by the discarded result.
+    FakeLoginEngine f;
+    f.startCredentials();            // attempt 1
+    f.startSignup();                 // waits
+    QCOMPARE(f.recovery.inFlight(), size_t(1));
+    f.onTokenResult();               // 1's result: discarded and retired; the signup's request goes
+    QCOMPARE(f.recovery.inFlight(), size_t(1));  // only the signup's
+    f.onTokenFailed();               // the signup's final failure takes its own attempt
+    QCOMPARE(f.recovery.inFlight(), size_t(0));
+    f.startSession();
+    f.onBlockedResult();             // alone: unambiguous, so the retry is kept
+    QVERIFY(f.recovery.isPending());
+    f.onProxyChanged(true);
+    QCOMPARE(f.sessionLoginsSent, 2);
+    // Retiring an attempt that already left is a no-op.
+    QVERIFY(!f.recovery.retire(12345));
+}
+
 void TestProxySettings::testLogoutInvalidatesPendingLoginWork()
 {
     // A login waiting for connectivity, logged out: its completion (connectivity back) is stale.
     login_proxy::SessionLoginRecovery recovery;
     login_proxy::LoginWork work(recovery);
-    const uint64_t waiting = work.begin();
+    const uint64_t waiting = work.begin(login_proxy::TokenKind::kLogin);
     QVERIFY(work.isCurrent(waiting) && work.isHeld());
     recovery.onLoginStarted(login_proxy::LoginKind::kSession, true);
     LoginAttemptSink::block(recovery);
@@ -639,7 +798,7 @@ void TestProxySettings::testLogoutInvalidatesPendingLoginWork()
     // A token or captcha completion without a generation: nothing held, nothing sent.
     QVERIFY(!login_proxy::hasCredentialsForToken(work.isHeld(), false));
     // A new attempt started before the old completion arrives: the old one stays stale.
-    const uint64_t fresh = work.begin();
+    const uint64_t fresh = work.begin(login_proxy::TokenKind::kLogin);
     QVERIFY(!work.isCurrent(waiting));
     QVERIFY(work.isCurrent(fresh));
     // Its credentials sent: a late duplicate completion of it is stale too.

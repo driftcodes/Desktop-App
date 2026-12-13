@@ -191,7 +191,7 @@ void BackendCommander::sendCommand(IPC::CliCommands::State *state)
         // From what the app established, never from a request or its acknowledgement (review round 4, A1).
         const bool wantOn = cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_ON;
         switch (firewall_request::cliAction(wantOn, state->isFirewallOn_, state->isFirewallOffPending_,
-                                            state->isFirewallAlwaysOn_)) {
+                                            state->isFirewallOnPending_, state->isFirewallAlwaysOn_)) {
         case firewall_request::CliAction::kAlreadyOn:
             emit finished(0, QString("Firewall already on"));
             return;
@@ -202,22 +202,10 @@ void BackendCommander::sendCommand(IPC::CliCommands::State *state)
             emit finished(1, QString("Firewall set to always on and can't be turned off"));
             return;
         case firewall_request::CliAction::kOffPending:
-            // Requested (by this command or an earlier one), not confirmed: the firewall is still on.
-            if (cliArgs_.nonBlocking()) {
-                emit finished(0, QString("Firewall off requested; the service has not confirmed it yet (the firewall is still on). "
-                                         "Run \"windscribe-cli status\" to check."));
-                return;
-            }
-            if (!firewallOffWait_.isValid()) {
-                firewallOffWait_.start();
-            }
-            if (firewallOffWait_.elapsed() > firewall_request::kCliOffWaitMs) {
-                emit finished(1, QString("Firewall off requested, but the service has not confirmed it (the firewall is still on). "
-                                         "The app keeps the request; run \"windscribe-cli status\" to check."));
-                return;
-            }
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            sendStateCommand();
+            // Requested earlier, not confirmed yet. The firewall commands do not wait (they are always
+            // non-blocking, review round 5, 4): this one reports it and leaves the request as it is.
+            emit finished(0, QString("Firewall off already requested; the service has not confirmed it yet. "
+                                     "Run \"windscribe-cli status\" to check."));
             return;
         case firewall_request::CliAction::kSend:
             break;
@@ -460,7 +448,8 @@ void BackendCommander::onStateResponse(IPC::Command *command)
         items << qMakePair(QString("IP"), ipString(cmd->myIp_, isVpnIp));
     }
 
-    const QString firewall = firewallStateString(cmd->isFirewallOn_, cmd->isFirewallAlwaysOn_, cmd->isFirewallOffPending_);
+    const QString firewall = firewallStateString(cmd->isFirewallOn_, cmd->isFirewallAlwaysOn_, cmd->isFirewallOffPending_,
+                                                 cmd->isFirewallOnPending_);
     items << qMakePair(QString("Firewall"), protection.isEmpty() ? firewall : firewall + " (not confirmed)");
 
     if (cmd->loginState_ == LOGIN_STATE_LOGGED_IN) {

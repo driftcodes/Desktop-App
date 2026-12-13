@@ -61,6 +61,11 @@ bool shouldSendFirewallOn(FirewallController &controller, bool forceTurnOn)
     return forceTurnOn || controller.isOnForRefresh();
 }
 
+bool isOnApplied(const FirewallController &controller)
+{
+    return !controller.isFirewallOffRequested() && controller.isOnCommitted() && controller.isFirewallComplete();
+}
+
 void leaveConnection(FirewallController &controller, FirewallExceptions &exceptions,
                      const std::function<QSet<QString>()> &notConnectedIps,
                      const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig)

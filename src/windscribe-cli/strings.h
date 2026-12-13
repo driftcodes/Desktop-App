@@ -11,7 +11,8 @@ QString loginStateString(LOGIN_STATE state, wsnet::LoginResult loginError, const
 QString connectStateString(types::ConnectState state, LocationID location, TUNNEL_TEST_STATE tunnelTest);
 QString ipString(const QString &ip, bool isConnected);
 QString protocolString(types::Protocol protocol, uint port);
-QString firewallStateString(bool isFirewallOn, bool isFirewallAlwaysOn, bool isFirewallOffPending = false);
+QString firewallStateString(bool isFirewallOn, bool isFirewallAlwaysOn, bool isFirewallOffPending = false,
+                           bool isFirewallOnPending = false);
 // The helper's protection after a service restart (0 confirmed, 1 restoring, 2 not confirmed); empty
 // when confirmed.
 QString protectionStateString(int state);

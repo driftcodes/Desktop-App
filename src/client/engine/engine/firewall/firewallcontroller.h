@@ -40,6 +40,9 @@ public:
     // state, as before (a firewall on from boot, Always On, or another process's session).
     bool isOnForRefresh();
     bool isFirewallOffRequested() const { return isOffRequested_; }
+    // Whether the last firewall request applied successfully (committed) was an on, to this helper
+    // instance. A false or lost answer commits nothing (review round 5, 1).
+    bool isOnCommitted() const { return bInitialized_ && latestEnabledState_; }
     // Whether the last firewallOn that was applied successfully (committed) was the connected-state
     // one: a complete connecting-state firewall does not count for reporting connected.
     bool isConnectedStateCommitted() const { return bInitialized_ && latestEnabledState_ && latestIsVpnConnected_; }

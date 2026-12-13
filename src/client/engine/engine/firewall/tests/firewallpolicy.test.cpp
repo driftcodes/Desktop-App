@@ -1771,20 +1771,196 @@ void TestFirewallPolicy::testConfirmedOffCleansUpKeptDnsFilter()
 void TestFirewallPolicy::testCliFirewallDecisionsUseEstablishedState()
 {
     using namespace firewall_request;
-    // An off waiting for confirmation (the firewall still on): an on request goes through, both from
-    // the CLI and at the app's IPC server; another off is not sent again.
-    QVERIFY(cliAction(true, true, true, false) == CliAction::kSend);
-    QVERIFY(shouldForward(true, true, true, false));
-    QVERIFY(cliAction(false, true, true, false) == CliAction::kOffPending);
-    QVERIFY(!shouldForward(false, true, true, false));
+    // Arguments: wantOn, isOn (established), isOffPending, isOnPending, isAlwaysOn.
+    // An off waiting for confirmation: an on request goes through, both from the CLI and at the app's
+    // IPC server; another off is not sent again.
+    QVERIFY(cliAction(true, true, true, false, false) == CliAction::kSend);
+    QVERIFY(shouldForward(true, true, true, false, false));
+    QVERIFY(cliAction(false, true, true, false, false) == CliAction::kOffPending);
+    QVERIFY(!shouldForward(false, true, true, false, false));
+    // An off waiting while what was established is off (an on that was never confirmed): still pending,
+    // not "already off".
+    QVERIFY(cliAction(false, false, true, false, false) == CliAction::kOffPending);
     // Confirmed off: on is sent; off is already done.
-    QVERIFY(cliAction(true, false, false, false) == CliAction::kSend);
-    QVERIFY(cliAction(false, false, false, false) == CliAction::kAlreadyOff);
+    QVERIFY(cliAction(true, false, false, false, false) == CliAction::kSend);
+    QVERIFY(cliAction(false, false, false, false, false) == CliAction::kAlreadyOff);
     // Established on, nothing waiting: as before.
-    QVERIFY(cliAction(true, true, false, false) == CliAction::kAlreadyOn);
-    QVERIFY(cliAction(false, true, false, false) == CliAction::kSend);
-    QVERIFY(shouldForward(false, true, false, false));
+    QVERIFY(cliAction(true, true, false, false, false) == CliAction::kAlreadyOn);
+    QVERIFY(cliAction(false, true, false, false, false) == CliAction::kSend);
+    QVERIFY(shouldForward(false, true, false, false, false));
+    // Review round 5, 1: an on waiting for confirmation is never "already on": another on is a genuine
+    // retry, and an off supersedes it (the firewall may be partly installed).
+    QVERIFY(cliAction(true, false, false, true, false) == CliAction::kSend);
+    QVERIFY(cliAction(true, true, false, true, false) == CliAction::kSend);
+    QVERIFY(shouldForward(true, true, false, true, false));
+    QVERIFY(cliAction(false, false, false, true, false) == CliAction::kSend);
+    QVERIFY(shouldForward(false, false, false, true, false));
     // Always On: never turned off.
-    QVERIFY(cliAction(false, true, false, true) == CliAction::kAlwaysOn);
-    QVERIFY(!shouldForward(false, true, false, true));
+    QVERIFY(cliAction(false, true, false, false, true) == CliAction::kAlwaysOn);
+    QVERIFY(!shouldForward(false, true, false, false, true));
+}
+
+namespace {
+// Review round 5, 1: Engine::reportFirewallOnRequested, confirmFirewallOnIfApplied and
+// confirmFirewallOnIfDone, with the state shown (firewallStateChanged) and the pending flags
+// (firewallPendingChanged) as the CLI reads them. The decisions are firewall_policy::isOnApplied and
+// protection_report's FirewallOnConfirmation / FirewallOffConfirmation / onFirewallOnReport.
+struct ShownFirewall
+{
+    FakeFirewallController &controller;
+    protection_report::FirewallOnConfirmation onClaim;
+    protection_report::FirewallOffConfirmation offClaim;
+    bool isOn = false;  // what was last established (shown)
+    int onEvents = 0;
+
+    void show(bool on)
+    {
+        isOn = on;
+        if (on) {
+            ++onEvents;
+        }
+    }
+    void onRequested()  // the user's on, or Automatic mode's (before or after connecting)
+    {
+        offClaim.onFirewallOnRequested();
+        if (onClaim.onRequested(firewall_policy::isOnApplied(controller))) {
+            show(true);
+        }
+    }
+    void offRequested(protection_report::FirewallOffResult result)
+    {
+        controller.firewallOff();
+        onClaim.onFirewallOffRequested();
+        if (offClaim.onRequested(result)) {
+            show(false);
+        }
+    }
+    void afterUpdate()  // updateFirewallSettings / applyConnectedFirewall
+    {
+        if (onClaim.onConfirmation(firewall_policy::isOnApplied(controller), !controller.isFirewallOffRequested())) {
+            show(true);
+        }
+    }
+    void onReport(const ProtectionReport &r, const protection_report::Wanted &w)
+    {
+        if (protection_report::onFirewallOnReport(onClaim, "B", true, r, w)) {
+            show(true);
+        }
+    }
+    firewall_request::CliAction cli(bool wantOn) const
+    {
+        return firewall_request::cliAction(wantOn, isOn, offClaim.isAwaiting(), onClaim.isAwaiting(), false);
+    }
+};
+
+protection_report::Wanted wantedOn()
+{
+    protection_report::Wanted w;
+    w.isFirewallOn = true;
+    w.digests.assign(protection_report::kStepCount, 0);
+    w.digests[protection_report::kStepFirewall] = protection_report::stepDigest(10, "on");
+    return w;
+}
+
+ProtectionReport verifiedOnReport(const protection_report::Wanted &w)
+{
+    ProtectionReport r;
+    r.instanceId = "B";
+    r.firewall = 0;
+    r.firewallRules = static_cast<int>(protection_report::Check::kVerified);
+    r.isFirewallWorkPending = false;
+    r.isDnsBaselineInPlace = true;
+    r.dnsBaselineRules = static_cast<int>(protection_report::Check::kVerified);
+    r.appliedDigests = w.digests;
+    return r;
+}
+} // namespace
+
+void TestFirewallPolicy::testUnconfirmedOnIsNotShownOn()
+{
+    using protection_report::Check;
+    const protection_report::Wanted w = wantedOn();
+    // Absent: the on request's answer is false and nothing is installed. Before: shown on at once, and
+    // a CLI "firewall on" answered "already on".
+    FakeFirewallController absent(false);
+    absent.failApply = true;
+    ShownFirewall a{absent};
+    absent.firewallOn("", {}, false, false, false, {});
+    a.onRequested();
+    QVERIFY(!a.isOn);                       // not claimed on
+    QVERIFY(a.onClaim.isAwaiting());        // shown as requested, not confirmed
+    QVERIFY(a.cli(true) == firewall_request::CliAction::kSend);  // a genuine retry
+    QVERIFY(a.cli(false) == firewall_request::CliAction::kSend); // an off supersedes it
+    ProtectionReport r = verifiedOnReport(w);
+    r.firewall = protection_report::kFirewallStatusOff;
+    r.firewallRules = static_cast<int>(Check::kAbsent);
+    a.onReport(r, w);                       // the helper has nothing: still not on, still pending
+    QVERIFY(!a.isOn && a.onClaim.isAwaiting());
+    // The retry applies completely (the next update or a request again): on, once.
+    absent.failApply = false;
+    QVERIFY(firewall_policy::shouldSendFirewallOn(absent, true));
+    absent.firewallOn("", {}, false, false, false, {});
+    a.afterUpdate();
+    QVERIFY(a.isOn && !a.onClaim.isAwaiting());
+    a.afterUpdate();
+    QCOMPARE(a.onEvents, 1);
+    QVERIFY(a.cli(true) == firewall_request::CliAction::kAlreadyOn);
+
+    // Incomplete: installed in part (a permit or the DNS baseline missing): the report shows the
+    // firewall, but not complete; not confirmed until it is.
+    FakeFirewallController partial(false);
+    partial.failApply = true;
+    ShownFirewall b{partial};
+    partial.firewallOn("", {}, false, false, false, {});
+    b.onRequested();
+    QVERIFY(!b.isOn && b.onClaim.isAwaiting());
+    ProtectionReport incomplete = verifiedOnReport(w);
+    incomplete.isFirewallWorkPending = true;  // a LAN permit held for the baseline
+    incomplete.isDnsBaselineInPlace = false;
+    incomplete.dnsBaselineRules = static_cast<int>(Check::kMissing);
+    incomplete.appliedDigests[protection_report::kStepFirewall] = 0;
+    b.onReport(incomplete, w);
+    QVERIFY(!b.isOn && b.onClaim.isAwaiting());
+    b.onReport(verifiedOnReport(w), w);  // completed by the helper's retry or a restore: confirmed
+    QVERIFY(b.isOn && !b.onClaim.isAwaiting());
+
+    // Lost reply: the answer never came (empty), but the helper applied it completely: the report of
+    // the current instance confirms it; one of another instance, or for another request, does not.
+    FakeFirewallController lost(false);
+    lost.failApply = true;
+    ShownFirewall c{lost};
+    lost.firewallOn("", {}, false, false, false, {});
+    c.onRequested();
+    QVERIFY(!c.isOn);
+    ProtectionReport other = verifiedOnReport(w);
+    other.instanceId = "A";
+    c.onReport(other, w);
+    ProtectionReport stale = verifiedOnReport(w);
+    stale.appliedDigests[protection_report::kStepFirewall] = protection_report::stepDigest(10, "older");
+    c.onReport(stale, w);
+    QVERIFY(!c.isOn);
+    c.onReport(verifiedOnReport(w), w);
+    QVERIFY(c.isOn);
+    QCOMPARE(c.onEvents, 1);
+
+    // An on superseding an off still waiting, then failing: the off is no longer pending, the on is,
+    // and what was established (on) stays shown; neither is claimed done.
+    FakeFirewallController both(true);
+    ShownFirewall d{both};
+    both.firewallOn("", {}, false, false, false, {});
+    d.onRequested();
+    QVERIFY(d.isOn);
+    d.offRequested(protection_report::FirewallOffResult::kNotSent);
+    QVERIFY(d.isOn && d.offClaim.isAwaiting());
+    both.failApply = true;
+    both.firewallOn("", {}, false, false, false, {});
+    d.onRequested();
+    QVERIFY(!d.offClaim.isAwaiting() && d.onClaim.isAwaiting());
+    QVERIFY(d.cli(true) == firewall_request::CliAction::kSend);
+    // And an off superseding the on still waiting: the on is no longer confirmed by a late update.
+    d.offRequested(protection_report::FirewallOffResult::kNotSent);
+    QVERIFY(!d.onClaim.isAwaiting());
+    both.failApply = false;
+    d.afterUpdate();
+    QCOMPARE(d.onEvents, 1);  // only the first, confirmed on
 }

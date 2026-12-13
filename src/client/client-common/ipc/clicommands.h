@@ -372,7 +372,7 @@ public:
             >> connectState_ >> isCaptchaRequired_ >> asciiArt_ >> connectId_ >> protocol_ >> port_ >> tunnelTestState_ >> location_
            >> isFirewallOn_ >> isFirewallAlwaysOn_
            >> updateState_ >> updateError_ >> updateProgress_ >> updatePath_ >> updateAvailable_
-           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_ >> helperProtectionState_ >> isFirewallOffPending_ >> captchaChallengeId_;
+           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_ >> helperProtectionState_ >> isFirewallOffPending_ >> captchaChallengeId_ >> isFirewallOnPending_;
     }
 
     std::vector<char> getData() const override
@@ -383,7 +383,7 @@ public:
            << connectState_ << isCaptchaRequired_ << asciiArt_ << connectId_ << protocol_ << port_ << tunnelTestState_ << location_
            << isFirewallOn_ << isFirewallAlwaysOn_
            << updateState_ << updateError_ << updateProgress_ << updatePath_ << updateAvailable_
-           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_ << helperProtectionState_ << isFirewallOffPending_ << captchaChallengeId_;
+           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_ << helperProtectionState_ << isFirewallOffPending_ << captchaChallengeId_ << isFirewallOnPending_;
         return std::vector<char>(arr.begin(), arr.end());
     }
 
@@ -422,7 +422,8 @@ public:
     // Windows: the helper's protection after a service restart (0 confirmed, 1 restoring, 2 not
     // confirmed). Other than 0: the connection and firewall states are not claimed as they were.
     int helperProtectionState_ = 0;
-    bool isFirewallOffPending_ = false;  // an off asked for, not confirmed yet (the firewall is on meanwhile)
+    bool isFirewallOffPending_ = false;  // an off asked for, not confirmed yet
+    bool isFirewallOnPending_ = false;   // an on asked for, not confirmed yet (review round 5, 1)
     quint64 captchaChallengeId_ = 0;     // the captcha asciiArt_ shows; a Login answering it echoes it
 };
 

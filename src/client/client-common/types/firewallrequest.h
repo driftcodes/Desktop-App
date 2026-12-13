@@ -1,40 +1,45 @@
 #pragma once
 
-// The firewall as the app shows it and acts on it (review round 4, A1): the state the engine
-// established, and whether an off this client asked for still waits for the helper to confirm it
-// (Windows; the firewall is reported on meanwhile). A click or a CLI acknowledgement changes neither:
-// only the engine's reports do. An on request is never taken for "already on" while an off waits, and
-// an off that already waits is not sent again.
+// The firewall as the app shows it and acts on it: the state the engine established, and whether a
+// request this client made still waits for the helper to confirm it (Windows): an off (review round 4,
+// A1) or an on the helper did not confirm as applied completely (review round 5, 1). Meanwhile the
+// state shown is what was last established. A click or a CLI acknowledgement changes nothing: only the
+// engine's reports do. A request is never taken for "already" done while the opposite one, or the same
+// one unconfirmed, waits: an on waiting is sent again (a genuine retry); an off that already waits is
+// not sent again.
 namespace firewall_request {
 
 // The app's IPC server, for a CLI firewall command: whether it goes to the engine.
-inline bool shouldForward(bool wantOn, bool isOn, bool isOffPending, bool isAlwaysOn)
+inline bool shouldForward(bool wantOn, bool isOn, bool isOffPending, bool isOnPending, bool isAlwaysOn)
 {
     if (wantOn) {
-        return !isOn || isOffPending;  // an on supersedes an off still waiting
+        return !isOn || isOffPending || isOnPending;
     }
-    return isOn && !isOffPending && !isAlwaysOn;
+    if (isOffPending) {
+        return false;
+    }
+    return (isOn || isOnPending) && !isAlwaysOn;
 }
 
 enum class CliAction { kSend, kAlreadyOn, kAlreadyOff, kOffPending, kAlwaysOn };
 
-// windscribe-cli firewall on/off, from the app's state (before sending, and while waiting after).
-inline CliAction cliAction(bool wantOn, bool isOn, bool isOffPending, bool isAlwaysOn)
+// windscribe-cli firewall on/off, from the app's state before sending (the command does not wait: its
+// acknowledgement says the request was received; "windscribe-cli status" shows what is confirmed).
+inline CliAction cliAction(bool wantOn, bool isOn, bool isOffPending, bool isOnPending, bool isAlwaysOn)
 {
     if (wantOn) {
-        return isOn && !isOffPending ? CliAction::kAlreadyOn : CliAction::kSend;
+        return isOn && !isOffPending && !isOnPending ? CliAction::kAlreadyOn : CliAction::kSend;
     }
-    if (!isOn) {
+    if (isOffPending) {
+        return CliAction::kOffPending;
+    }
+    if (!isOn && !isOnPending) {
         return CliAction::kAlreadyOff;
     }
     if (isAlwaysOn) {
         return CliAction::kAlwaysOn;
     }
-    return isOffPending ? CliAction::kOffPending : CliAction::kSend;
+    return CliAction::kSend;
 }
-
-// How long a blocking windscribe-cli firewall off waits for the helper to confirm the removal before
-// it says so and exits with an error (the request stays; the app keeps checking).
-constexpr int kCliOffWaitMs = 30000;
 
 } // namespace firewall_request

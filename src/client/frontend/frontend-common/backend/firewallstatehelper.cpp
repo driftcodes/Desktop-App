@@ -19,9 +19,10 @@ void FirewallStateHelper::firewallOffClickFromGUI()
     emit firewallStateChanged(isEnabled_);
 }
 
-void FirewallStateHelper::setFirewallOffPendingFromEngine(bool isPending)
+void FirewallStateHelper::setFirewallPendingFromEngine(bool isOffPending, bool isOnPending)
 {
-    isOffPending_ = isPending;
+    isOffPending_ = isOffPending;
+    isOnPending_ = isOnPending;
     emit firewallStateChanged(isEnabled_);  // the toggle shows what is in place while it waits
 }
 

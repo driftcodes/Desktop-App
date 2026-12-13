@@ -52,4 +52,5 @@ private slots:
     void testPendingOffSurvivesRefreshAndTeardown();
     void testConfirmedOffCleansUpKeptDnsFilter();
     void testCliFirewallDecisionsUseEstablishedState();
+    void testUnconfirmedOnIsNotShownOn();
 };

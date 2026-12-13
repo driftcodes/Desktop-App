@@ -222,7 +222,7 @@ void LocalIPCServer::onConnectionCommandCallback(IPC::Command *command, IPC::Con
     } else if (command->getStringId() == IPC::CliCommands::Firewall::getCommandStringId()) {
         IPC::CliCommands::Firewall *cmd = static_cast<IPC::CliCommands::Firewall *>(command);
         if (firewall_request::shouldForward(cmd->isEnable_, backend_->isFirewallEnabled(), backend_->isFirewallOffPending(),
-                                            backend_->isFirewallAlwaysOn())) {
+                                            backend_->isFirewallOnPending(), backend_->isFirewallAlwaysOn())) {
             if (cmd->isEnable_) {
                 backend_->firewallOn();
             } else {
@@ -430,6 +430,7 @@ void LocalIPCServer::sendState(IPC::Connection *connection)
     cmd.isFirewallOn_ = backend_->isFirewallEnabled();
     cmd.isFirewallAlwaysOn_ = backend_->isFirewallAlwaysOn();
     cmd.isFirewallOffPending_ = backend_->isFirewallOffPending();
+    cmd.isFirewallOnPending_ = backend_->isFirewallOnPending();
     cmd.updateState_ = updateState_;
     cmd.updateError_ = updateError_;
     cmd.updateProgress_ = updateProgress_;

@@ -35,6 +35,8 @@ private slots:
     void testLogoutInvalidatesPendingLoginWork();
     void testStaleCaptchaCannotConsumeNewLogin();
     void testTokenRequestsGoOneAtATime();
+    void testFailedLoginThenSignupUsesSignupCredentials();
+    void testDiscardedTokenAttemptLeavesTheQueue();
     void testOverlappingLoginsKeepTheirOwnIdentity();
     void testBlockedResultUsesTheAttemptsProxy();
 #ifdef CLI_ONLY

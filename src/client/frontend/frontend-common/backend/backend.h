@@ -67,6 +67,7 @@ public:
     void firewallOff(bool updateHelperFirst = true);
     bool isFirewallEnabled();
     bool isFirewallOffPending() const;
+    bool isFirewallOnPending() const;
     bool isFirewallAlwaysOn();
     // See helperProtectionStateChanged.
     int helperProtectionState() const { return helperProtectionState_; }

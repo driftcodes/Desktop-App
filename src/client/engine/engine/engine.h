@@ -191,9 +191,10 @@ signals:
     void confirmEmailFinished(bool bSuccess);
     void webSessionToken(WEB_SESSION_PURPOSE purpose, const QString &tempSessionToken);
     void firewallStateChanged(bool isEnabled);
-    // Windows: a firewall off this client asked for is not confirmed yet (the firewall is reported on
-    // meanwhile). False once confirmed, or superseded by an on request.
-    void firewallOffPendingChanged(bool isPending);
+    // Windows: a firewall request this client made is not confirmed yet; firewallStateChanged keeps what
+    // was last established meanwhile. isOffPending: an off (review round 4, A1); isOnPending: an on the
+    // helper did not confirm as applied completely (review round 5, 1). At most one at a time.
+    void firewallPendingChanged(bool isOffPending, bool isOnPending);
     void testTunnelResult(bool bSuccess);
     void lostConnectionToHelper();
     // Windows: after a helper restart, whether the protection this client asked for could not be
@@ -270,6 +271,10 @@ private slots:
     void updateCurrentNetworkInterfaceImpl();
 
     void firewallOnImpl();
+
+    // After an on request (the user's, Automatic mode's): what the app shows (review round 5, 1).
+
+    void reportFirewallOnRequested();
     void firewallOffImpl();
     void setSettingsImpl(const types::EngineSettings &engineSettings);
     void startProxySharingImpl(const types::ShareProxyGateway &settings);
@@ -414,8 +419,14 @@ private:
     // A firewallOff the helper did not confirm: claimed only once a report finds the firewall gone.
     protection_report::FirewallOffConfirmation firewallOffConfirmation_;
     void confirmFirewallOffIfDone(bool hasReport, const ProtectionReport &report);
-    void updateFirewallOffPending();
+    // An on request the helper did not confirm: claimed only once an update applies completely or a
+    // report verifies it (review round 5, 1).
+    protection_report::FirewallOnConfirmation firewallOnConfirmation_;
+    void confirmFirewallOnIfDone(bool hasReport, const ProtectionReport &report);
+    void confirmFirewallOnIfApplied();
+    void updateFirewallPending();
     bool isFirewallOffPendingShown_ = false;
+    bool isFirewallOnPendingShown_ = false;
     // Bumped when another instance answers and with every restore scheduled: a timer of an older
     // generation does nothing when it fires.
     quint64 restoreGeneration_ = 0;
@@ -557,7 +568,9 @@ private:
     // The next session login is the one retry after the proxy was fixed (see SessionLoginRecovery).
     bool isNextLoginRetry_ = false;
     // A login request goes out now: recorded with its kind and the proxy it starts with.
-    void onLoginRequestSent(login_proxy::LoginKind kind);
+    login_proxy::LoginAttempt onLoginRequestSent(login_proxy::LoginKind kind);
+    // A token result that ended its attempt for good: its credentials are retired (review round 5, 3).
+    void retireLoginCredentials();
     // A login's final result arrived: the attempt it is attributed to.
     bool takeLoginResult(login_proxy::LoginAttempt &attempt, bool &isUnambiguous);
     // true: the failure was reported as blocked by the proxy.

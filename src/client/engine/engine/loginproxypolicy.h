@@ -50,7 +50,7 @@ inline bool shouldDropCredentialsOnBlocked(const LoginAttempt &attempt, bool isU
     return isUnambiguous && attempt.kind == LoginKind::kCredentials;
 }
 // A token result continues a login or signup only if its credentials are still held; one that
-// arrives after they were dropped (logout, cancel, a blocked result) is discarded.
+// arrives after they were dropped (logout, cancel, a blocked result, a failure) is discarded.
 inline bool hasCredentialsForToken(bool hasLoginCredentials, bool hasSignupCredentials)
 {
     return hasLoginCredentials || hasSignupCredentials;
@@ -109,6 +109,19 @@ public:
         isPending_ = false;
         return true;
     }
+    // Review round 5, 3: an attempt whose result was discarded (a token result of an attempt that was
+    // replaced) leaves the queue, so that it is not taken for the result of a later login (which would
+    // make that one ambiguous, and its session retry missed). false: not in flight (already gone).
+    bool retire(uint64_t id)
+    {
+        for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
+            if (it->id == id) {
+                inFlight_.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
     bool isPending() const { return isPending_; }
     size_t inFlight() const { return inFlight_.size(); }
 
@@ -132,14 +145,22 @@ public:
     explicit LoginWork(SessionLoginRecovery &recovery) : recovery_(recovery) {}
     // A login or signup with credentials starts: its generation (completions carry it). It replaces
     // the one before: that one's captcha can no longer be answered, and a token request it left
-    // waiting is not sent.
-    uint64_t begin()
+    // waiting is not sent. Review round 5, 3: one kind of credentials per attempt; the engine drops the
+    // other kind's (a login that failed, then a signup: the login's are not used for the signup's token
+    // or captcha).
+    uint64_t begin(TokenKind kind)
     {
         isHeld_ = true;
+        kind_ = kind;
         challenge_ = 0;
         deferredToken_ = TokenKind::kNone;
         return ++generation_;
     }
+    // Which credentials the current attempt holds (kNone once they were used, dropped or cancelled).
+    TokenKind kind() const { return isHeld_ ? kind_ : TokenKind::kNone; }
+    // Review round 5, 3: the attempt failed for good (no connectivity, no API, a malformed or invalid
+    // token answer, rate limited): its credentials are retired; the user sends them again.
+    void onFailed() { onCredentialsUsed(); }
     // The credentials were sent (or dropped by a blocked result): nothing of them is used again.
     void onCredentialsUsed()
     {
@@ -193,13 +214,19 @@ public:
         tokenGeneration_ = generation_;
         return true;
     }
+    // The attempt (SessionLoginRecovery) the token request just sent counts as.
+    void onTokenSent(uint64_t attemptId) { tokenAttempt_ = attemptId; }
     // A token result arrived: whether it is the current attempt's (with its credentials still held).
+    // Otherwise its attempt is to be retired (finishedTokenAttempt()).
     bool onTokenResult()
     {
         const uint64_t requested = tokenGeneration_;
         tokenGeneration_ = 0;
+        finishedTokenAttempt_ = tokenAttempt_;
+        tokenAttempt_ = 0;
         return requested != 0 && requested == generation_ && isHeld_;
     }
+    uint64_t finishedTokenAttempt() const { return finishedTokenAttempt_; }
     // The request to send now that the slot is free (after an ignored result), once.
     TokenKind takeDeferredToken()
     {
@@ -208,7 +235,11 @@ public:
         return kind;
     }
     // wsnet dropped the requests in flight (its logout ends the session epoch): no result comes.
-    void onTokenRequestsDropped() { tokenGeneration_ = 0; }
+    void onTokenRequestsDropped()
+    {
+        tokenGeneration_ = 0;
+        tokenAttempt_ = 0;
+    }
     bool isTokenRequestInFlight() const { return tokenGeneration_ != 0; }
 
 private:
@@ -219,19 +250,37 @@ private:
     uint64_t challenge_ = 0;
     uint64_t challengeGeneration_ = 0;
     uint64_t tokenGeneration_ = 0;
+    uint64_t tokenAttempt_ = 0;
+    uint64_t finishedTokenAttempt_ = 0;
+    TokenKind kind_ = TokenKind::kNone;
     TokenKind deferredToken_ = TokenKind::kNone;
 };
 
-// Engine::continueWithCaptcha: the answer goes out with the held credentials (login, else signup) only
-// for the challenge still open; the credentials are used once. true: sent.
+// Review round 5, 3: which credentials a token result of the current attempt continues: that attempt's
+// own kind, if they are still held. Never the other kind (they may be left from an earlier attempt).
+inline TokenKind tokenContinuation(const LoginWork &work, bool hasLogin, bool hasSignup)
+{
+    switch (work.kind()) {
+    case TokenKind::kLogin:
+        return hasLogin ? TokenKind::kLogin : TokenKind::kNone;
+    case TokenKind::kSignup:
+        return hasSignup ? TokenKind::kSignup : TokenKind::kNone;
+    default:
+        return TokenKind::kNone;
+    }
+}
+
+// Engine::continueWithCaptcha: the answer goes out with the current attempt's own credentials (its
+// kind, review round 5, 3) only for the challenge still open; the credentials are used once. true: sent.
 template <typename SendLogin, typename SendSignup>
 bool answerCaptcha(LoginWork &work, uint64_t challengeId, bool hasLogin, bool hasSignup, SendLogin sendLogin,
                    SendSignup sendSignup)
 {
-    if ((!hasLogin && !hasSignup) || !work.takeChallenge(challengeId)) {
+    const TokenKind kind = tokenContinuation(work, hasLogin, hasSignup);
+    if (kind == TokenKind::kNone || !work.takeChallenge(challengeId)) {
         return false;
     }
-    if (hasLogin) {
+    if (kind == TokenKind::kLogin) {
         sendLogin();
     } else {
         sendSignup();

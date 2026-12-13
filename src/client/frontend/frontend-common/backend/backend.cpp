@@ -84,7 +84,7 @@ void Backend::init()
     connect(engine_, &Engine::initFinished, this, &Backend::onEngineInitFinished);
     connect(engine_, &Engine::bfeEnableFinished, this, &Backend::onEngineBfeEnableFinished);
     connect(engine_, &Engine::firewallStateChanged, this, &Backend::onEngineFirewallStateChanged);
-    connect(engine_, &Engine::firewallOffPendingChanged, &firewallStateHelper_, &FirewallStateHelper::setFirewallOffPendingFromEngine);
+    connect(engine_, &Engine::firewallPendingChanged, &firewallStateHelper_, &FirewallStateHelper::setFirewallPendingFromEngine);
     connect(engine_, &Engine::loginFinished, this, &Backend::onEngineLoginFinished);
     connect(engine_, &Engine::captchaRequired, this, &Backend::captchaRequired);
     connect(engine_, &Engine::tryingBackupEndpoint, this, &Backend::tryingBackupEndpoint);
@@ -317,6 +317,11 @@ bool Backend::isFirewallEnabled()
 bool Backend::isFirewallOffPending() const
 {
     return firewallStateHelper_.isOffPending();
+}
+
+bool Backend::isFirewallOnPending() const
+{
+    return firewallStateHelper_.isOnPending();
 }
 
 bool Backend::isFirewallAlwaysOn()

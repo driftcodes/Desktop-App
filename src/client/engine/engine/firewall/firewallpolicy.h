@@ -59,6 +59,11 @@ inline bool shouldApplyConnectedFirewall(bool isWanted, bool isActuallyOnQuery)
 // waiting for an off (FirewallController::isOnForRefresh).
 bool shouldSendFirewallOn(FirewallController &controller, bool forceTurnOn);
 
+// Review round 5, 1: whether the app may claim the firewall on after an on request (or a later update):
+// the helper applied the last firewallOn completely (committed), and no off was asked for since. Not
+// from the request itself, nor from a false or lost answer (absent, partly installed or unknown).
+bool isOnApplied(const FirewallController &controller);
+
 // Before reporting connected: like ensureFirewallReady, but the request applied completely must be the
 // connected-state one (resendConnected() sends it). A complete connecting-state firewall is not.
 bool ensureConnectedFirewallReady(FirewallController &controller, const std::function<void()> &resendConnected);

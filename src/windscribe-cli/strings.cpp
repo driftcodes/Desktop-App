@@ -173,13 +173,18 @@ QString protocolString(types::Protocol protocol, uint port)
     return QString("%1:%2").arg(protocol.toLongString()).arg(port);
 }
 
-QString firewallStateString(bool isFirewallOn, bool isFirewallAlwaysOn, bool isFirewallOffPending)
+QString firewallStateString(bool isFirewallOn, bool isFirewallAlwaysOn, bool isFirewallOffPending, bool isFirewallOnPending)
 {
+    // What the app established, with a request that waits for the service to confirm it.
+    const QString state = isFirewallOn ? QString("On") : QString("Off");
+    if (isFirewallOffPending) {
+        return state + QString(" (off requested, not confirmed yet)");
+    }
+    if (isFirewallOnPending) {
+        return state + QString(" (on requested, not confirmed yet)");
+    }
     if (isFirewallAlwaysOn) {
         return QString("Always On");
-    }
-    else if (isFirewallOn && isFirewallOffPending) {
-        return QString("On (off requested, not confirmed yet)");
     }
     else if (isFirewallOn) {
         return QString("On");

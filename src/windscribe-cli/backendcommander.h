@@ -39,7 +39,6 @@ private:
     IPC::Connection *connection_ = nullptr;
     QElapsedTimer connectingTimer_;
     QElapsedTimer loggedInTimer_;
-    QElapsedTimer firewallOffWait_;  // a blocking firewall off waiting for the removal to be confirmed
     quint64 captchaChallengeId_ = 0; // the captcha being answered (from the app's state)
     bool bCommandSent_ = false;
     bool isUpdateInstallerRunning_ = false;
