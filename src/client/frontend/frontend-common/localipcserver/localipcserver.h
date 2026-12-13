@@ -39,7 +39,8 @@ private slots:
     void onBackendInternetConnectivityChanged(bool connectivity);
     void onBackendMyIpChanged(const QString &ip, bool isFromDisconnectedState);
     void onBackendLoginFinished();
-    void onBackendCaptchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top);
+    void onBackendCaptchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top,
+                                  quint64 challengeId);
     void onBackendLoginError(wsnet::LoginResult code, const QString &msg);
     void onBackendLogoutFinished();
     void onBackendProtocolPortChanged(const types::Protocol &protocol, uint port);
@@ -63,6 +64,7 @@ private:
 
     bool isCaptchaRequired_ = false;
     QString asciiArt_;
+    quint64 captchaChallengeId_ = 0;
 
     UPDATE_VERSION_STATE updateState_;
     UPDATE_VERSION_ERROR updateError_;

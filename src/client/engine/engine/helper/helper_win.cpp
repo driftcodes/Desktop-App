@@ -14,6 +14,7 @@
 #include "utils/log/categories.h"
 #include "utils/winutils.h"
 #include "utils/ws_assert.h"
+#include "../../../../helper/common/protection_report_io.h"
 
 using namespace convert_utils;
 
@@ -656,26 +657,7 @@ bool Helper_win::getHelperInstanceId(std::string &id, bool &isKeepingForClient)
     return !id.empty();
 }
 
-namespace {
-template <typename Deserialize>
-bool readReport(const std::string &data, ProtectionReport &r, Deserialize deserialize)
-{
-    r = ProtectionReport();
-    if (data.empty()) {
-        return false;
-    }
-    // A report that does not deserialize whole is no report (it confirms nothing).
-    if (!deserialize(data, r.instanceId, r.isKeepingForClient, r.firewall, r.areSplitTunnelPermitsInSync,
-                     r.isFirewallWorkPending, r.isDnsBaselineInPlace, r.isSessionDnsOn, r.isSessionDnsComplete,
-                     r.sessionDnsOwner, r.isIpv6BlockInstalled, r.isIpv6Pending, r.isSplitTunnelEnabled,
-                     r.areSplitTunnelAppsResolved, r.areSplitTunnelRoutesApplied, r.firewallRules, r.dnsBaselineRules,
-                     r.sessionDnsRules, r.ipv6Rules, r.appliedDigests)) {
-        r = ProtectionReport();
-        return false;
-    }
-    return !r.instanceId.empty();
-}
-} // namespace
+using protection_report::readReport;  // the report's one field order (protection_report_io.h)
 
 bool Helper_win::getProtectionReport(ProtectionReport &report)
 {

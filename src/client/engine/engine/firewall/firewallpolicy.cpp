@@ -56,12 +56,17 @@ bool ensureConnectedFirewallReady(FirewallController &controller, const std::fun
     return isReady();
 }
 
+bool shouldSendFirewallOn(FirewallController &controller, bool forceTurnOn)
+{
+    return forceTurnOn || controller.isOnForRefresh();
+}
+
 void leaveConnection(FirewallController &controller, FirewallExceptions &exceptions,
                      const std::function<QSet<QString>()> &notConnectedIps,
                      const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig)
 {
     exceptions.clearConnectionExceptions();
-    if (controller.firewallActualState()) {
+    if (controller.isOnForRefresh()) {  // a pending firewall off stays off (review round 4, A2)
         controller.firewallOn(exceptions.connectingIp(), notConnectedIps(), allowLanTraffic, isCustomConfig, false,
                               windscribeOnlyIps());
     }

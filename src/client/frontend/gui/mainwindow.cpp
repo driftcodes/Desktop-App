@@ -1020,7 +1020,7 @@ void MainWindow::onCaptchaBackClicked()
 void MainWindow::onCaptchaResolved(const QString &captchaSolution, const std::vector<float> &captchaTrailX, const std::vector<float> &captchaTrailY)
 {
     mainWindowController_->getLoggingInWindow()->setMessage(tr("Logging you in..."));
-    backend_->continueWithCaptcha(captchaSolution, captchaTrailX, captchaTrailY);
+    backend_->continueWithCaptcha(captchaChallengeId_, captchaSolution, captchaTrailX, captchaTrailY);
 }
 
 void MainWindow::onConnectWindowNetworkButtonClick()
@@ -1756,8 +1756,10 @@ void MainWindow::onBackendInitFinished(INIT_STATE initState)
     }
 }
 
-void MainWindow::onBackendCaptchaRequired(bool /*isAsciiCaptcha*/, const QString &/*asciiArt*/, const QString &background, const QString &slider, int top)
+void MainWindow::onBackendCaptchaRequired(bool /*isAsciiCaptcha*/, const QString &/*asciiArt*/, const QString &background, const QString &slider, int top,
+                                          quint64 challengeId)
 {
+    captchaChallengeId_ = challengeId;  // the challenge shown: an answer is for it alone
     mainWindowController_->getLoggingInWindow()->showCaptcha(background, slider, top);
 }
 

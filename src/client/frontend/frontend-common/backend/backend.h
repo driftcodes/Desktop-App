@@ -37,7 +37,9 @@ public:
     void cleanup(bool isUpdating);
     void enableBFE_win();
     void login(const QString &username, const QString &password, const QString &code2fa);
-    void continueWithCaptcha(const QString &captchaSolution, const std::vector<float> &captchaTrailX, const std::vector<float> &captchaTrailY);
+    // challengeId: the captchaRequired this answers (review round 4, D).
+    void continueWithCaptcha(quint64 challengeId, const QString &captchaSolution, const std::vector<float> &captchaTrailX,
+                             const std::vector<float> &captchaTrailY);
     void signup(const QString &username, const QString &password, const QString &referringUsername, const QString &email, const QString &voucherCode);
     bool isCanLoginWithAuthHash() const;
     bool isSavedApiSettingsExists() const;
@@ -64,6 +66,7 @@ public:
     void firewallOn(bool updateHelperFirst = true);
     void firewallOff(bool updateHelperFirst = true);
     bool isFirewallEnabled();
+    bool isFirewallOffPending() const;
     bool isFirewallAlwaysOn();
     // See helperProtectionStateChanged.
     int helperProtectionState() const { return helperProtectionState_; }
@@ -218,7 +221,8 @@ signals:
 
     void gotoCustomOvpnConfigModeFinished();
 
-    void captchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top);
+    void captchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top,
+                         quint64 challengeId);
     void loginFinished();
     void tryingBackupEndpoint();
     void loginError(wsnet::LoginResult loginError, const QString &errorMessage);

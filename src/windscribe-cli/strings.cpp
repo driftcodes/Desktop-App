@@ -173,10 +173,13 @@ QString protocolString(types::Protocol protocol, uint port)
     return QString("%1:%2").arg(protocol.toLongString()).arg(port);
 }
 
-QString firewallStateString(bool isFirewallOn, bool isFirewallAlwaysOn)
+QString firewallStateString(bool isFirewallOn, bool isFirewallAlwaysOn, bool isFirewallOffPending)
 {
     if (isFirewallAlwaysOn) {
         return QString("Always On");
+    }
+    else if (isFirewallOn && isFirewallOffPending) {
+        return QString("On (off requested, not confirmed yet)");
     }
     else if (isFirewallOn) {
         return QString("On");

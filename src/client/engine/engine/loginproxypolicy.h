@@ -123,37 +123,121 @@ private:
 // cancelled login) ends it: the credentials are dropped, the session retry and the attempts in flight
 // are forgotten (SessionLoginRecovery::onLogout), and a completion that arrives for it afterwards
 // (token, captcha, connectivity) is ignored, also once a newer attempt has started.
+// Which auth token request an attempt sends (login or signup).
+enum class TokenKind { kNone, kLogin, kSignup };
+
 class LoginWork
 {
 public:
     explicit LoginWork(SessionLoginRecovery &recovery) : recovery_(recovery) {}
-    // A login or signup with credentials starts: its generation (completions carry it).
+    // A login or signup with credentials starts: its generation (completions carry it). It replaces
+    // the one before: that one's captcha can no longer be answered, and a token request it left
+    // waiting is not sent.
     uint64_t begin()
     {
         isHeld_ = true;
+        challenge_ = 0;
+        deferredToken_ = TokenKind::kNone;
         return ++generation_;
     }
     // The credentials were sent (or dropped by a blocked result): nothing of them is used again.
-    void onCredentialsUsed() { isHeld_ = false; }
-    // Logout or cancel.
+    void onCredentialsUsed()
+    {
+        isHeld_ = false;
+        challenge_ = 0;
+    }
+    // Logout or cancel. A token request still in flight stays counted: its result arrives later and is
+    // ignored (onTokenResult), unless wsnet drops it (onTokenRequestsDropped).
     void cancel()
     {
         ++generation_;
         isHeld_ = false;
+        challenge_ = 0;
+        deferredToken_ = TokenKind::kNone;
         recovery_.onLogout();
     }
     // Whether a completion of generation may still use the credentials.
     bool isCurrent(uint64_t generation) const { return isHeld_ && generation == generation_; }
-    // Whether a completion that carries no generation (wsnet's token and captcha results) may use the
-    // credentials: only while some are held (a cancel drops them; wsnet drops the results of requests
-    // made before a logout).
     bool isHeld() const { return isHeld_; }
     uint64_t generation() const { return generation_; }
+
+    // Review round 4, D: a captcha is bound to the challenge it answers. The token result that asks for
+    // one opens a challenge for the current attempt (its id goes with the captcha to the GUI or CLI and
+    // comes back with the answer); an answer is taken once, and only for the challenge still open: not
+    // after a logout, nor for an attempt that replaced it (even one waiting for its own token), nor
+    // after a newer challenge was shown.
+    uint64_t onChallengeShown()
+    {
+        challenge_ = ++lastChallenge_;
+        challengeGeneration_ = generation_;
+        return challenge_;
+    }
+    bool takeChallenge(uint64_t challengeId)
+    {
+        if (challengeId == 0 || challengeId != challenge_ || challengeGeneration_ != generation_ || !isHeld_) {
+            return false;
+        }
+        challenge_ = 0;
+        return true;
+    }
+
+    // Review round 4, D: wsnet takes one auth token request at a time and its result carries no attempt.
+    // So they go one at a time: a request while an earlier attempt's is in flight waits for that one's
+    // result (which is then ignored) and is sent after it. true: send it now.
+    bool requestToken(TokenKind kind)
+    {
+        if (tokenGeneration_ != 0) {
+            deferredToken_ = kind;
+            return false;
+        }
+        tokenGeneration_ = generation_;
+        return true;
+    }
+    // A token result arrived: whether it is the current attempt's (with its credentials still held).
+    bool onTokenResult()
+    {
+        const uint64_t requested = tokenGeneration_;
+        tokenGeneration_ = 0;
+        return requested != 0 && requested == generation_ && isHeld_;
+    }
+    // The request to send now that the slot is free (after an ignored result), once.
+    TokenKind takeDeferredToken()
+    {
+        const TokenKind kind = isHeld_ ? deferredToken_ : TokenKind::kNone;
+        deferredToken_ = TokenKind::kNone;
+        return kind;
+    }
+    // wsnet dropped the requests in flight (its logout ends the session epoch): no result comes.
+    void onTokenRequestsDropped() { tokenGeneration_ = 0; }
+    bool isTokenRequestInFlight() const { return tokenGeneration_ != 0; }
 
 private:
     SessionLoginRecovery &recovery_;
     uint64_t generation_ = 0;
     bool isHeld_ = false;
+    uint64_t lastChallenge_ = 0;
+    uint64_t challenge_ = 0;
+    uint64_t challengeGeneration_ = 0;
+    uint64_t tokenGeneration_ = 0;
+    TokenKind deferredToken_ = TokenKind::kNone;
 };
+
+// Engine::continueWithCaptcha: the answer goes out with the held credentials (login, else signup) only
+// for the challenge still open; the credentials are used once. true: sent.
+template <typename SendLogin, typename SendSignup>
+bool answerCaptcha(LoginWork &work, uint64_t challengeId, bool hasLogin, bool hasSignup, SendLogin sendLogin,
+                   SendSignup sendSignup)
+{
+    if ((!hasLogin && !hasSignup) || !work.takeChallenge(challengeId)) {
+        return false;
+    }
+    if (hasLogin) {
+        sendLogin();
+    } else {
+        sendSignup();
+    }
+    work.onCredentialsUsed();
+    return true;
+}
 
 } // namespace login_proxy

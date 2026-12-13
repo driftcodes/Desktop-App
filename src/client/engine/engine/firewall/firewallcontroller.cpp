@@ -10,6 +10,7 @@ void FirewallController::firewallOn(const QString &connectingIp, const QSet<QStr
                                     const QSet<QString> &windscribeOnlyIps)
 {
     isWanted_ = true;
+    isOffRequested_ = false;
     if (!bInitialized_) {
         bStateChanged_ = true;
     } else {
@@ -39,6 +40,7 @@ void FirewallController::commitFirewallOn(const QString &connectingIp, const QSe
 void FirewallController::firewallOff()
 {
     isWanted_ = false;
+    isOffRequested_ = true;
     if (!bInitialized_) {
         bStateChanged_ = true;
     } else {
@@ -50,6 +52,11 @@ void FirewallController::commitFirewallOff()
 {
     latestEnabledState_ = false;
     bInitialized_ = true;
+}
+
+bool FirewallController::isOnForRefresh()
+{
+    return !isOffRequested_ && firewallActualState();
 }
 
 bool FirewallController::whitelistPorts(const api_responses::StaticIpPortsVector &ports)

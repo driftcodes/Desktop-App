@@ -1,5 +1,6 @@
 #include "backendcommander.h"
 #include "clidisconnectgate.h"
+#include "types/firewallrequest.h"
 
 #include <QProcess>
 #include <QTimer>
@@ -186,27 +187,43 @@ void BackendCommander::sendCommand(IPC::CliCommands::State *state)
         IPC::CliCommands::Disconnect cmd;
         connection_->sendCommand(cmd);
     }
-    else if (cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_ON) {
-        if (state->isFirewallOn_) {
+    else if (cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_ON || cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_OFF) {
+        // From what the app established, never from a request or its acknowledgement (review round 4, A1).
+        const bool wantOn = cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_ON;
+        switch (firewall_request::cliAction(wantOn, state->isFirewallOn_, state->isFirewallOffPending_,
+                                            state->isFirewallAlwaysOn_)) {
+        case firewall_request::CliAction::kAlreadyOn:
             emit finished(0, QString("Firewall already on"));
             return;
-        }
-        IPC::CliCommands::Firewall cmd;
-        cmd.isEnable_ = true;
-        connection_->sendCommand(cmd);
-    }
-    else if (cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_OFF) {
-        if (!state->isFirewallOn_) {
+        case firewall_request::CliAction::kAlreadyOff:
             emit finished(0, QString("Firewall already off"));
             return;
-        }
-        if (state->isFirewallAlwaysOn_) {
+        case firewall_request::CliAction::kAlwaysOn:
             emit finished(1, QString("Firewall set to always on and can't be turned off"));
             return;
+        case firewall_request::CliAction::kOffPending:
+            // Requested (by this command or an earlier one), not confirmed: the firewall is still on.
+            if (cliArgs_.nonBlocking()) {
+                emit finished(0, QString("Firewall off requested; the service has not confirmed it yet (the firewall is still on). "
+                                         "Run \"windscribe-cli status\" to check."));
+                return;
+            }
+            if (!firewallOffWait_.isValid()) {
+                firewallOffWait_.start();
+            }
+            if (firewallOffWait_.elapsed() > firewall_request::kCliOffWaitMs) {
+                emit finished(1, QString("Firewall off requested, but the service has not confirmed it (the firewall is still on). "
+                                         "The app keeps the request; run \"windscribe-cli status\" to check."));
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            sendStateCommand();
+            return;
+        case firewall_request::CliAction::kSend:
+            break;
         }
-
         IPC::CliCommands::Firewall cmd;
-        cmd.isEnable_ = false;
+        cmd.isEnable_ = wantOn;
         connection_->sendCommand(cmd);
     }
     else if (cliArgs_.cliCommand() == CLI_COMMAND_SET_KEYLIMIT_BEHAVIOR) {
@@ -299,6 +316,7 @@ void BackendCommander::sendCommand(IPC::CliCommands::State *state)
         }
         cmd.code2fa_ = code2fa_;
         cmd.captchaSolution_ = captchaSolution_;
+        cmd.captchaChallengeId_ = captchaChallengeId_;
         captchaSolution_.clear();
         connection_->sendCommand(cmd);
     }
@@ -442,7 +460,7 @@ void BackendCommander::onStateResponse(IPC::Command *command)
         items << qMakePair(QString("IP"), ipString(cmd->myIp_, isVpnIp));
     }
 
-    const QString firewall = firewallStateString(cmd->isFirewallOn_, cmd->isFirewallAlwaysOn_);
+    const QString firewall = firewallStateString(cmd->isFirewallOn_, cmd->isFirewallAlwaysOn_, cmd->isFirewallOffPending_);
     items << qMakePair(QString("Firewall"), protection.isEmpty() ? firewall : firewall + " (not confirmed)");
 
     if (cmd->loginState_ == LOGIN_STATE_LOGGED_IN) {
@@ -533,10 +551,11 @@ void BackendCommander::onAcknowledge(IPC::CliCommands::Acknowledge *ackCmd)
         emit(finished(0, QString("Disconnecting. Run \"windscribe-cli status\" to check the connection status.")));
     }
     else if (cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_ON) {
-        emit(finished(0, QString("Firewall is on.")));
+        // The acknowledgement says the app took the request, not that it is done (review round 4, A1).
+        emit(finished(0, QString("Firewall on requested. Run \"windscribe-cli status\" to check the firewall state.")));
     }
     else if (cliArgs_.cliCommand() == CLI_COMMAND_FIREWALL_OFF) {
-        emit(finished(0, QString("Firewall is off.")));
+        emit(finished(0, QString("Firewall off requested. Run \"windscribe-cli status\" to check the firewall state.")));
     }
     else if (cliArgs_.cliCommand() == CLI_COMMAND_SET_KEYLIMIT_BEHAVIOR) {
         emit(finished(0, QString("Key limit behaviour is set.")));
@@ -679,6 +698,7 @@ void BackendCommander::onStateUpdated(IPC::Command *command)
             }
             QString asciiArt = QByteArray::fromBase64(cmd->asciiArt_.toUtf8());
             std::cout << asciiArt.toStdString() << std::endl;
+            captchaChallengeId_ = cmd->captchaChallengeId_;  // the answer is for this challenge alone
             captchaSolution_ = Utils::getInput(QString("Please type the numbers above to continue:"), false);
             if (captchaSolution_.isEmpty()) {
                 emit(finished(1, QString("No CAPTCHA solution entered.")));

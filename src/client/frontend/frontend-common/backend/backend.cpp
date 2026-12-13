@@ -84,6 +84,7 @@ void Backend::init()
     connect(engine_, &Engine::initFinished, this, &Backend::onEngineInitFinished);
     connect(engine_, &Engine::bfeEnableFinished, this, &Backend::onEngineBfeEnableFinished);
     connect(engine_, &Engine::firewallStateChanged, this, &Backend::onEngineFirewallStateChanged);
+    connect(engine_, &Engine::firewallOffPendingChanged, &firewallStateHelper_, &FirewallStateHelper::setFirewallOffPendingFromEngine);
     connect(engine_, &Engine::loginFinished, this, &Backend::onEngineLoginFinished);
     connect(engine_, &Engine::captchaRequired, this, &Backend::captchaRequired);
     connect(engine_, &Engine::tryingBackupEndpoint, this, &Backend::tryingBackupEndpoint);
@@ -173,9 +174,10 @@ void Backend::login(const QString &username, const QString &password, const QStr
     engine_->loginWithUsernameAndPassword(username, password, code2fa);
 }
 
-void Backend::continueWithCaptcha(const QString &captchaSolution, const std::vector<float> &captchaTrailX, const std::vector<float> &captchaTrailY)
+void Backend::continueWithCaptcha(quint64 challengeId, const QString &captchaSolution, const std::vector<float> &captchaTrailX,
+                                  const std::vector<float> &captchaTrailY)
 {
-     engine_->continueWithCaptcha(captchaSolution, captchaTrailX, captchaTrailY);
+     engine_->continueWithCaptcha(challengeId, captchaSolution, captchaTrailX, captchaTrailY);
 }
 
 void Backend::signup(const QString &username, const QString &password, const QString &referringUsername, const QString &email, const QString &voucherCode)
@@ -310,6 +312,11 @@ void Backend::firewallOff(bool updateHelperFirst)
 bool Backend::isFirewallEnabled()
 {
     return firewallStateHelper_.isEnabled();
+}
+
+bool Backend::isFirewallOffPending() const
+{
+    return firewallStateHelper_.isOffPending();
 }
 
 bool Backend::isFirewallAlwaysOn()

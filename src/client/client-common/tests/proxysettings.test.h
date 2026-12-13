@@ -33,6 +33,8 @@ private slots:
     void testEarlyProxyCorrectionRetriesOnce();
     void testObsoleteCredentialCallbacksAreDiscarded();
     void testLogoutInvalidatesPendingLoginWork();
+    void testStaleCaptchaCannotConsumeNewLogin();
+    void testTokenRequestsGoOneAtATime();
     void testOverlappingLoginsKeepTheirOwnIdentity();
     void testBlockedResultUsesTheAttemptsProxy();
 #ifdef CLI_ONLY

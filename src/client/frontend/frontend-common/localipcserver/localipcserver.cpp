@@ -6,6 +6,7 @@
 #include "ipc/server.h"
 #include "locations/locationsmodel_roles.h"
 #include "locations/model/locationsmodel.h"
+#include "types/firewallrequest.h"
 #include "utils/log/categories.h"
 #include "utils/networkingvalidation.h"
 #include "utils/utils.h"
@@ -220,17 +221,21 @@ void LocalIPCServer::onConnectionCommandCallback(IPC::Command *command, IPC::Con
         emit setIgnoreSslErrors(cmd->isEnable_);
     } else if (command->getStringId() == IPC::CliCommands::Firewall::getCommandStringId()) {
         IPC::CliCommands::Firewall *cmd = static_cast<IPC::CliCommands::Firewall *>(command);
-        if (cmd->isEnable_ && !backend_->isFirewallEnabled()) {
-            backend_->firewallOn();
-        } else if (!cmd->isEnable_ && backend_->isFirewallEnabled() && !backend_->isFirewallAlwaysOn()) {
-            backend_->firewallOff();
+        if (firewall_request::shouldForward(cmd->isEnable_, backend_->isFirewallEnabled(), backend_->isFirewallOffPending(),
+                                            backend_->isFirewallAlwaysOn())) {
+            if (cmd->isEnable_) {
+                backend_->firewallOn();
+            } else {
+                backend_->firewallOff();
+            }
         }
     } else if (command->getStringId() == IPC::CliCommands::Login::getCommandStringId()) {
         isCaptchaRequired_ = false;
         asciiArt_.clear();
         IPC::CliCommands::Login *cmd = static_cast<IPC::CliCommands::Login *>(command);
         if (!cmd->captchaSolution_.isEmpty()) {
-            backend_->continueWithCaptcha(cmd->captchaSolution_, std::vector<float>(), std::vector<float>());
+            // For the challenge the CLI was shown (its id came with the state it read).
+            backend_->continueWithCaptcha(cmd->captchaChallengeId_, cmd->captchaSolution_, std::vector<float>(), std::vector<float>());
         } else if (backend_->currentLoginState() == LOGIN_STATE_LOGGED_OUT || backend_->currentLoginState() == LOGIN_STATE_LOGIN_ERROR) {
             emit attemptLogin(cmd->username_, cmd->password_, cmd->code2fa_);
         }
@@ -366,10 +371,12 @@ void LocalIPCServer::onBackendLoginFinished()
     lastLoginError_ = wsnet::LoginResult::kSuccess;
 }
 
-void LocalIPCServer::onBackendCaptchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top)
+void LocalIPCServer::onBackendCaptchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top,
+                                              quint64 challengeId)
 {
     isCaptchaRequired_ = true;
     asciiArt_ = asciiArt;
+    captchaChallengeId_ = challengeId;
 }
 
 void LocalIPCServer::onBackendLoginError(wsnet::LoginResult code, const QString &msg)
@@ -414,6 +421,7 @@ void LocalIPCServer::sendState(IPC::Connection *connection)
     cmd.connectState_ = connectState_;
     cmd.isCaptchaRequired_ = isCaptchaRequired_;
     cmd.asciiArt_ = asciiArt_;
+    cmd.captchaChallengeId_ = captchaChallengeId_;
     cmd.connectId_ = connectId_;
     cmd.tunnelTestState_ = tunnelTestState_;
     cmd.protocol_ = protocol_;
@@ -421,6 +429,7 @@ void LocalIPCServer::sendState(IPC::Connection *connection)
     cmd.location_ = backend_->currentLocation();
     cmd.isFirewallOn_ = backend_->isFirewallEnabled();
     cmd.isFirewallAlwaysOn_ = backend_->isFirewallAlwaysOn();
+    cmd.isFirewallOffPending_ = backend_->isFirewallOffPending();
     cmd.updateState_ = updateState_;
     cmd.updateError_ = updateError_;
     cmd.updateProgress_ = updateProgress_;

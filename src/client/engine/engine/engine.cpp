@@ -248,23 +248,36 @@ void Engine::loginWithUsernameAndPassword(const QString &username, const QString
     }, Qt::QueuedConnection);
 }
 
-void Engine::continueWithCaptcha(const QString &captchaSolution, const std::vector<float> &captchaTrailX, const std::vector<float> &captchaTrailY)
+void Engine::continueWithCaptcha(quint64 challengeId, const QString &captchaSolution, const std::vector<float> &captchaTrailX,
+                                 const std::vector<float> &captchaTrailY)
 {
-    if (loginCredentials_) {
-        WSNet::instance()->apiResourcersManager()->login(loginCredentials_->username.toStdString(), loginCredentials_->password.toStdString(), loginCredentials_->code2fa.toStdString(),
-                                                         loginCredentials_->authToken.toStdString(), captchaSolution.toStdString(), captchaTrailX, captchaTrailY);
-        loginCredentials_.reset();  // no longer required
-        loginWork_.onCredentialsUsed();
-    } else if (signupCredentials_) {
-        WSNet::instance()->apiResourcersManager()->signup(signupCredentials_->username.toStdString(), signupCredentials_->password.toStdString(),
-                                                          signupCredentials_->referringUsername.toStdString(), signupCredentials_->email.toStdString(),
-                                                          signupCredentials_->voucherCode.toStdString(), signupCredentials_->authToken.toStdString(),
-                                                          captchaSolution.toStdString(), captchaTrailX, captchaTrailY);
-        signupCredentials_.reset();  // no longer required
-        loginWork_.onCredentialsUsed();
-    } else {
-        // A captcha answered after its login or signup was cancelled (logout): nothing is sent.
-        qCInfo(LOG_BASIC) << "A captcha answer arrived with no login or signup waiting for it; ignored";
+    // On the engine's thread, in order with the login work (as login and signup are).
+    QMetaObject::invokeMethod(this, [this, challengeId, captchaSolution, captchaTrailX, captchaTrailY]() {
+        continueWithCaptchaImpl(challengeId, captchaSolution, captchaTrailX, captchaTrailY);
+    }, Qt::QueuedConnection);
+}
+
+void Engine::continueWithCaptchaImpl(quint64 challengeId, const QString &captchaSolution, const std::vector<float> &captchaTrailX,
+                                     const std::vector<float> &captchaTrailY)
+{
+    // Only for the challenge still open (review round 4, D): not after a logout, nor for a newer attempt
+    // (one waiting for its token included), nor once a newer challenge was shown.
+    const bool isSent = login_proxy::answerCaptcha(
+        loginWork_, challengeId, loginCredentials_ != nullptr, signupCredentials_ != nullptr,
+        [&]() {
+            WSNet::instance()->apiResourcersManager()->login(loginCredentials_->username.toStdString(), loginCredentials_->password.toStdString(), loginCredentials_->code2fa.toStdString(),
+                                                             loginCredentials_->authToken.toStdString(), captchaSolution.toStdString(), captchaTrailX, captchaTrailY);
+            loginCredentials_.reset();  // no longer required
+        },
+        [&]() {
+            WSNet::instance()->apiResourcersManager()->signup(signupCredentials_->username.toStdString(), signupCredentials_->password.toStdString(),
+                                                              signupCredentials_->referringUsername.toStdString(), signupCredentials_->email.toStdString(),
+                                                              signupCredentials_->voucherCode.toStdString(), signupCredentials_->authToken.toStdString(),
+                                                              captchaSolution.toStdString(), captchaTrailX, captchaTrailY);
+            signupCredentials_.reset();  // no longer required
+        });
+    if (!isSent) {
+        qCInfo(LOG_BASIC) << "A captcha answer for a challenge that is no longer open; ignored";
     }
 }
 
@@ -993,17 +1006,32 @@ void Engine::checkHelperProtection()
     } else if (decision == protection_report::HealthCheck::Decision::kNone && !hasReport) {
         qCWarning(LOG_BASIC) << "No (or a malformed) protection report from the helper: not confirmed";
     }
-    confirmFirewallOffIfDone(decision == protection_report::HealthCheck::Decision::kConfirmed, hasReport, report);
+    confirmFirewallOffIfDone(hasReport, report);
     reconnectIfRestoreConfirmed();
     updateProtectionState();
 }
 
-void Engine::confirmFirewallOffIfDone(bool isConfirmed, bool hasReport, const ProtectionReport &report)
+void Engine::confirmFirewallOffIfDone(bool hasReport, const ProtectionReport &report)
 {
-    const bool isAbsent = hasReport && report.firewall == static_cast<int>(protection_report::Check::kAbsent);
-    if (firewallOffConfirmation_.onReport(isConfirmed, isAbsent, !helper_->wantedProtection().isFirewallOn)) {
+    // From the report's own firewall fields (review round 4, A1), not the overall protection verdict:
+    // an excluded program that cannot be identified keeps that warning, not the firewall on.
+    if (protection_report::onFirewallOffReport(firewallOffConfirmation_, helper_->knownInstanceId(), hasReport, report,
+                                               helper_->wantedProtection())) {
         qCInfo(LOG_BASIC) << "The helper confirms the firewall is off";
         emit firewallStateChanged(false);
+    }
+    updateFirewallOffPending();
+}
+
+void Engine::updateFirewallOffPending()
+{
+    if (firewallController_ && !firewallController_->isFirewallOffRequested()) {
+        firewallOffConfirmation_.onFirewallOnRequested();  // an on request since supersedes it
+    }
+    const bool isPending = firewallOffConfirmation_.isAwaiting();
+    if (isPending != isFirewallOffPendingShown_) {
+        isFirewallOffPendingShown_ = isPending;
+        emit firewallOffPendingChanged(isPending);
     }
 }
 
@@ -1078,7 +1106,7 @@ void Engine::restoreHelperState(const std::string &instanceId)
     }
     const int nextDelayMs = protectionHealth_.onRestoreResult(instanceId, result.isTaken, result.hasReport, result.report,
                                                               helper_->wantedProtection());
-    confirmFirewallOffIfDone(protectionHealth_.state() == protection_report::State::kConfirmed, result.hasReport, result.report);
+    confirmFirewallOffIfDone(result.hasReport, result.report);
     reconnectIfRestoreConfirmed();
     if (protectionHealth_.state() == protection_report::State::kConfirmed) {
         qCInfo(LOG_BASIC) << "This client's state is restored into helper instance" << QString::fromStdString(instanceId)
@@ -1445,7 +1473,8 @@ void Engine::connectImpl(const LocationID &locationId, const types::ConnectionSe
 
     if (engineSettings_.firewallSettings().mode == FIREWALL_MODE_AUTOMATIC && engineSettings_.firewallSettings().when == FIREWALL_WHEN_BEFORE_CONNECTION)
     {
-        bool bFirewallStateOn = firewallController_->firewallActualState();
+        // An off still waiting counts as off: Automatic mode's firewall before connecting supersedes it.
+        bool bFirewallStateOn = firewallController_->isOnForRefresh();
         if (!bFirewallStateOn) {
             qCInfo(LOG_BASIC) << "Automatic enable firewall before connection";
             firewallController_->firewallOn(
@@ -1554,6 +1583,7 @@ void Engine::cancelLoginWork()
         loginWaitForNetworkConnectivity_->disconnect(this);
         SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
     }
+    tryLoginNextConnectOrDisconnect_ = false;  // a session login deferred until online, even before login
 }
 
 void Engine::logoutImplAfterDisconnect(bool keepFirewallOn)
@@ -1567,6 +1597,7 @@ void Engine::logoutImplAfterDisconnect(bool keepFirewallOn)
 
     if (isLoggedIn_) {
         WSNet::instance()->apiResourcersManager()->logout();
+        loginWork_.onTokenRequestsDropped();  // wsnet drops the results of requests made before (its epoch)
         isLoggedIn_ = false;
         tryLoginNextConnectOrDisconnect_ = false;
     }
@@ -1681,6 +1712,9 @@ void Engine::firewallOnImpl()
 {
     updateFirewallSettings(true);
     emit firewallStateChanged(true);
+#ifdef Q_OS_WIN
+    updateFirewallOffPending();  // an off still waiting is superseded
+#endif
     updateFirewallOnBoot();
 }
 
@@ -1701,11 +1735,22 @@ void Engine::turnFirewallOff()
         qCWarning(LOG_BASIC) << "Firewall off requested, not confirmed yet (" << static_cast<int>(result)
                              << "); reported on until a check confirms it is gone";
         emit firewallStateChanged(true);
+        updateFirewallOffPending();
         if (result == protection_report::FirewallOffResult::kNotSent) {
+            // Ahead of the restore rounds' delays and the late-restore spacing (review round 4, A2):
+            // a restore already scheduled is replaced by one now. A lost helper keeps its own recovery.
+            protectionHealth_.onRemovalRequested();
+            if (isRestoreScheduled_ && !isRecoveringHelperConnection_) {
+                ++restoreGeneration_;
+                isRestoreScheduled_ = false;
+            }
             QTimer::singleShot(0, this, &Engine::checkHelperProtection);
         }
         return;
     }
+#endif
+#ifdef Q_OS_WIN
+    updateFirewallOffPending();
 #endif
     emit firewallStateChanged(false);
 }
@@ -1926,7 +1971,7 @@ void Engine::onConnectionManagerConnected()
             customConfigAllowFirewall_ && connectionManager_->isAllowFirewallAfterConnectionRuntime();
         switch (firewall_policy::afterConnected(engineSettings_.firewallSettings().mode,
                                                 engineSettings_.firewallSettings().when,
-                                                firewallController_->firewallActualState(), tunnelCarriesAllTraffic)) {
+                                                firewallController_->isOnForRefresh(), tunnelCarriesAllTraffic)) {
             case firewall_policy::AutomaticAction::TurnOn:
                 qCDebug(LOG_BASIC) << "Automatic enable firewall after connection";
                 applyConnectedFirewall();
@@ -2019,7 +2064,7 @@ void Engine::onConnectionManagerConnected()
 
     // Wanted on is enough: a status query that fails just now must not skip the connected rules.
     if (firewall_policy::shouldApplyConnectedFirewall(firewallController_->isFirewallWanted(),
-                                                      firewallController_->firewallActualState()) &&
+                                                      firewallController_->isOnForRefresh()) &&
         !isFirewallAlreadyEnabled)
     {
         applyConnectedFirewall();
@@ -3266,10 +3311,13 @@ void Engine::onApiResourcesManagerServerCredentialsFetched()
 
 void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
 {
-    if (!login_proxy::hasCredentialsForToken(loginCredentials_ != nullptr, signupCredentials_ != nullptr)) {
-        // An obsolete token result (its attempt was logged out, cancelled or replaced): nothing to
-        // continue, and nothing is sent.
-        qCWarning(LOG_BASIC) << "An auth token result arrived with no login or signup waiting for it; ignored";
+    // The result of the one token request in flight (they go one at a time, review round 4, D): an
+    // earlier attempt's (logged out, cancelled or replaced) continues nothing and sends nothing; the
+    // current attempt's request, if it waited for it, goes now.
+    if (!loginWork_.onTokenResult() ||
+        !login_proxy::hasCredentialsForToken(loginCredentials_ != nullptr, signupCredentials_ != nullptr)) {
+        qCWarning(LOG_BASIC) << "An auth token result of an attempt that was cancelled or replaced; ignored";
+        sendDeferredTokenRequest();
         return;
     }
 
@@ -3316,8 +3364,11 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
                     } else {
                         signupCredentials_->authToken = authToken.token();
                     }
+                    // Its answer is taken for this challenge only.
+                    const quint64 challengeId = loginWork_.onChallengeShown();
                     emit captchaRequired(authToken.captchaData().isAsciiCaptcha, authToken.captchaData().asciiArt,
-                                         authToken.captchaData().background, authToken.captchaData().slider, authToken.captchaData().top);
+                                         authToken.captchaData().background, authToken.captchaData().slider, authToken.captchaData().top,
+                                         challengeId);
                 } else {
                     // continue login/signup with a secure token
                     if (loginCredentials_) {
@@ -3456,7 +3507,9 @@ QSet<QString> Engine::firewallWindscribeOnlyIpsWhileNotConnected() const
 
 void Engine::updateFirewallSettings(bool forceTurnOn)
 {
-    if (forceTurnOn || firewallController_->firewallActualState()) {
+    // A refresh resends firewallOn only to a firewall that is on and not waiting for an off (review round
+    // 4, A2): an off refused before the restore, or one the helper retries, stays this client's request.
+    if (firewall_policy::shouldSendFirewallOn(*firewallController_, forceTurnOn)) {
         if (connectStateController_->currentState() != CONNECT_STATE_CONNECTED) {
             firewallController_->firewallOn(
                 firewallExceptions_.connectingIp(),
@@ -3931,17 +3984,24 @@ void Engine::loginImpl(bool isUseAuthHash, const QString &username, const QStrin
                 SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
             }
             loginWaitForNetworkConnectivity_ = new WaitForNetworkConnectivity(this, networkDetectionManager_);
+            // Each callback retires only its own wait (a newer attempt may have one by then).
+            WaitForNetworkConnectivity *wait = loginWaitForNetworkConnectivity_;
+            const auto retire = [this, wait]() {
+                if (loginWaitForNetworkConnectivity_ == wait) {
+                    SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
+                }
+            };
 
-            connect(loginWaitForNetworkConnectivity_, &WaitForNetworkConnectivity::timeoutExpired, this, [this, generation]() {
-                SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
+            connect(wait, &WaitForNetworkConnectivity::timeoutExpired, this, [this, generation, retire]() {
+                retire();
                 if (!loginWork_.isCurrent(generation)) {
                     return;  // cancelled or replaced since
                 }
                 emit loginError(LoginResult::kNoConnectivity, QString());
             });
 
-            connect(loginWaitForNetworkConnectivity_, &WaitForNetworkConnectivity::connectivityOnline, this, [this, generation]() {
-                SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
+            connect(wait, &WaitForNetworkConnectivity::connectivityOnline, this, [this, generation, retire]() {
+                retire();
                 if (!loginWork_.isCurrent(generation) || !loginCredentials_) {
                     qCInfo(LOG_BASIC) << "Connectivity is back for a login that was cancelled or replaced; ignored";
                     return;
@@ -4065,6 +4125,10 @@ void Engine::updateFirewallOnBoot()
 
 void Engine::callAuthTokenLogin(const QString &username)
 {
+    if (!loginWork_.requestToken(login_proxy::TokenKind::kLogin)) {
+        qCInfo(LOG_BASIC) << "An earlier attempt's auth token request is in flight; this login's follows its result";
+        return;
+    }
     onLoginRequestSent(login_proxy::LoginKind::kCredentials);
 #ifdef CLI_ONLY
     WSNet::instance()->apiResourcersManager()->authTokenLogin(username.toStdString(), true);
@@ -4075,12 +4139,34 @@ void Engine::callAuthTokenLogin(const QString &username)
 
 void Engine::callAuthTokenSignup(const QString &username)
 {
+    if (!loginWork_.requestToken(login_proxy::TokenKind::kSignup)) {
+        qCInfo(LOG_BASIC) << "An earlier attempt's auth token request is in flight; this signup's follows its result";
+        return;
+    }
     onLoginRequestSent(login_proxy::LoginKind::kCredentials);
 #ifdef CLI_ONLY
     WSNet::instance()->apiResourcersManager()->authTokenSignup(username.toStdString(), true);
 #else
     WSNet::instance()->apiResourcersManager()->authTokenSignup(username.toStdString(), false);
 #endif
+}
+
+void Engine::sendDeferredTokenRequest()
+{
+    switch (loginWork_.takeDeferredToken()) {
+    case login_proxy::TokenKind::kLogin:
+        if (loginCredentials_) {
+            callAuthTokenLogin(loginCredentials_->username);
+        }
+        break;
+    case login_proxy::TokenKind::kSignup:
+        if (signupCredentials_) {
+            callAuthTokenSignup(signupCredentials_->username);
+        }
+        break;
+    case login_proxy::TokenKind::kNone:
+        break;
+    }
 }
 
 void Engine::applyServerRoutingMethod()

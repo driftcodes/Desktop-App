@@ -11,6 +11,7 @@
 #include "../../../../../helper/common/dns_filter_ownership.h"
 #include "../../../../../helper/common/protection_report.h"
 #include "../../../../../windscribe-cli/clidisconnectgate.h"
+#include "types/firewallrequest.h"
 
 namespace {
 
@@ -1621,4 +1622,169 @@ void TestFirewallPolicy::testHelperRestartIsRestoredOnClient()
     // The pipe lost during a service restart is not a lost service before 30 s.
     QVERIFY(!protection_report::shouldGiveUpOnHelper(10000));
     QVERIFY(protection_report::shouldGiveUpOnHelper(30000));
+}
+
+namespace {
+// The Windows path for a firewall whose off the replacement helper refused before this client's restore:
+// Helper_win records each firewall request before it is sent (what the restore replays), the helper
+// leaves its rules in place, and FirewallController_win, the off not confirmed, invalidates its
+// committed state (so the next request is sent whatever it is).
+class RefusedOffController : public FirewallController
+{
+public:
+    RefusedOffController() : FirewallController(nullptr) {}
+    void firewallOn(const QString &connectingIp, const QSet<QString> &ips, bool allowLan, bool isCustom, bool isVpnConnected,
+                    const QSet<QString> &windscribeOnlyIps) override
+    {
+        FirewallController::firewallOn(connectingIp, ips, allowLan, isCustom, isVpnConnected, windscribeOnlyIps);
+        recorded = "on";
+        ++onCalls;
+        if (!isRefusing) {
+            isInstalled = true;
+            commitFirewallOn(connectingIp, ips, allowLan, isCustom, isVpnConnected, windscribeOnlyIps);
+        }
+    }
+    void firewallOff() override
+    {
+        FirewallController::firewallOff();
+        recorded = "off";
+        ++offCalls;
+        if (isRefusing) {
+            invalidateCommittedState();  // kNotSent: not known to be off
+        } else {
+            isInstalled = false;
+            commitFirewallOff();
+        }
+    }
+    bool firewallActualState() override { return isInstalled; }
+    void setVpnInterface_posix(const QString &) override {}
+    void setFirewallOnBoot(bool, const QSet<QString> &, bool) override {}
+
+    bool isInstalled = true;    // the kept rules
+    bool isRefusing = true;     // the instance takes only this client's restore for now
+    QString recorded = "on";    // the firewall request a restore would replay
+    int onCalls = 0;
+    int offCalls = 0;
+};
+
+void leave(RefusedOffController &controller, FirewallExceptions &exceptions)
+{
+    firewall_policy::leaveConnection(controller, exceptions,
+                                     [&exceptions]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
+                                     [&exceptions]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
+                                     true, false);
+}
+} // namespace
+
+void TestFirewallPolicy::testPendingOffSurvivesRefreshAndTeardown()
+{
+    // The user turns the firewall off; the instance refuses it before the restore.
+    RefusedOffController controller;
+    controller.firewallOff();
+    QCOMPARE(controller.recorded, QString("off"));
+    QVERIFY(controller.firewallActualState());  // the rules are still in place
+    QVERIFY(!controller.isOnForRefresh());
+    // A location or whitelist update refreshes the permits (Engine::updateFirewallSettings()): not sent.
+    QVERIFY(!firewall_policy::shouldSendFirewallOn(controller, false));
+    // Leaving a connection: the firewall is not turned back on either.
+    FirewallExceptions exceptions = makeExceptions(false);
+    leave(controller, exceptions);
+    QCOMPARE(controller.onCalls, 0);
+    QCOMPARE(controller.recorded, QString("off"));  // the restore replays the off
+    // Retries exhausted, refreshed again: still the off.
+    for (int i = 0; i < 3; ++i) {
+        QVERIFY(!firewall_policy::shouldSendFirewallOn(controller, false));
+        leave(controller, exceptions);
+    }
+    QCOMPARE(controller.recorded, QString("off"));
+    // The restore applies it (the helper removes the firewall): off, and refreshes stay off.
+    controller.isRefusing = false;
+    controller.firewallOff();  // the replay's effect on the client's view: confirmed off
+    QVERIFY(!controller.firewallActualState());
+    QVERIFY(!firewall_policy::shouldSendFirewallOn(controller, false));
+
+    // An explicit on before the replay: the latest real request wins.
+    RefusedOffController superseded;
+    superseded.firewallOff();
+    QVERIFY(firewall_policy::shouldSendFirewallOn(superseded, true));  // Engine::firewallOnImpl
+    superseded.firewallOn("", QSet<QString>{"1.2.3.4"}, true, false, false, QSet<QString>());
+    QCOMPARE(superseded.recorded, QString("on"));
+    QVERIFY(superseded.isOnForRefresh());  // and refreshes resume
+    QVERIFY(firewall_policy::shouldSendFirewallOn(superseded, false));
+
+    // Always On (and a firewall on from boot, or never turned off): refreshes as before.
+    RefusedOffController alwaysOn;
+    QVERIFY(alwaysOn.isOnForRefresh());
+    QVERIFY(firewall_policy::shouldSendFirewallOn(alwaysOn, false));
+    FirewallExceptions more = makeExceptions(false);
+    leave(alwaysOn, more);
+    QCOMPARE(alwaysOn.onCalls, 1);
+}
+
+void TestFirewallPolicy::testConfirmedOffCleansUpKeptDnsFilter()
+{
+    using namespace firewall_policy;
+    using namespace protection_report;
+    // A filter kept after a proxied session that ended in an error, the firewall on.
+    FakeDnsLeakFilterHelper helper;
+    auto filter = helper.makeController();
+    filter.onConnectRequest(true, false);
+    filter.onConnectState(CONNECT_STATE_CONNECTING, true, false);
+    filter.onConnectState(CONNECT_STATE_CONNECTED, true, false);
+    filter.onConnectState(CONNECT_STATE_DISCONNECTED, true, true);
+    QVERIFY(helper.inPlace != DnsLeakFilter::kOff);
+    // The engine's firewallStateChanged(false) handler (Engine::Engine): the filter goes with the firewall.
+    const auto onFirewallStateChanged = [&](bool isOn) {
+        if (!isOn) {
+            filter.onFirewallOff(CONNECT_STATE_DISCONNECTED);
+        }
+    };
+    // The off is refused before the restore: reported on, the filter stays.
+    FirewallOffConfirmation claim;
+    onFirewallStateChanged(!claim.onRequested(FirewallOffResult::kNotSent));
+    QVERIFY(helper.inPlace != DnsLeakFilter::kOff);
+    // The restore removes it; the next report (the excluded program still unresolved) confirms it.
+    Wanted w;
+    w.isSplitTunnelEnabled = true;
+    w.digests.assign(kStepCount, 0);
+    w.digests[kStepFirewall] = stepDigest(1, "");
+    ProtectionReport r;
+    r.instanceId = "B";
+    r.firewall = kFirewallStatusOff;
+    r.firewallRules = static_cast<int>(firewallRulesCheckForStatus(r.firewall, []() { return Check::kVerified; }));
+    r.isFirewallWorkPending = false;
+    r.dnsBaselineRules = static_cast<int>(Check::kAbsent);
+    r.isSplitTunnelEnabled = r.areSplitTunnelRoutesApplied = true;
+    r.areSplitTunnelAppsResolved = false;
+    r.appliedDigests = w.digests;
+    int offEvents = 0;
+    for (int poll = 0; poll < 3; ++poll) {
+        if (onFirewallOffReport(claim, "B", true, r, w)) {
+            ++offEvents;
+            onFirewallStateChanged(false);
+        }
+    }
+    QCOMPARE(offEvents, 1);
+    QCOMPARE(helper.inPlace, DnsLeakFilter::kOff);
+}
+
+void TestFirewallPolicy::testCliFirewallDecisionsUseEstablishedState()
+{
+    using namespace firewall_request;
+    // An off waiting for confirmation (the firewall still on): an on request goes through, both from
+    // the CLI and at the app's IPC server; another off is not sent again.
+    QVERIFY(cliAction(true, true, true, false) == CliAction::kSend);
+    QVERIFY(shouldForward(true, true, true, false));
+    QVERIFY(cliAction(false, true, true, false) == CliAction::kOffPending);
+    QVERIFY(!shouldForward(false, true, true, false));
+    // Confirmed off: on is sent; off is already done.
+    QVERIFY(cliAction(true, false, false, false) == CliAction::kSend);
+    QVERIFY(cliAction(false, false, false, false) == CliAction::kAlreadyOff);
+    // Established on, nothing waiting: as before.
+    QVERIFY(cliAction(true, true, false, false) == CliAction::kAlreadyOn);
+    QVERIFY(cliAction(false, true, false, false) == CliAction::kSend);
+    QVERIFY(shouldForward(false, true, false, false));
+    // Always On: never turned off.
+    QVERIFY(cliAction(false, true, false, true) == CliAction::kAlwaysOn);
+    QVERIFY(!shouldForward(false, true, false, true));
 }

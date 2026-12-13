@@ -54,6 +54,11 @@ inline bool shouldApplyConnectedFirewall(bool isWanted, bool isActuallyOnQuery)
     return isWanted || isActuallyOnQuery;
 }
 
+// Engine::updateFirewallSettings (review round 4, A2): whether firewallOn is sent. forceTurnOn: an actual
+// on request (the user's, or a mode's own). Otherwise only a refresh of a firewall that is on and not
+// waiting for an off (FirewallController::isOnForRefresh).
+bool shouldSendFirewallOn(FirewallController &controller, bool forceTurnOn);
+
 // Before reporting connected: like ensureFirewallReady, but the request applied completely must be the
 // connected-state one (resendConnected() sends it). A complete connecting-state firewall is not.
 bool ensureConnectedFirewallReady(FirewallController &controller, const std::function<void()> &resendConnected);

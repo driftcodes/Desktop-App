@@ -283,14 +283,14 @@ public:
     {
         QByteArray arr(buf, size);
         QDataStream ds(&arr, QIODevice::ReadOnly);
-        ds >> username_ >> password_ >> code2fa_ >> captchaSolution_;
+        ds >> username_ >> password_ >> code2fa_ >> captchaSolution_ >> captchaChallengeId_;
     }
 
     std::vector<char> getData() const override
     {
         QByteArray arr;
         QDataStream ds(&arr, QIODevice::WriteOnly);
-        ds << username_ << password_ << code2fa_ << captchaSolution_;
+        ds << username_ << password_ << code2fa_ << captchaSolution_ << captchaChallengeId_;
         return std::vector<char>(arr.begin(), arr.end());
     }
 
@@ -305,6 +305,7 @@ public:
     QString password_;
     QString code2fa_;
     QString captchaSolution_;
+    quint64 captchaChallengeId_ = 0;  // the challenge captchaSolution_ answers (State::captchaChallengeId_)
 };
 
 class Logout : public Command
@@ -371,7 +372,7 @@ public:
             >> connectState_ >> isCaptchaRequired_ >> asciiArt_ >> connectId_ >> protocol_ >> port_ >> tunnelTestState_ >> location_
            >> isFirewallOn_ >> isFirewallAlwaysOn_
            >> updateState_ >> updateError_ >> updateProgress_ >> updatePath_ >> updateAvailable_
-           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_ >> helperProtectionState_;
+           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_ >> helperProtectionState_ >> isFirewallOffPending_ >> captchaChallengeId_;
     }
 
     std::vector<char> getData() const override
@@ -382,7 +383,7 @@ public:
            << connectState_ << isCaptchaRequired_ << asciiArt_ << connectId_ << protocol_ << port_ << tunnelTestState_ << location_
            << isFirewallOn_ << isFirewallAlwaysOn_
            << updateState_ << updateError_ << updateProgress_ << updatePath_ << updateAvailable_
-           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_ << helperProtectionState_;
+           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_ << helperProtectionState_ << isFirewallOffPending_ << captchaChallengeId_;
         return std::vector<char>(arr.begin(), arr.end());
     }
 
@@ -421,6 +422,8 @@ public:
     // Windows: the helper's protection after a service restart (0 confirmed, 1 restoring, 2 not
     // confirmed). Other than 0: the connection and firewall states are not claimed as they were.
     int helperProtectionState_ = 0;
+    bool isFirewallOffPending_ = false;  // an off asked for, not confirmed yet (the firewall is on meanwhile)
+    quint64 captchaChallengeId_ = 0;     // the captcha asciiArt_ shows; a Login answering it echoes it
 };
 
 class Update : public Command

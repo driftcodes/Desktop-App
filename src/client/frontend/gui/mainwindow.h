@@ -188,7 +188,8 @@ private slots:
     // backend state signals
     void onBackendInitFinished(INIT_STATE initState);
 
-    void onBackendCaptchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top);
+    void onBackendCaptchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top,
+                                  quint64 challengeId);
     void onBackendLoginFinished();
     void onBackendTryingBackupEndpoint();
     void onBackendLoginError(wsnet::LoginResult loginError, const QString &errorMessage);
@@ -425,6 +426,7 @@ private:
     int fd_;
 
     bool isLastCallWasSignup_ = false;
+    quint64 captchaChallengeId_ = 0;  // the captcha shown (its answer is for it alone)
 
     void normalizeConnectionSettings(types::ConnectionSettings &cs);
 

@@ -77,7 +77,9 @@ public:
 
     void loginWithAuthHash();
     void loginWithUsernameAndPassword(const QString &username, const QString &password, const QString &code2fa);
-    void continueWithCaptcha(const QString &captchaSolution, const std::vector<float> &captchaTrailX, const std::vector<float> &captchaTrailY);
+    // challengeId: the one captchaRequired gave (the answer is taken for that challenge only).
+    void continueWithCaptcha(quint64 challengeId, const QString &captchaSolution, const std::vector<float> &captchaTrailX,
+                             const std::vector<float> &captchaTrailY);
     bool isApiSavedSettingsExists();
 
     void signup(const QString &username, const QString &password, const QString &referringUsername, const QString &email, const QString &voucherCode);
@@ -160,7 +162,8 @@ signals:
     void initFinished(ENGINE_INIT_RET_CODE retCode, bool isCanLoginWithAuthHash, const types::EngineSettings &engineSettings);
     void bfeEnableFinished(ENGINE_INIT_RET_CODE retCode, bool isCanLoginWithAuthHash, const types::EngineSettings &engineSettings);
     void cleanupFinished();
-    void captchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top);
+    void captchaRequired(bool isAsciiCaptcha, const QString &asciiArt, const QString &background, const QString &slider, int top,
+                         quint64 challengeId);
     void loginFinished(const api_responses::PortMap &portMap);
     void tryingBackupEndpoint();
     void loginError(wsnet::LoginResult retCode, const QString &errorMessage);
@@ -188,6 +191,9 @@ signals:
     void confirmEmailFinished(bool bSuccess);
     void webSessionToken(WEB_SESSION_PURPOSE purpose, const QString &tempSessionToken);
     void firewallStateChanged(bool isEnabled);
+    // Windows: a firewall off this client asked for is not confirmed yet (the firewall is reported on
+    // meanwhile). False once confirmed, or superseded by an on request.
+    void firewallOffPendingChanged(bool isPending);
     void testTunnelResult(bool bSuccess);
     void lostConnectionToHelper();
     // Windows: after a helper restart, whether the protection this client asked for could not be
@@ -407,7 +413,9 @@ private:
     bool isHelperRecoveryOutstanding() const;
     // A firewallOff the helper did not confirm: claimed only once a report finds the firewall gone.
     protection_report::FirewallOffConfirmation firewallOffConfirmation_;
-    void confirmFirewallOffIfDone(bool isConfirmed, bool hasReport, const ProtectionReport &report);
+    void confirmFirewallOffIfDone(bool hasReport, const ProtectionReport &report);
+    void updateFirewallOffPending();
+    bool isFirewallOffPendingShown_ = false;
     // Bumped when another instance answers and with every restore scheduled: a timer of an older
     // generation does nothing when it fires.
     quint64 restoreGeneration_ = 0;
@@ -543,6 +551,9 @@ private:
     // Generation of the credentials work; cancelLoginWork() ends it (logout).
     login_proxy::LoginWork loginWork_{sessionLoginRecovery_};
     void cancelLoginWork();
+    void continueWithCaptchaImpl(quint64 challengeId, const QString &captchaSolution, const std::vector<float> &captchaTrailX,
+                                 const std::vector<float> &captchaTrailY);
+    void sendDeferredTokenRequest();
     // The next session login is the one retry after the proxy was fixed (see SessionLoginRecovery).
     bool isNextLoginRetry_ = false;
     // A login request goes out now: recorded with its kind and the proxy it starts with.

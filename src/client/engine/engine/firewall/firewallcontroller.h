@@ -32,6 +32,14 @@ public:
     // Whether the firewall was last asked to be on (by firewallOn) rather than off: tells a firewall
     // that is intentionally off from one that should be on but is not (or whose state is unknown).
     bool isFirewallWanted() const { return isWanted_; }
+    // Review round 4, A2: whether a refresh of the permits (a location or whitelist update, leaving a
+    // connection, an Automatic mode's own check) treats the firewall as on. Not while a firewallOff asked
+    // since the last firewallOn waits to be applied (refused before a restore, or a removal the helper
+    // retries): the rules are still in place, but a refresh resending firewallOn would replace that off
+    // in the request a restore replays. Only an actual firewallOn supersedes it. Otherwise the actual
+    // state, as before (a firewall on from boot, Always On, or another process's session).
+    bool isOnForRefresh();
+    bool isFirewallOffRequested() const { return isOffRequested_; }
     // Whether the last firewallOn that was applied successfully (committed) was the connected-state
     // one: a complete connecting-state firewall does not count for reporting connected.
     bool isConnectedStateCommitted() const { return bInitialized_ && latestEnabledState_ && latestIsVpnConnected_; }
@@ -69,4 +77,5 @@ protected:
     bool bInitialized_;
     bool bStateChanged_;
     bool isWanted_ = false;
+    bool isOffRequested_ = false;
 };

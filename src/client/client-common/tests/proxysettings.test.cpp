@@ -365,6 +365,7 @@ struct FakeLoginEngine
     int sessionLoginsSent = 0;
     int credentialSends = 0;
     int ignoredTokenResults = 0;
+    int tokenRequestsSent = 0;  // to wsnet (one at a time: login_proxy::LoginWork::requestToken)
 
     login_proxy::LoginAttempt startSession(bool isRetry = false)
     {
@@ -375,7 +376,16 @@ struct FakeLoginEngine
     {
         hasLoginCredentials = true;  // held until the token result continues the login
         work.begin();
-        return recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, !isProxyUsable);
+        const login_proxy::LoginAttempt attempt = recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, !isProxyUsable);
+        requestToken();
+        return attempt;
+    }
+    // Engine::callAuthTokenLogin.
+    void requestToken()
+    {
+        if (work.requestToken(login_proxy::TokenKind::kLogin)) {
+            ++tokenRequestsSent;
+        }
     }
     void retryIfUsable()
     {
@@ -403,22 +413,45 @@ struct FakeLoginEngine
         }
         retryIfUsable();
     }
-    // The token result of a credentials attempt (onApiResourcesManagerAuthTokenFinished).
-    void onTokenResult()
+    // The token result of the request in flight (onApiResourcesManagerAuthTokenFinished): an earlier
+    // attempt's is ignored and the waiting request goes; the current attempt's continues the login, or
+    // opens a captcha challenge (its id returned; 0 otherwise).
+    uint64_t onTokenResult(bool isCaptchaRequired = false)
     {
-        if (!login_proxy::hasCredentialsForToken(hasLoginCredentials, false)) {
+        if (!work.onTokenResult() || !login_proxy::hasCredentialsForToken(hasLoginCredentials, false)) {
             ++ignoredTokenResults;
-            return;
+            if (work.takeDeferredToken() == login_proxy::TokenKind::kLogin && hasLoginCredentials) {
+                requestToken();
+            }
+            return 0;
+        }
+        if (isCaptchaRequired) {
+            return work.onChallengeShown();
         }
         ++credentialSends;
         hasLoginCredentials = false;  // sent once, then dropped
         work.onCredentialsUsed();
+        return 0;
     }
-    // Engine::cancelLoginWork: LoginWork::cancel() (the recovery's reset included), then the pointers.
-    void logout()
+    // Engine::continueWithCaptchaImpl, the sender a fake.
+    bool answerCaptcha(uint64_t challengeId)
+    {
+        return login_proxy::answerCaptcha(work, challengeId, hasLoginCredentials, false,
+                                          [this]() {
+                                              ++credentialSends;
+                                              hasLoginCredentials = false;
+                                          },
+                                          []() {});
+    }
+    // Engine::cancelLoginWork (LoginWork::cancel(), the recovery's reset included, then the pointers)
+    // and, for a session that was logged in, wsnet's logout (which drops the requests in flight).
+    void logout(bool isLoggedIn = false)
     {
         work.cancel();
-        hasLoginCredentials = work.isHeld();
+        hasLoginCredentials = false;
+        if (isLoggedIn) {
+            work.onTokenRequestsDropped();
+        }
     }
 };
 } // namespace
@@ -498,6 +531,93 @@ void TestProxySettings::testObsoleteCredentialCallbacksAreDiscarded()
     QVERIFY(login_proxy::shouldDropCredentialsOnBlocked(credentials, true));
     QVERIFY(!login_proxy::shouldDropCredentialsOnBlocked(credentials, false));
     QVERIFY(!login_proxy::shouldDropCredentialsOnBlocked(session, true));
+}
+
+void TestProxySettings::testStaleCaptchaCannotConsumeNewLogin()
+{
+    // Login A gets a captcha; the user logs out.
+    FakeLoginEngine e;
+    e.startCredentials();
+    const uint64_t challengeA = e.onTokenResult(true);
+    QVERIFY(challengeA != 0);
+    e.logout();
+    // A late answer to A's challenge: nothing is sent.
+    QVERIFY(!e.answerCaptcha(challengeA));
+    QCOMPARE(e.credentialSends, 0);
+    // Login B starts and waits for its token; the late answer to A arrives again.
+    e.startCredentials();
+    QVERIFY(!e.answerCaptcha(challengeA));
+    QCOMPARE(e.credentialSends, 0);
+    QVERIFY(e.hasLoginCredentials);  // B's credentials stay
+    // An answer with no challenge open (B is waiting for its token) is not taken either.
+    QVERIFY(!e.answerCaptcha(0));
+    QVERIFY(!e.answerCaptcha(challengeA + 1));
+    // B gets its own challenge: A's answer is still stale; B's answer is sent, once.
+    const uint64_t challengeB = e.onTokenResult(true);
+    QVERIFY(challengeB != 0 && challengeB != challengeA);
+    QVERIFY(!e.answerCaptcha(challengeA));
+    QCOMPARE(e.credentialSends, 0);
+    QVERIFY(e.answerCaptcha(challengeB));
+    QCOMPARE(e.credentialSends, 1);
+    QVERIFY(!e.answerCaptcha(challengeB));
+    QCOMPARE(e.credentialSends, 1);
+    // A newer challenge for the same attempt replaces the one shown before.
+    FakeLoginEngine f;
+    f.startCredentials();
+    const uint64_t first = f.onTokenResult(true);
+    f.work.requestToken(login_proxy::TokenKind::kLogin);  // the token asked for again
+    const uint64_t second = f.onTokenResult(true);
+    QVERIFY(!f.answerCaptcha(first));
+    QVERIFY(f.answerCaptcha(second));
+    QCOMPARE(f.credentialSends, 1);
+    // The once-only session retry is kept after a logout that ended a captcha.
+    FakeLoginEngine h;
+    h.startCredentials();
+    QVERIFY(h.onTokenResult(true) != 0);
+    h.logout();
+    h.startSession();
+    h.onBlockedResult();
+    h.onProxyChanged(true);
+    QCOMPARE(h.sessionLoginsSent, 2);
+    h.onProxyChanged(true);
+    QCOMPARE(h.sessionLoginsSent, 2);
+}
+
+void TestProxySettings::testTokenRequestsGoOneAtATime()
+{
+    // Login A's token request is in flight; logout (not logged in: wsnet keeps it); login B.
+    FakeLoginEngine e;
+    e.startCredentials();
+    QCOMPARE(e.tokenRequestsSent, 1);
+    e.logout();
+    e.startCredentials();
+    QCOMPARE(e.tokenRequestsSent, 1);  // B's waits: wsnet takes one at a time
+    // A's result arrives: ignored (it is not B's), and B's request goes now.
+    QCOMPARE(e.onTokenResult(), uint64_t(0));
+    QCOMPARE(e.ignoredTokenResults, 1);
+    QCOMPARE(e.credentialSends, 0);
+    QVERIFY(e.hasLoginCredentials);
+    QCOMPARE(e.tokenRequestsSent, 2);
+    // B's result continues B, once.
+    e.onTokenResult();
+    QCOMPARE(e.credentialSends, 1);
+    e.onTokenResult();  // a duplicate: ignored
+    QCOMPARE(e.credentialSends, 1);
+    // A session that was logged in: wsnet drops what was in flight, so the next request goes at once.
+    FakeLoginEngine f;
+    f.startCredentials();
+    f.logout(true);
+    f.startCredentials();
+    QCOMPARE(f.tokenRequestsSent, 2);
+    // A request left waiting by an attempt that is then logged out is not sent later.
+    FakeLoginEngine g;
+    g.startCredentials();
+    g.logout();
+    g.startCredentials();
+    g.logout();
+    g.onTokenResult();
+    QCOMPARE(g.tokenRequestsSent, 1);
+    QCOMPARE(g.credentialSends, 0);
 }
 
 void TestProxySettings::testLogoutInvalidatesPendingLoginWork()
