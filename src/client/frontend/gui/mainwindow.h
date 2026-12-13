@@ -219,7 +219,6 @@ private slots:
     void onBackendTestTunnelResult(bool success);
     void onBackendLostConnectionToHelper();
     void onBackendHelperProtectionStateChanged(int state);
-    bool isProtectionWarningShown_ = false;
     void onBackendHighCpuUsage(const QStringList &processesList);
     void onBackendUserWarning(USER_WARNING_TYPE userWarningType);
     void onBackendInternetConnectivityChanged(bool connectivity);
@@ -312,6 +311,7 @@ private slots:
 
 private:
     SplitTunnelFailurePolicy splitTunnelFailurePolicy_;
+    bool isProtectionWarningShown_ = false;  // the helper-protection notice is up (a data member: moc refuses one among the slots)
     // The selected location as the API knows it, which is what carries a pinned IP: Best Location is an alias and has none.
     QModelIndex selectedApiLocationIndex() const;
     void gotoWelcomeWindow();
