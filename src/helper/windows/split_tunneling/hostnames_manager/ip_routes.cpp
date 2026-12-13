@@ -6,7 +6,10 @@
 
 #include <cstring>
 #include <set>
+#include <string>
 #include <spdlog/spdlog.h>
+
+#include "ws_branding.h"
 
 namespace {
 
@@ -140,10 +143,180 @@ bool isLoopbackDestination(const types::IpAddressRange &ip)
     return route_set::isLoopbackRange(address.isV4(), address.bytes(), ip.prefixLength());
 }
 
+
+// Ownership records of the routes this helper created, so a restarted helper (the service restarted,
+// or crashed and started again) still deletes them when an exclusion is removed or the session ends,
+// rather than taking them for someone else's (route_set: a route already there is never deleted).
+// Kept in a volatile registry key under the helper's HKLM key (writable by administrators and SYSTEM
+// only): like the routes, which are not persistent, it is gone after a reboot. One value per route,
+// named after it; its data is the route's identity (prefix, interface, next hop).
+namespace route_ledger {
+
+const wchar_t *kKey = L"SOFTWARE\\" WS_SETTINGS_ORG_W L"\\" WS_SETTINGS_APP_W L"\\HelperOwnedRoutes";
+
+struct Record {
+    uint32_t family;
+    uint8_t prefix[16];
+    uint32_t prefixLength;
+    uint32_t interfaceIndex;  // the route is created by index; its LUID is not always filled in
+    uint8_t nextHop[16];
+};
+
+Record toRecord(const MIB_IPFORWARD_ROW2 &row)
+{
+    Record r;
+    std::memset(&r, 0, sizeof(r));
+    r.family = row.DestinationPrefix.Prefix.si_family;
+    if (r.family == AF_INET) {
+        std::memcpy(r.prefix, &row.DestinationPrefix.Prefix.Ipv4.sin_addr, 4);
+        std::memcpy(r.nextHop, &row.NextHop.Ipv4.sin_addr, 4);
+    } else {
+        std::memcpy(r.prefix, &row.DestinationPrefix.Prefix.Ipv6.sin6_addr, 16);
+        std::memcpy(r.nextHop, &row.NextHop.Ipv6.sin6_addr, 16);
+    }
+    r.prefixLength = row.DestinationPrefix.PrefixLength;
+    r.interfaceIndex = row.InterfaceIndex;
+    return r;
+}
+
+MIB_IPFORWARD_ROW2 toRow(const Record &r)
+{
+    MIB_IPFORWARD_ROW2 row;
+    InitializeIpForwardEntry(&row);
+    row.InterfaceLuid.Value = 0;  // looked up by index
+    row.InterfaceIndex = r.interfaceIndex;
+    row.DestinationPrefix.PrefixLength = static_cast<UINT8>(r.prefixLength);
+    row.DestinationPrefix.Prefix.si_family = static_cast<ADDRESS_FAMILY>(r.family);
+    row.NextHop.si_family = static_cast<ADDRESS_FAMILY>(r.family);
+    if (r.family == AF_INET) {
+        std::memcpy(&row.DestinationPrefix.Prefix.Ipv4.sin_addr, r.prefix, 4);
+        std::memcpy(&row.NextHop.Ipv4.sin_addr, r.nextHop, 4);
+    } else {
+        std::memcpy(&row.DestinationPrefix.Prefix.Ipv6.sin6_addr, r.prefix, 16);
+        std::memcpy(&row.NextHop.Ipv6.sin6_addr, r.nextHop, 16);
+    }
+    return row;
+}
+
+std::wstring valueName(const Record &r)
+{
+    static const wchar_t *kHex = L"0123456789abcdef";
+    std::wstring name;
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&r);
+    for (size_t i = 0; i < sizeof(r); ++i) {
+        name += kHex[bytes[i] >> 4];
+        name += kHex[bytes[i] & 0xF];
+    }
+    return name;
+}
+
+HKEY openKey(bool create)
+{
+    HKEY key = nullptr;
+    LONG ret;
+    if (create) {
+        ret = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kKey, 0, nullptr, REG_OPTION_VOLATILE, KEY_READ | KEY_WRITE, nullptr,
+                              &key, nullptr);
+    } else {
+        ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kKey, 0, KEY_READ | KEY_WRITE, &key);
+    }
+    if (ret != ERROR_SUCCESS) {
+        if (create || ret != ERROR_FILE_NOT_FOUND) {
+            spdlog::error("IpRoutes: the route ownership records could not be opened: {}", ret);
+        }
+        return nullptr;
+    }
+    return key;
+}
+
+bool record(const MIB_IPFORWARD_ROW2 &row)
+{
+    HKEY key = openKey(true);
+    if (key == nullptr) {
+        return false;
+    }
+    const Record r = toRecord(row);
+    const LONG ret = RegSetValueExW(key, valueName(r).c_str(), 0, REG_BINARY, reinterpret_cast<const BYTE *>(&r), sizeof(r));
+    RegCloseKey(key);
+    if (ret != ERROR_SUCCESS) {
+        spdlog::error("IpRoutes: the route's ownership could not be recorded: {}", ret);
+        return false;
+    }
+    return true;
+}
+
+void forget(const MIB_IPFORWARD_ROW2 &row)
+{
+    HKEY key = openKey(false);
+    if (key == nullptr) {
+        return;
+    }
+    const LONG ret = RegDeleteValueW(key, valueName(toRecord(row)).c_str());
+    RegCloseKey(key);
+    if (ret != ERROR_SUCCESS && ret != ERROR_FILE_NOT_FOUND) {
+        // A record left behind is checked against the routing table before it is adopted again.
+        spdlog::warn("IpRoutes: a route's ownership record could not be deleted: {}", ret);
+    }
+}
+
+std::vector<Record> readAll()
+{
+    std::vector<Record> records;
+    HKEY key = openKey(false);
+    if (key == nullptr) {
+        return records;
+    }
+    for (DWORD i = 0;; ++i) {
+        wchar_t name[256];
+        DWORD nameLength = 256;
+        Record r;
+        DWORD size = sizeof(r);
+        DWORD type = 0;
+        const LONG ret = RegEnumValueW(key, i, name, &nameLength, nullptr, &type, reinterpret_cast<BYTE *>(&r), &size);
+        if (ret == ERROR_NO_MORE_ITEMS) {
+            break;
+        }
+        if (ret == ERROR_SUCCESS && type == REG_BINARY && size == sizeof(r) && (r.family == AF_INET || r.family == AF_INET6)) {
+            records.push_back(r);
+        }
+    }
+    RegCloseKey(key);
+    return records;
+}
+
+} // namespace route_ledger
+
 } // namespace
 
 IpRoutes::IpRoutes()
 {
+    adoptRecordedRoutes();
+}
+
+void IpRoutes::adoptRecordedRoutes()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    for (const auto &record : route_ledger::readAll()) {
+        MIB_IPFORWARD_ROW2 row = route_ledger::toRow(record);
+        MIB_IPFORWARD_ROW2 existing = row;
+        const DWORD lookup = GetIpForwardEntry2(&existing);
+        // Exactly the recorded route (family, prefix, interface, next hop address): created by this
+        // helper before.
+        const route_ledger::Record found = route_ledger::toRecord(existing);
+        if (lookup == NO_ERROR && existing.InterfaceIndex == record.interfaceIndex && found.family == record.family &&
+            found.prefixLength == record.prefixLength &&
+            std::memcmp(found.prefix, record.prefix, sizeof(found.prefix)) == 0 &&
+            std::memcmp(found.nextHop, record.nextHop, sizeof(found.nextHop)) == 0) {
+            const types::IpAddressRange key = toRange(existing.DestinationPrefix);
+            if (key.isValid()) {
+                spdlog::info("IpRoutes: owning again the route for {} created before the restart", key.toString());
+                routes_.adopt(key, existing);
+                continue;
+            }
+        }
+        // Gone (the adapter went, or it was deleted): nothing to own.
+        route_ledger::forget(row);
+    }
 }
 
 bool IpRoutes::setIps(const types::IpAddress &gatewayIp,
@@ -238,6 +411,18 @@ bool IpRoutes::setIps(const types::IpAddress &gatewayIp,
 
         const DWORD status = CreateIpForwardEntry2(&row);
         if (status == NO_ERROR) {
+            if (!route_ledger::record(row)) {
+                // Not recorded: a restarted helper would take it for someone else's and never delete
+                // it. Not created, then (not in place; retried with the next update).
+                MIB_IPFORWARD_ROW2 copy = row;
+                const DWORD undo = DeleteIpForwardEntry2(&copy);
+                if (undo != NO_ERROR) {
+                    spdlog::error("IpRoutes::setIps(), the unrecorded route for {} could not be deleted: {}", ip.toString(), undo);
+                    row = copy;
+                    return route_set::CreateResult::kCreated;  // tracked, so deleted again with the next update
+                }
+                return route_set::CreateResult::kFailed;
+            }
             return route_set::CreateResult::kCreated;
         }
         if (status == ERROR_OBJECT_ALREADY_EXISTS) {
@@ -283,10 +468,12 @@ route_set::DeleteResult IpRoutes::removeRoute(const MIB_IPFORWARD_ROW2 &row)
     MIB_IPFORWARD_ROW2 copy = row;
     const DWORD status = DeleteIpForwardEntry2(&copy);
     if (status == NO_ERROR) {
+        route_ledger::forget(row);
         return route_set::DeleteResult::kDeleted;
     }
     if (status == ERROR_NOT_FOUND) {
         spdlog::info("IpRoutes: DeleteIpForwardEntry2 did not find the route");
+        route_ledger::forget(row);
         return route_set::DeleteResult::kNotFound;
     }
     // Kept and deleted again on the next update or clear.

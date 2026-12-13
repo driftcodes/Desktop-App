@@ -72,6 +72,7 @@ bool Helper::onInit()
 
     setStatus(SERVICE_START_PENDING);
 
+    initHelperInstanceId();
     applyFirewallStateAtStart();
 
     return true;
@@ -92,22 +93,44 @@ void Helper::runService()
     clientPipe_.closeHandle();
 
     setStatus(SERVICE_STOP_PENDING, 1000);
+    stopClientKeepWatcher();
 
-    // Turn off split tunneling
-    ConnectStatus connectStatus = { 0 };
-    connectStatus.isConnected = false;
-    SplitTunneling::instance().setConnectStatus(connectStatus);
+    // A stop while the client may still run (a service restart, or an upgrade's stop) keeps every
+    // protection for the next instance, which keeps it until the client restores its state: the main
+    // firewall with its split-tunnel permits, the DNS baseline, the session DNS filter, the IPv6
+    // block. Releasing them here is what dropped the RDP and LAN exclusions in run #29's 7.1.
+    const scoped_permits::ClientPresence presence = Utils::clientPresence();
+    const bool isKeeping = scoped_permits::keepProtectionAtStop(isWindowsShutdown_, presence);
+    spdlog::info("Helper stopping: Windows shutdown {}, client presence {}, protection kept {}", isWindowsShutdown_.load(),
+                 static_cast<int>(presence), isKeeping);
+
+    if (isKeeping) {
+        // Not the all-zero connect status: that turns split tunneling off, which deletes the
+        // firewall's permits for the excluded apps and addresses while its blocks stay.
+        SplitTunneling::instance().releaseKeepingPermits();
+    } else {
+        // Turn off split tunneling
+        ConnectStatus connectStatus = { 0 };
+        connectStatus.isConnected = false;
+        SplitTunneling::instance().setConnectStatus(connectStatus);
+    }
 
     setStatus(SERVICE_STOP_PENDING, 1000);
 
     // Since we cannot control the order of destruction of these singletons, ensure they do not attempt
     // to reference the FwpmWrapper after it is released.
-    DnsFirewall::instance().release();
+    if (isKeeping) {
+        DnsFirewall::instance().releaseKeepingRules();
+    } else {
+        DnsFirewall::instance().release();
+    }
     FirewallFilter::instance().release();
 
     setStatus(SERVICE_STOP_PENDING, 1000);
-    Ipv6Firewall::instance().release();
-    SplitTunneling::instance().release();
+    if (!isKeeping) {
+        Ipv6Firewall::instance().release();
+        SplitTunneling::instance().release();
+    }
 
     ActiveProcesses::instance().release();
     ExecuteCmd::instance().release();
@@ -128,6 +151,7 @@ void Helper::onStopRequest()
 void Helper::onWindowsShutdown()
 {
     spdlog::info("Windows shutdown notification received");
+    isWindowsShutdown_ = true;
     stop();
 }
 

@@ -2,13 +2,17 @@
 #include "process_command.h"
 
 #include <aclapi.h>
+#include <objbase.h>
+#include <chrono>
 #include <codecvt>
+#include <condition_variable>
 #include <filesystem>
 #include <locale>
 #include <mutex>
 #include <optional>
 #include <spdlog/spdlog.h>
 #include <sstream>
+#include <thread>
 
 #include <WinSock2.h>
 #include <ws2ipdef.h>
@@ -28,6 +32,7 @@
 #include "ikev2ipsec.h"
 #include "ikev2route.h"
 #include "network_validation.h"
+#include "../common/protection_report.h"
 #include "../common/openvpn_proxy_args.h"
 #include "ipv6_firewall.h"
 #include "macaddressspoof.h"
@@ -54,8 +59,15 @@ struct SPLIT_TUNNELING_PARS
     SPLIT_TUNNELING_PARS() : isEnabled(false), isExclude(true), isVpnConnected(false) {}
 } g_SplitTunnelingPars;
 
+bool isCommandAllowedNow(HelperCommand cmdId);
+
 std::string processCommand(HelperCommand cmdId, const std::string &pars, HANDLE clientPipe)
 {
+    // After a restart that kept a client's rules, only its restore (or firewallOff) and queries are
+    // taken until it restores (see scoped_permits::isAllowedWhileKeeping).
+    if (!isCommandAllowedNow(cmdId)) {
+        return std::string();
+    }
     // These commands need the caller's pipe so they can act as that user. Dispatched directly
     // rather than through kCommands (whose handlers take only the serialized parameters).
     if (cmdId == HelperCommand::executeOpenVPN) {
@@ -248,14 +260,10 @@ std::string executeTaskKill(const std::string &pars)
             res.success = true;
             return serializeResult(res.success, res.exitCode, res.output);
         }
-        // Fallback for an orphaned daemon whose handle we no longer hold (e.g. after helper restart).
-        std::wstringstream killCmd;
-        killCmd << Utils::getSystemDir() << L"\\taskkill.exe /f /t /im " WS_PRODUCT_NAME_LOWER_W L"openvpn.exe";
-        res = ExecuteCmd::instance().executeBlockingCmd(killCmd.str());
-        if (res.success && res.exitCode != 0) {
-            // taskkill also exits non-zero when no matching process exists, so this is not necessarily a failure.
-            spdlog::warn(L"executeTaskKill - taskkill fallback exited with code {}: {}", res.exitCode, res.output);
-        }
+        // Fallback for an orphaned daemon whose handle we no longer hold (e.g. after a helper restart
+        // or crash: nothing ends OpenVPN with the helper). Only Windscribe's own OpenVPN, by its full
+        // path in the install directory; a process of the same name elsewhere is not ours.
+        res.success = Utils::terminateInstalledProcesses(WS_PRODUCT_NAME_LOWER_W L"openvpn.exe");
     }
     else {
         spdlog::error(L"executeTaskKill, invalid ID received {}", (int)target);
@@ -326,11 +334,14 @@ scoped_permits::BootSettingWrites g_bootSettingWrites;
 // Service start without a DNS baseline: the firewall kept from before must lose its LAN permit until
 // the client's next firewallOn/Off (which clear this).
 bool g_isStartupLanHoldPending = false;
+// This helper process, for the client to tell a restarted helper (whose state starts empty) from the
+// one it has been talking to. Set once at service start.
+std::string g_helperInstanceId;
 
-bool applyFirewallOn(const FirewallOnRequest &request, bool holdLanPermit)
+bool applyFirewallOn(const FirewallOnRequest &request, bool holdLanPermit, bool requireComplete = false)
 {
     return FirewallFilter::instance().on(request.connectingIp.c_str(), request.ips, request.windscribeOnlyIps,
-                                         request.allowLanTraffic, request.isCustomConfig, holdLanPermit);
+                                         request.allowLanTraffic, request.isCustomConfig, holdLanPermit, requireComplete);
 }
 
 void registerBaselineReadyCallback()
@@ -366,6 +377,18 @@ void runFirewallAction(scoped_permits::PendingFirewallWork::Action action)
     }
     if (action == Action::kRemoveBaseline) {
         DnsFirewall::instance().setBaselineEnabled(false);
+        // No client owns the session's rules any more (a keep that ended without a client, or a
+        // start without one): the session DNS filter and the IPv6 block go after the firewall.
+        if (g_pendingFirewallWork.isSessionCleanupDue()) {
+            const bool isDnsRemoved = DnsFirewall::instance().disable(DnsLeakFilterOwner::kAny);
+            if (!Ipv6Firewall::instance().enableIPv6()) {
+                spdlog::error("No client: the IPv6 block could not be lifted yet; retrying");
+            }
+            if (!isDnsRemoved) {
+                spdlog::error("No client: the session DNS filter could not be removed yet; retrying");
+            }
+            g_pendingFirewallWork.onSessionCleanedUp(isDnsRemoved);
+        }
     } else if (action == Action::kAdoptBaseline) {
         // The firewall kept from before (Always On): so is its DNS baseline, if it is verifiably
         // there; otherwise one is built, and if that fails the firewall's LAN permit is held back
@@ -399,17 +422,123 @@ void applyFirewallStateAtStart()
     std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
     const scoped_permits::BootSetting setting = FirewallOnBootManager::instance().setting();
     const scoped_permits::FirewallStatus status = FirewallFilter::instance().firewallStatus();
+    scoped_permits::ClientPresence presence = scoped_permits::ClientPresence::kAbsent;
     if (setting == scoped_permits::BootSetting::kUnreadable) {
         // Not read as "disabled": that would turn the saved Always On firewall off, DNS block included.
         spdlog::error("Service start: the Always On setting could not be read; the saved rules stay, retrying");
     } else if (setting == scoped_permits::BootSetting::kDisabled) {
-        spdlog::info("Firewall on boot is not enabled, turning off firewall");
+        // A client already running means this is a restart of the helper inside its session (a
+        // service restart, or a crash and a new start), not a boot: what it had in place is kept for
+        // it to restore. Unknown counts as running.
+        presence = Utils::clientPresence();
+        if (presence == scoped_permits::ClientPresence::kAbsent) {
+            spdlog::info("Firewall on boot is not enabled, turning off firewall");
+        } else {
+            spdlog::info("Firewall on boot is not enabled, but a client is running ({}): the firewall and the session's "
+                         "rules are kept for it to restore",
+                         presence == scoped_permits::ClientPresence::kPresent ? "found" : "cannot be ruled out");
+        }
     } else if (status == scoped_permits::FirewallStatus::kUnknown) {
         // Not read as "off": that would remove the DNS baseline while the saved firewall, LAN
         // permit included, may still be in force.
         spdlog::error("Service start: the firewall's state could not be read; the saved rules stay, retrying");
     }
-    runFirewallAction(g_pendingFirewallWork.atStart(setting, status));
+    runFirewallAction(g_pendingFirewallWork.atStart(setting, status, presence));
+    if (g_pendingFirewallWork.isKeepingForClient()) {
+        startClientKeepWatcher();
+    }
+}
+
+namespace {
+std::mutex g_keepWatcherMutex;
+std::condition_variable g_keepWatcherCondition;
+bool g_isKeepWatcherStopping = false;
+// Cleared by the watcher under g_firewallOnMutex as it ends: a caller holding that mutex reads it
+// right (and may join the ended thread without waiting on that mutex).
+bool g_isKeepWatcherRunning = false;
+std::thread g_keepWatcher;
+} // namespace
+
+// Called with g_firewallOnMutex held (the start decision, its retry, a restore that keeps).
+void startClientKeepWatcher()
+{
+    std::lock_guard<std::mutex> lock(g_keepWatcherMutex);
+    if (g_isKeepWatcherRunning || g_isKeepWatcherStopping) {
+        return;
+    }
+    if (g_keepWatcher.joinable()) {
+        g_keepWatcher.join();  // ended (it cleared the flag under g_firewallOnMutex, which is held here)
+    }
+    g_isKeepWatcherRunning = true;
+    // While the rules are kept for a client: every 5 s, whether it is still running. Only a client
+    // found absent ends the keep from here (unknown never does, however long it lasts); the client's
+    // restore or firewallOff end it otherwise.
+    g_keepWatcher = std::thread([]() {
+        scoped_permits::ClientPresence last = scoped_permits::ClientPresence::kPresent;
+        int unknownChecks = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(g_keepWatcherMutex);
+                if (g_keepWatcherCondition.wait_for(lock, std::chrono::seconds(5), []() { return g_isKeepWatcherStopping; })) {
+                    g_isKeepWatcherRunning = false;
+                    return;
+                }
+            }
+            std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
+            const auto stopRunning = []() {
+                std::lock_guard<std::mutex> lock(g_keepWatcherMutex);
+                g_isKeepWatcherRunning = false;
+            };
+            if (!g_pendingFirewallWork.isKeepingForClient()) {
+                spdlog::info("Keep for client: ended by the client");
+                stopRunning();
+                return;
+            }
+            const scoped_permits::ClientPresence presence = Utils::clientPresence();
+            if (presence == scoped_permits::ClientPresence::kUnknown) {
+                if (unknownChecks++ % 12 == 0) {
+                    spdlog::warn("Keep for client: whether the client runs cannot be read; the rules stay");
+                }
+            } else {
+                unknownChecks = 0;
+            }
+            if (presence != last) {
+                spdlog::info("Keep for client: client presence {}", static_cast<int>(presence));
+                last = presence;
+            }
+            runFirewallAction(g_pendingFirewallWork.onPresenceChecked(presence));
+            if (!g_pendingFirewallWork.isKeepingForClient()) {
+                spdlog::info("Keep for client: no client is running; the firewall and the session's rules are removed");
+                stopRunning();
+                return;
+            }
+        }
+    });
+}
+
+void stopClientKeepWatcher()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_keepWatcherMutex);
+        g_isKeepWatcherStopping = true;
+    }
+    g_keepWatcherCondition.notify_all();
+    if (g_keepWatcher.joinable()) {
+        g_keepWatcher.join();
+    }
+}
+
+void initHelperInstanceId()
+{
+    GUID guid;
+    if (::CoCreateGuid(&guid) == S_OK) {
+        const std::wstring id = Utils::guidToStr(guid);
+        g_helperInstanceId.assign(id.begin(), id.end());
+    } else {
+        // Still unique enough to tell two instances apart.
+        g_helperInstanceId = std::to_string(::GetCurrentProcessId()) + "-" + std::to_string(::GetTickCount64());
+    }
+    spdlog::info("Helper instance {}", g_helperInstanceId);
 }
 
 void retryPendingFirewallWork()
@@ -419,8 +548,15 @@ void retryPendingFirewallWork()
     if (!g_pendingFirewallWork.isPending()) {
         return;
     }
-    runFirewallAction(g_pendingFirewallWork.retry(FirewallOnBootManager::instance().setting(),
-                                                  FirewallFilter::instance().firewallStatus()));
+    const scoped_permits::BootSetting setting = FirewallOnBootManager::instance().setting();
+    // Read only when it can matter: a start decision still pending with Always On disabled.
+    const scoped_permits::ClientPresence presence = setting == scoped_permits::BootSetting::kDisabled
+        ? Utils::clientPresence() : scoped_permits::ClientPresence::kAbsent;
+    const bool wasKeeping = g_pendingFirewallWork.isKeepingForClient();
+    runFirewallAction(g_pendingFirewallWork.retry(setting, FirewallFilter::instance().firewallStatus(), presence));
+    if (!wasKeeping && g_pendingFirewallWork.isKeepingForClient()) {
+        startClientKeepWatcher();
+    }
 }
 
 bool retryStartupLanHold()
@@ -450,7 +586,9 @@ void startStartupLanHold()
     }
 }
 
-std::string firewallOn(const std::string &pars)
+namespace {
+// requireComplete: the client's restore after a helper restart (see FirewallFilter::on).
+bool firewallOnImpl(const std::string &pars, bool requireComplete)
 {
     WS_DEBUG_TRACE_SCOPE("firewallOn");
 
@@ -496,7 +634,14 @@ std::string firewallOn(const std::string &pars)
     // closed) until the baseline gets in, and the request is reported as incomplete.
     const bool isBaselineInPlace = DnsFirewall::instance().setBaselineEnabled(true);
     FirewallOnRequest request{connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig};
-    const bool isFirewallComplete = applyFirewallOn(request, !isBaselineInPlace);
+    const bool isFirewallComplete = applyFirewallOn(request, !isBaselineInPlace, requireComplete);
+    if (requireComplete && !isFirewallComplete) {
+        // Aborted: the rules kept from the previous instance stay in force, permits included; nothing
+        // is held for a later rebuild (that would apply this incomplete set).
+        g_lanHeldRequest.reset();
+        spdlog::error("firewallOn (restore): not every permit could be added; the rules in place stay");
+        return false;
+    }
     const auto plan = scoped_permits::planFirewallOn(isBaselineInPlace, isFirewallComplete);
     if (plan.holdLanPermit) {
         g_lanHeldRequest = request;
@@ -510,7 +655,13 @@ std::string firewallOn(const std::string &pars)
     spdlog::info("firewallOn: allowLanTraffic = {}, isCustomConfig = {}, complete = {}", bAllowLanTraffic, bIsCustomConfig, plan.isComplete);
     // false: the firewall is on but some requested permits (or the DNS baseline) are missing; the
     // client reports it and sends it again.
-    return serializeResult(plan.isComplete);
+    return plan.isComplete;
+}
+} // namespace
+
+std::string firewallOn(const std::string &pars)
+{
+    return serializeResult(firewallOnImpl(pars, false));
 }
 
 std::string firewallOff(const std::string &pars)
@@ -531,6 +682,166 @@ std::string firewallOff(const std::string &pars)
     }
     spdlog::info("firewallOff: off = {}", isOff);
     return serializeResult(isOff);
+}
+
+namespace {
+scoped_permits::CommandKind commandKind(HelperCommand cmdId)
+{
+    switch (cmdId) {
+    case HelperCommand::getHelperVersion:
+    case HelperCommand::firewallActualState:
+    case HelperCommand::getWireGuardStatus:
+    case HelperCommand::isWanIkev2AdapterDisabled:
+    case HelperCommand::isIcsSupported:
+    case HelperCommand::queryBFEStatus:
+    case HelperCommand::queryRASStatus:
+    case HelperCommand::getProcessesList:
+    case HelperCommand::ssidFromInterfaceGUID:
+    case HelperCommand::getHelperInstanceId:
+    case HelperCommand::getProtectionReport:
+        return scoped_permits::CommandKind::kReadOnly;
+    case HelperCommand::restoreClientState:
+        return scoped_permits::CommandKind::kRestore;
+    case HelperCommand::firewallOff:
+        return scoped_permits::CommandKind::kFirewallOff;
+    default:
+        return scoped_permits::CommandKind::kMutating;
+    }
+}
+
+scoped_permits::RestoreStep restoreStep(HelperCommand cmdId)
+{
+    switch (cmdId) {
+    case HelperCommand::setFirewallOnBoot:
+        return scoped_permits::RestoreStep::kAlwaysOn;
+    case HelperCommand::sendConnectStatus:
+        return scoped_permits::RestoreStep::kConnectStatus;
+    case HelperCommand::setSplitTunnelingSettings:
+        return scoped_permits::RestoreStep::kSplitTunnel;
+    case HelperCommand::firewallOn:
+    case HelperCommand::firewallOff:
+        return scoped_permits::RestoreStep::kFirewall;
+    case HelperCommand::enableDnsLeaksProtection:
+    case HelperCommand::disableDnsLeaksProtection:
+        return scoped_permits::RestoreStep::kSessionDns;
+    case HelperCommand::setIPv6EnabledInFirewall:
+        return scoped_permits::RestoreStep::kIpv6;
+    default:
+        return scoped_permits::RestoreStep::kInvalid;
+    }
+}
+
+ProtectionReport protectionReport()
+{
+    std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
+    ProtectionReport report;
+    report.instanceId = g_helperInstanceId;
+    report.isKeepingForClient = g_pendingFirewallWork.isKeepingForClient();
+    report.firewall = static_cast<int>(FirewallFilter::instance().firewallStatus());
+    report.areSplitTunnelPermitsInSync = FirewallFilter::instance().areSplitTunnelPermitsInSync();
+    report.isFirewallWorkPending = g_pendingFirewallWork.isPending() || g_lanHeldRequest.has_value() || g_isStartupLanHoldPending;
+    report.isDnsBaselineInPlace = DnsFirewall::instance().isBaselineInPlace();
+    const DnsFirewall::State dns = DnsFirewall::instance().state();
+    report.isSessionDnsOn = dns.isOn;
+    report.isSessionDnsComplete = dns.isComplete;
+    report.sessionDnsOwner = static_cast<int>(dns.owner);
+    report.isIpv6BlockInstalled = Ipv6Firewall::instance().isBlockInstalled();
+    report.isIpv6Pending = Ipv6Firewall::instance().isPending();
+    const SplitTunneling::Confirmation splitTunnel = SplitTunneling::instance().confirmation();
+    report.isSplitTunnelEnabled = splitTunnel.isEnabled;
+    report.areSplitTunnelAppsResolved = splitTunnel.areAppsResolved;
+    report.areSplitTunnelRoutesApplied = splitTunnel.areRoutesApplied;
+    return report;
+}
+
+std::string serializeReport(const ProtectionReport &r)
+{
+    return serializeResult(r.instanceId, r.isKeepingForClient, r.firewall, r.areSplitTunnelPermitsInSync,
+                           r.isFirewallWorkPending, r.isDnsBaselineInPlace, r.isSessionDnsOn, r.isSessionDnsComplete,
+                           r.sessionDnsOwner, r.isIpv6BlockInstalled, r.isIpv6Pending, r.isSplitTunnelEnabled,
+                           r.areSplitTunnelAppsResolved, r.areSplitTunnelRoutesApplied);
+}
+} // namespace
+
+bool isCommandAllowedNow(HelperCommand cmdId)
+{
+    std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
+    if (!g_pendingFirewallWork.isKeepingForClient() || scoped_permits::isAllowedWhileKeeping(commandKind(cmdId))) {
+        return true;
+    }
+    spdlog::warn("Command {} refused: the client must restore its state after the helper restart first", static_cast<int>(cmdId));
+    return false;
+}
+
+std::string getHelperInstanceId(const std::string &pars)
+{
+    std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
+    return serializeResult(g_helperInstanceId, g_pendingFirewallWork.isKeepingForClient());
+}
+
+std::string getProtectionReport(const std::string &pars)
+{
+    return serializeReport(protectionReport());
+}
+
+std::string restoreClientState(const std::string &pars)
+{
+    WS_DEBUG_TRACE_SCOPE("restoreClientState");
+
+    std::string expectedInstanceId;
+    std::vector<int> commandIds;
+    std::vector<std::string> commandPars;
+    deserializePars(pars, expectedInstanceId, commandIds, commandPars);
+
+    std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
+    std::vector<std::string> answers;
+    if (expectedInstanceId != g_helperInstanceId) {
+        // Built for another instance (this one restarted again since): the client starts over.
+        spdlog::warn("restoreClientState: built for helper instance {}, this is {}; refused", expectedInstanceId, g_helperInstanceId);
+        return serializeResult(false, answers, serializeReport(protectionReport()));
+    }
+    std::vector<scoped_permits::RestoreStep> steps;
+    for (int id : commandIds) {
+        steps.push_back(restoreStep(static_cast<HelperCommand>(id)));
+    }
+    if (commandIds.size() != commandPars.size() || !scoped_permits::isValidRestoreSequence(steps)) {
+        spdlog::error("restoreClientState: the steps are not a valid restore; refused");
+        return serializeResult(false, answers, serializeReport(protectionReport()));
+    }
+
+    // Each step runs through its usual handler (same validation), in the order checked above. The
+    // firewall step must commit completely; every step is one atomic replacement of its own rules,
+    // so none of them leaves a moment without protection, and a step that fails leaves its rules as
+    // they were (kept from the previous instance).
+    bool isFirewallRestored = false;
+    for (size_t i = 0; i < commandIds.size(); ++i) {
+        const auto cmdId = static_cast<HelperCommand>(commandIds[i]);
+        std::string answer;
+        try {
+            if (cmdId == HelperCommand::firewallOn) {
+                isFirewallRestored = firewallOnImpl(commandPars[i], true);
+                answer = serializeResult(isFirewallRestored);
+            } else if (cmdId == HelperCommand::firewallOff) {
+                answer = firewallOff(commandPars[i]);
+                isFirewallRestored = !g_pendingFirewallWork.isPending();
+            } else {
+                answer = kCommands.at(cmdId)(commandPars[i]);
+            }
+        } catch (const std::exception &ex) {
+            spdlog::error("restoreClientState: step {} failed: {}", static_cast<int>(cmdId), ex.what());
+        }
+        answers.push_back(answer);
+    }
+    if (isFirewallRestored) {
+        g_pendingFirewallWork.onRestored();
+        spdlog::info("restoreClientState: the client's state is restored");
+    } else {
+        g_pendingFirewallWork.keepForClient();
+        startClientKeepWatcher();
+        spdlog::error("restoreClientState: the firewall could not be restored completely; the rules in place stay, "
+                      "kept for the client to retry");
+    }
+    return serializeResult(isFirewallRestored, answers, serializeReport(protectionReport()));
 }
 
 std::string firewallActualState(const std::string &pars)

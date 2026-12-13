@@ -106,7 +106,12 @@ enum class HelperCommand {
     resetMacAddresses,
     setOpenVpnDcoMode,
     installerStageAndVerify,
-    installerCleanupStaged
+    installerCleanupStaged,
+
+    // Windows: a restarted helper (appended, so the ids above do not move)
+    getHelperInstanceId,
+    getProtectionReport,
+    restoreClientState
 };
 
 

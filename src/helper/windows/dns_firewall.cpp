@@ -40,6 +40,19 @@ void DnsFirewall::release()
     WSACleanup();
 }
 
+void DnsFirewall::releaseKeepingRules()
+{
+    spdlog::info("DnsFirewall: stopping with the DNS rules kept for the next helper instance");
+    stopMonitor();
+    WSACleanup();
+}
+
+DnsFirewall::State DnsFirewall::state()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return {bCurrentState_, bCurrentState_ && !isDirty_, requests_.ownership().owner()};
+}
+
 namespace {
 
 // The DnsFirewall sublayer's rules in one WFP transaction (see scoped_permits::replaceDnsRules).

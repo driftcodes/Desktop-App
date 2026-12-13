@@ -24,6 +24,16 @@ public:
     ~DnsFirewall();
 
     void release();
+    // A helper stop that keeps protection for the next instance (scoped_permits::keepProtectionAtStop):
+    // the rules stay in place; only the monitor stops.
+    void releaseKeepingRules();
+    // For the protection report.
+    struct State {
+        bool isOn;        // this process's rules are in place
+        bool isComplete;  // and not incomplete or failed
+        DnsLeakFilterOwner owner;
+    };
+    State state();
 
     // false when the rules could not be removed; they then stay whole. Requests are carried out for
     // the filter's current owner only (DnsLeakFilterOwnership); others are ignored and return true /

@@ -28,8 +28,10 @@ public:
     // programs are unknown, so windscribeOnlyIps get no permit); the firewall is on either way.
     // bHoldLanPermit: turn the firewall on without its LAN permit (Allow LAN / custom config), e.g.
     // while the DNS baseline that keeps DNS off the LAN is not in place yet.
+    // requireComplete (a client's restore after a helper restart): committed only with every requested
+    // permit in; otherwise aborted, so the rules in place (kept from the previous instance) stay.
     bool on(const wchar_t *connectingIp, const std::vector<std::wstring> &ips, const std::vector<std::wstring> &windscribeOnlyIps,
-            bool bAllowLocalTraffic, bool bIsCustomConfig, bool bHoldLanPermit = false);
+            bool bAllowLocalTraffic, bool bIsCustomConfig, bool bHoldLanPermit = false, bool requireComplete = false);
     // false if the firewall could not be removed completely: nothing changed then (aborted), it stays
     // whole.
     bool off();
@@ -44,6 +46,8 @@ public:
     bool currentStatus();
     // On, off, or unknown (the state could not be read).
     scoped_permits::FirewallStatus firewallStatus();
+    // The split-tunnel permits (app and IP exclusions) this instance built match the latest settings.
+    bool areSplitTunnelPermitsInSync();
 
     // split tunnelling parameters: each changes its part of the latest request, then the filters are
     // rebuilt from the whole request (see scoped_permits::SplitTunnelFilterSync)

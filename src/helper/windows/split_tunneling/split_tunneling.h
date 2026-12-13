@@ -16,6 +16,11 @@ public:
     }
 
     void release();
+    // A helper stop that keeps protection for the next instance (scoped_permits::keepProtectionAtStop):
+    // the firewall's split-tunnel permits (the excluded apps and addresses) stay; the callout and its
+    // driver service stop, and the routes this helper created are deleted (it knows them now; the
+    // tunnel they bypass ends with this stop).
+    void releaseKeepingPermits();
 
     void setSettings(bool isEnabled, bool isExclude, const std::vector<std::wstring>& apps, const std::vector<std::wstring>& ips,
                      const std::vector<std::string>& hosts, bool isAllowLanTraffic);

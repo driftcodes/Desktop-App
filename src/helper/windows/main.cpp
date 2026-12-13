@@ -48,8 +48,9 @@ static bool configureSpdlog()
 int main(int argc, char *argv[])
 {
     if ((argc == 2) && (strcmp(argv[1], "-firewall_off") == 0)) {
-        Utils::disableFirewall();
-        return 0;
+        // Non-zero unless every rule was removed: a recovery script can tell a clean-up that did not
+        // complete (and run it again) from one that did.
+        return Utils::disableFirewall() ? 0 : 1;
     }
 
     if (!configureSpdlog()) {

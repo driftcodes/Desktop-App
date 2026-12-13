@@ -28,6 +28,10 @@ public:
     bool enableIPv6();
     bool disableIPv6(bool allowLanTraffic, bool isCustomConfig);
     void retryPending();
+    // For the protection report: the block this process committed is installed, and nothing it was
+    // asked for is still pending. A helper that restarted knows nothing installed until asked.
+    bool isBlockInstalled();
+    bool isPending();
 
     // Split tunneling carve-outs in the global v6 block.
     // Inclusive: apps = tunnel-bound apps (included apps + VPN executables); everything else

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "scoped_permit_plan.h"
+#include "../common/protection_report.h"
 #include "split_tunneling/hostnames_manager/route_set.h"
 
 namespace
@@ -910,6 +911,9 @@ struct FakeHelperFirewallState {
     int failNextOffs = 0;
     int offAttempts = 0;
     bool hasLeaked = false;  // the LAN permit was ever in force without the DNS block
+    // The session's DNS filter and IPv6 block (no client owns them after a start without one).
+    bool isSessionRulesIn = true;
+    int failNextSessionCleanups = 0;
 
     scoped_permits::FirewallStatus readStatus()
     {
@@ -937,6 +941,16 @@ struct FakeHelperFirewallState {
         }
         if (action == Action::kRemoveBaseline) {
             isBaselineIn = false;
+            // As runFirewallAction: the session clean-up after the firewall and the baseline.
+            if (work.isSessionCleanupDue()) {
+                const bool isDone = failNextSessionCleanups == 0;
+                if (!isDone) {
+                    --failNextSessionCleanups;
+                } else {
+                    isSessionRulesIn = false;
+                }
+                work.onSessionCleanedUp(isDone);
+            }
         } else if (action == Action::kAdoptBaseline) {
             isAdopted = true;
         }
@@ -1623,6 +1637,452 @@ void testLoopbackRangeNeedsLoopbackPrefix()
 
 
 
+// --- Phase 2.1: a helper restart inside a client's session ---
+
+void testClientPresenceClassification()
+{
+    using scoped_permits::ClientPresence;
+    using scoped_permits::ImagePathCheck;
+    using scoped_permits::classifyClientPresence;
+    // The process list could not be read: never "no client".
+    VERIFY(classifyClientPresence(false, {}) == ClientPresence::kUnknown);
+    VERIFY(classifyClientPresence(true, {}) == ClientPresence::kAbsent);
+    // Only the client in the helper's install directory counts; one of that name elsewhere does not.
+    VERIFY(classifyClientPresence(true, {{true, ImagePathCheck::kOther}}) == ClientPresence::kAbsent);
+    VERIFY(classifyClientPresence(true, {{false, ImagePathCheck::kMatches}}) == ClientPresence::kAbsent);
+    VERIFY(classifyClientPresence(true, {{true, ImagePathCheck::kMatches}}) == ClientPresence::kPresent);
+    // A process of that name whose path cannot be read may be the client.
+    VERIFY(classifyClientPresence(true, {{true, ImagePathCheck::kUnreadable}}) == ClientPresence::kUnknown);
+    VERIFY(classifyClientPresence(true, {{true, ImagePathCheck::kOther}, {true, ImagePathCheck::kUnreadable}}) ==
+           ClientPresence::kUnknown);
+    VERIFY(classifyClientPresence(true, {{true, ImagePathCheck::kUnreadable}, {true, ImagePathCheck::kMatches}}) ==
+           ClientPresence::kPresent);
+}
+
+void testStopKeepsProtectionWhileClientMayRun()
+{
+    using scoped_permits::ClientPresence;
+    VERIFY(scoped_permits::keepProtectionAtStop(false, ClientPresence::kPresent));
+    VERIFY(scoped_permits::keepProtectionAtStop(false, ClientPresence::kUnknown));
+    VERIFY(!scoped_permits::keepProtectionAtStop(false, ClientPresence::kAbsent));
+    // Windows shutting down: released as before.
+    VERIFY(!scoped_permits::keepProtectionAtStop(true, ClientPresence::kPresent));
+    VERIFY(!scoped_permits::keepProtectionAtStop(true, ClientPresence::kUnknown));
+}
+
+// Run #29's 7.1: Always On off, a connected session with split tunneling (the RDP address excluded);
+// the helper restarts. The rules kept from the stop must stay until the client restores them.
+void testRestartWithClientKeepsFirewallAndSession()
+{
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    using scoped_permits::BootSetting;
+    using Action = scoped_permits::PendingFirewallWork::Action;
+    // Before the change the start turned the firewall off whatever ran (the two-argument atStart).
+    {
+        scoped_permits::PendingFirewallWork legacy;
+        VERIFY(legacy.atStart(BootSetting::kDisabled, FirewallStatus::kOn) == Action::kTurnOff);
+    }
+    for (ClientPresence presence : {ClientPresence::kPresent, ClientPresence::kUnknown}) {
+        FakeHelperFirewallState helper;
+        helper.isOnBootSaved = false;
+        helper.run(helper.work.atStart(BootSetting::kDisabled, FirewallStatus::kOn, presence));
+        VERIFY(helper.isFirewallOn && helper.isBaselineIn && helper.isAdopted);
+        VERIFY(helper.offAttempts == 0);
+        VERIFY(helper.work.isKeepingForClient());
+        VERIFY(!helper.work.isSessionCleanupDue());
+        // Periodic retries do not turn it off either.
+        for (int i = 0; i < 5; ++i) {
+            helper.retry();
+        }
+        VERIFY(helper.isFirewallOn && helper.offAttempts == 0 && helper.work.isKeepingForClient());
+        // The restore ends the keep.
+        helper.work.onRestored();
+        VERIFY(!helper.work.isKeepingForClient() && helper.isFirewallOn && helper.isSessionRulesIn);
+        VERIFY(!helper.hasLeaked);
+    }
+}
+
+void testUnknownPresenceNeverEndsTheKeep()
+{
+    using scoped_permits::ClientPresence;
+    using Action = scoped_permits::PendingFirewallWork::Action;
+    FakeHelperFirewallState helper;
+    helper.isOnBootSaved = false;
+    helper.run(helper.work.atStart(scoped_permits::BootSetting::kDisabled, scoped_permits::FirewallStatus::kOn,
+                                   ClientPresence::kUnknown));
+    // Hours of 5 s checks that cannot read the process list, or find the client.
+    for (int i = 0; i < 5000; ++i) {
+        const auto action = helper.work.onPresenceChecked(i % 2 ? ClientPresence::kUnknown : ClientPresence::kPresent);
+        VERIFY(action == Action::kNone);
+        helper.run(action);
+    }
+    VERIFY(helper.isFirewallOn && helper.isBaselineIn && helper.work.isKeepingForClient() && helper.offAttempts == 0);
+    VERIFY(!helper.work.isSessionCleanupDue());
+}
+
+// The client is gone (closed, or crashed with the helper): the firewall goes, then the session's DNS
+// filter and IPv6 block, which no one owns any more; never the baseline before the firewall.
+void testAbsentClientEndsKeepWithSessionCleanup()
+{
+    using scoped_permits::ClientPresence;
+    FakeHelperFirewallState helper;
+    helper.isOnBootSaved = false;
+    helper.run(helper.work.atStart(scoped_permits::BootSetting::kDisabled, scoped_permits::FirewallStatus::kOn,
+                                   ClientPresence::kPresent));
+    helper.failNextOffs = 1;
+    helper.failNextSessionCleanups = 1;
+    helper.run(helper.work.onPresenceChecked(ClientPresence::kAbsent));
+    // The removal failed: everything stays, the clean-up waits for the firewall.
+    VERIFY(helper.isFirewallOn && helper.isBaselineIn && helper.isSessionRulesIn);
+    VERIFY(!helper.work.isKeepingForClient());
+    VERIFY(!helper.work.isSessionCleanupDue());
+    VERIFY(helper.work.isPending());
+    helper.retry();
+    // Firewall and baseline gone; the DNS filter's removal failed: still due, retried.
+    VERIFY(!helper.isFirewallOn && !helper.isBaselineIn && helper.isSessionRulesIn);
+    VERIFY(helper.work.isSessionCleanupDue() && helper.work.isPending());
+    helper.retry();
+    VERIFY(!helper.isSessionRulesIn);
+    VERIFY(!helper.work.isSessionCleanupDue() && !helper.work.isPending());
+    VERIFY(!helper.hasLeaked);
+}
+
+void testStartWithoutClientCleansUpSession()
+{
+    FakeHelperFirewallState helper;
+    helper.isOnBootSaved = false;
+    helper.run(helper.work.atStart(scoped_permits::BootSetting::kDisabled, scoped_permits::FirewallStatus::kOn,
+                                   scoped_permits::ClientPresence::kAbsent));
+    VERIFY(!helper.isFirewallOn && !helper.isBaselineIn && !helper.isSessionRulesIn);
+    VERIFY(!helper.work.isKeepingForClient());
+    VERIFY(!helper.work.isSessionCleanupDue() && !helper.work.isPending());
+    // Always On enabled: no session clean-up, the firewall stays.
+    FakeHelperFirewallState alwaysOn;
+    alwaysOn.run(alwaysOn.work.atStart(scoped_permits::BootSetting::kEnabled, scoped_permits::FirewallStatus::kOn,
+                                       scoped_permits::ClientPresence::kAbsent));
+    VERIFY(alwaysOn.isFirewallOn && alwaysOn.isSessionRulesIn && !alwaysOn.work.isKeepingForClient());
+}
+
+// The Always On setting could not be read at start, then reads "disabled" while the client runs: the
+// retry must not take the client for gone.
+void testUnreadableSettingRetryChecksClient()
+{
+    using scoped_permits::BootSetting;
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    FakeHelperFirewallState helper;
+    helper.run(helper.work.atStart(BootSetting::kUnreadable, FirewallStatus::kOn, ClientPresence::kAbsent));
+    VERIFY(helper.work.isPending() && helper.isFirewallOn);
+    helper.run(helper.work.retry(BootSetting::kDisabled, FirewallStatus::kOn, ClientPresence::kPresent));
+    VERIFY(helper.isFirewallOn && helper.isBaselineIn && helper.work.isKeepingForClient() && helper.offAttempts == 0);
+    // And with the client gone by then: turned off.
+    FakeHelperFirewallState gone;
+    gone.run(gone.work.atStart(BootSetting::kUnreadable, FirewallStatus::kOn, ClientPresence::kAbsent));
+    gone.run(gone.work.retry(BootSetting::kDisabled, FirewallStatus::kOn, ClientPresence::kAbsent));
+    VERIFY(!gone.isFirewallOn && !gone.isSessionRulesIn);
+}
+
+// A restore whose firewall step did not commit leaves the keep on; the client's firewallOff ends it.
+void testFailedRestoreKeepsWaitingAndFirewallOffEndsKeep()
+{
+    FakeHelperFirewallState helper;
+    helper.isOnBootSaved = false;
+    helper.run(helper.work.atStart(scoped_permits::BootSetting::kDisabled, scoped_permits::FirewallStatus::kOn,
+                                   scoped_permits::ClientPresence::kPresent));
+    helper.work.keepForClient();
+    VERIFY(helper.work.isKeepingForClient() && helper.isFirewallOn);
+    helper.clientOff();
+    VERIFY(!helper.work.isKeepingForClient() && !helper.isFirewallOn && !helper.isBaselineIn);
+    // A client's own firewallOff does not remove the session DNS filter or IPv6 block: their own
+    // commands do (they have lifecycles of their own).
+    VERIFY(helper.isSessionRulesIn && !helper.work.isSessionCleanupDue());
+}
+
+void testCommandsRefusedWhileKeeping()
+{
+    using scoped_permits::CommandKind;
+    VERIFY(scoped_permits::isAllowedWhileKeeping(CommandKind::kReadOnly));
+    VERIFY(scoped_permits::isAllowedWhileKeeping(CommandKind::kRestore));
+    VERIFY(scoped_permits::isAllowedWhileKeeping(CommandKind::kFirewallOff));
+    // e.g. a stale firewallOn (without the split-tunnel permits) or a disable of the DNS filter.
+    VERIFY(!scoped_permits::isAllowedWhileKeeping(CommandKind::kMutating));
+}
+
+void testRestoreSequenceValidation()
+{
+    using S = scoped_permits::RestoreStep;
+    VERIFY(scoped_permits::isValidRestoreSequence({S::kFirewall}));
+    VERIFY(scoped_permits::isValidRestoreSequence({S::kAlwaysOn, S::kConnectStatus, S::kSplitTunnel, S::kFirewall,
+                                                   S::kSessionDns, S::kIpv6}));
+    VERIFY(scoped_permits::isValidRestoreSequence({S::kConnectStatus, S::kSplitTunnel, S::kFirewall, S::kIpv6}));
+    VERIFY(!scoped_permits::isValidRestoreSequence({}));
+    VERIFY(!scoped_permits::isValidRestoreSequence({S::kSplitTunnel, S::kSessionDns}));  // no firewall step
+    // The firewall before the split tunneling it builds its permits from: refused.
+    VERIFY(!scoped_permits::isValidRestoreSequence({S::kFirewall, S::kSplitTunnel}));
+    // The session DNS before the firewall (DNS-before-LAN order) or twice: refused.
+    VERIFY(!scoped_permits::isValidRestoreSequence({S::kSessionDns, S::kFirewall}));
+    VERIFY(!scoped_permits::isValidRestoreSequence({S::kFirewall, S::kFirewall}));
+    VERIFY(!scoped_permits::isValidRestoreSequence({S::kFirewall, S::kInvalid}));
+}
+
+void testRestoreFirewallMustBeComplete()
+{
+    // Ordinary firewallOn: committed with a permit missing (fail closed), reported incomplete.
+    auto plan = scoped_permits::planFirewallApply(true, true, true, false);
+    VERIFY(plan.commit && !plan.isComplete);
+    // Restore: aborted instead, so the kept rules with their permits stay in force.
+    plan = scoped_permits::planFirewallApply(true, true, true, false, true);
+    VERIFY(!plan.commit);
+    plan = scoped_permits::planFirewallApply(true, true, true, true, true);
+    VERIFY(plan.commit && plan.isComplete);
+    plan = scoped_permits::planFirewallApply(true, false, true, true, true);
+    VERIFY(!plan.commit);
+}
+
+// IpRoutes after a helper restart: the routes the previous instance created are recorded and owned
+// again; a route that was there before Windscribe (kAlreadyThere) is never recorded nor deleted.
+struct FakeRestartableRoutes {
+    std::map<std::string, std::string> *table;   // Windows' routing table: survives the restart
+    std::set<std::string> *ledger;               // the volatile registry records: survive it too
+    std::string gateway;
+    using Row = std::pair<std::string, std::string>;
+    route_set::RouteSet<std::string, Row> set;
+
+    FakeRestartableRoutes(std::map<std::string, std::string> *t, std::set<std::string> *l, const std::string &gw)
+        : table(t), ledger(l), gateway(gw)
+    {
+        // adoptRecordedRoutes(): a record whose route is still exactly in place is owned again.
+        for (auto it = ledger->begin(); it != ledger->end();) {
+            const auto route = table->find(*it);
+            if (route != table->end() && route->second == gateway) {
+                set.adopt(*it, {*it, gateway});
+                ++it;
+            } else {
+                it = ledger->erase(it);
+            }
+        }
+    }
+    route_set::DeleteResult remove(const Row &row)
+    {
+        const auto it = table->find(row.first);
+        if (it == table->end() || it->second != row.second) {
+            ledger->erase(row.first);
+            return route_set::DeleteResult::kNotFound;
+        }
+        table->erase(it);
+        ledger->erase(row.first);
+        return route_set::DeleteResult::kDeleted;
+    }
+    bool setIps(const std::set<std::string> &ips)
+    {
+        return set.apply(
+            ips, [](const std::string &) { return false; },
+            [&](const std::string &ip, Row &row) {
+                row = {ip, gateway};
+                const auto it = table->find(ip);
+                if (it != table->end()) {
+                    return it->second == gateway ? route_set::CreateResult::kAlreadyThere : route_set::CreateResult::kFailed;
+                }
+                (*table)[ip] = gateway;
+                ledger->insert(ip);
+                return route_set::CreateResult::kCreated;
+            },
+            [&](const Row &row) { return remove(row); });
+    }
+    bool clear()
+    {
+        return set.clear([&](const Row &row) { return remove(row); });
+    }
+};
+
+void testRestartedHelperDeletesItsOwnRoutes()
+{
+    const std::string gw = "192.168.31.1";
+    std::map<std::string, std::string> table = {{"198.51.100.7/32", gw}};  // there before Windscribe
+    std::set<std::string> ledger;
+    {
+        FakeRestartableRoutes before(&table, &ledger, gw);
+        VERIFY(before.setIps({"203.0.113.5/32", "203.0.113.6/32", "198.51.100.7/32"}));
+    }
+    VERIFY(table.size() == 3 && ledger.size() == 2 && ledger.count("198.51.100.7/32") == 0);
+
+    // Restart. Removing an exclusion deletes its route; the one there before stays whatever happens.
+    FakeRestartableRoutes after(&table, &ledger, gw);
+    VERIFY(after.setIps({"203.0.113.6/32", "198.51.100.7/32"}));
+    VERIFY(table.count("203.0.113.5/32") == 0 && table.count("203.0.113.6/32") == 1);
+    // The endpoint changes (the VLESS server's address): the old route goes.
+    VERIFY(after.setIps({"203.0.113.9/32", "198.51.100.7/32"}));
+    VERIFY(table.count("203.0.113.6/32") == 0 && table.count("203.0.113.9/32") == 1);
+    // Split tunneling disabled (empty list), then the session ends (clear).
+    VERIFY(after.setIps({}));
+    VERIFY(table.count("203.0.113.9/32") == 0);
+    VERIFY(table.count("198.51.100.7/32") == 1);
+    VERIFY(after.setIps({"203.0.113.10/32"}));
+    VERIFY(after.clear());
+    VERIFY(table.size() == 1 && table.count("198.51.100.7/32") == 1 && ledger.empty());
+}
+
+void testRestartedHelperClearsAdoptedRoutesAtSessionEnd()
+{
+    const std::string gw = "192.168.31.1";
+    std::map<std::string, std::string> table;
+    std::set<std::string> ledger;
+    {
+        FakeRestartableRoutes before(&table, &ledger, gw);
+        VERIFY(before.setIps({"203.0.113.5/32"}));
+    }
+    // A record whose route is gone, or now goes through another gateway (not ours): not adopted.
+    ledger.insert("203.0.113.77/32");
+    table["203.0.113.88/32"] = "10.0.0.1";
+    ledger.insert("203.0.113.88/32");
+    FakeRestartableRoutes after(&table, &ledger, gw);
+    VERIFY(ledger.count("203.0.113.77/32") == 0 && ledger.count("203.0.113.88/32") == 0);
+    VERIFY(after.clear());
+    VERIFY(table.count("203.0.113.5/32") == 0);
+    VERIFY(table.count("203.0.113.88/32") == 1);  // never deleted
+}
+
+void testProtectionReportClassification()
+{
+    using protection_report::Verdict;
+    ProtectionReport healthy;
+    healthy.instanceId = "B";
+    healthy.firewall = 0;
+    healthy.areSplitTunnelPermitsInSync = true;
+    healthy.isFirewallWorkPending = false;
+    healthy.isDnsBaselineInPlace = true;
+    healthy.isSessionDnsOn = true;
+    healthy.isSessionDnsComplete = true;
+    healthy.sessionDnsOwner = 1;
+    healthy.isIpv6BlockInstalled = true;
+    healthy.isIpv6Pending = false;
+    healthy.isSplitTunnelEnabled = true;
+    healthy.areSplitTunnelAppsResolved = true;
+    healthy.areSplitTunnelRoutesApplied = true;
+    protection_report::Wanted wanted{true, true, true, 1, true};
+    VERIFY(protection_report::classify(true, healthy, wanted) == Verdict::kHealthy);
+    VERIFY(protection_report::classify(false, healthy, wanted) == Verdict::kUnknown);
+    // The default report (nothing read) is never healthy.
+    VERIFY(protection_report::classify(true, ProtectionReport(), wanted) != Verdict::kHealthy);
+
+    ProtectionReport r = healthy;
+    r.isKeepingForClient = true;
+    VERIFY(protection_report::classify(true, r, wanted) == Verdict::kRestoreNeeded);
+    r = healthy;
+    r.firewall = 2;
+    VERIFY(protection_report::classify(true, r, wanted) == Verdict::kUnknown);
+    // The same instance, after a BFE restart removed the non-persistent split-tunnel permits.
+    r = healthy;
+    r.areSplitTunnelPermitsInSync = false;
+    VERIFY(protection_report::classify(true, r, wanted) == Verdict::kIncomplete);
+    VERIFY(protection_report::needsRestore("B", true, r, Verdict::kIncomplete));
+    r = healthy;
+    r.sessionDnsOwner = 2;
+    VERIFY(protection_report::classify(true, r, wanted) == Verdict::kIncomplete);
+    r = healthy;
+    r.isIpv6Pending = true;
+    VERIFY(protection_report::classify(true, r, wanted) == Verdict::kIncomplete);
+    r = healthy;
+    r.areSplitTunnelRoutesApplied = false;
+    VERIFY(protection_report::classify(true, r, wanted) == Verdict::kIncomplete);
+    // Not wanted: not required.
+    protection_report::Wanted offWanted;
+    ProtectionReport off;
+    off.firewall = 1;
+    VERIFY(protection_report::classify(true, off, offWanted) == Verdict::kHealthy);
+
+    // Restore triggers: a new instance even when healthy; never an unknown state or no report.
+    VERIFY(protection_report::needsRestore("A", true, healthy, Verdict::kHealthy));
+    VERIFY(!protection_report::needsRestore("B", true, healthy, Verdict::kHealthy));
+    VERIFY(!protection_report::needsRestore("B", false, healthy, Verdict::kUnknown));
+    r = healthy;
+    r.firewall = 2;
+    VERIFY(!protection_report::needsRestore("B", true, r, Verdict::kUnknown));
+}
+
+void testRestoreRoundsAndLostConnectionGrace()
+{
+    protection_report::RestoreRounds rounds;
+    VERIFY(rounds.nextDelayMs() == 0);
+    rounds.onFailed();
+    VERIFY(rounds.nextDelayMs() == 2000);
+    rounds.onFailed();
+    VERIFY(rounds.nextDelayMs() == 5000);
+    rounds.onFailed();
+    VERIFY(rounds.nextDelayMs() == 10000 && !rounds.isExhausted());
+    rounds.onFailed();
+    VERIFY(rounds.isExhausted() && rounds.nextDelayMs() == -1);
+    rounds.reset();
+    VERIFY(rounds.nextDelayMs() == 0);
+    // A helper restart takes a few seconds: not a lost service.
+    VERIFY(!protection_report::shouldGiveUpOnHelper(0));
+    VERIFY(!protection_report::shouldGiveUpOnHelper(29999));
+    VERIFY(protection_report::shouldGiveUpOnHelper(30000));
+}
+
+void testHealthCheckDecisions()
+{
+    using D = protection_report::HealthCheck::Decision;
+    ProtectionReport healthy;
+    healthy.instanceId = "A";
+    healthy.firewall = 0;
+    healthy.areSplitTunnelPermitsInSync = true;
+    healthy.isFirewallWorkPending = false;
+    healthy.isDnsBaselineInPlace = true;
+    healthy.isIpv6Pending = false;
+    protection_report::Wanted wanted;
+    wanted.isFirewallOn = true;
+
+    protection_report::HealthCheck health;
+    VERIFY(health.onReport("A", true, healthy, wanted, true) == D::kConfirmed);
+    VERIFY(health.onReport("A", false, healthy, wanted, true) == D::kNone);
+
+    // Same instance, permits gone (BFE restart): restored at the second check in a row.
+    ProtectionReport lost = healthy;
+    lost.areSplitTunnelPermitsInSync = false;
+    VERIFY(health.onReport("A", true, lost, wanted, true) == D::kNone);
+    VERIFY(health.onReport("A", true, lost, wanted, true) == D::kRestore);
+    // A transient one (a rebuild in progress) is not restored over.
+    protection_report::HealthCheck transient;
+    VERIFY(transient.onReport("A", true, lost, wanted, true) == D::kNone);
+    VERIFY(transient.onReport("A", true, healthy, wanted, true) == D::kConfirmed);
+    VERIFY(transient.onReport("A", true, lost, wanted, true) == D::kNone);
+
+    // Another instance (the helper restarted), or one keeping rules for the client: at once, even
+    // when its report looks healthy.
+    protection_report::HealthCheck restarted;
+    ProtectionReport b = healthy;
+    b.instanceId = "B";
+    VERIFY(restarted.onReport("A", true, b, wanted, true) == D::kRestore);
+    ProtectionReport keeping = b;
+    keeping.isKeepingForClient = true;
+    VERIFY(restarted.onReport("", true, keeping, wanted, true) == D::kRestore);
+    // The client is still starting: wait.
+    VERIFY(restarted.onReport("A", true, b, wanted, false) == D::kNone);
+    // Unknown firewall state: never restored over.
+    ProtectionReport unknown = b;
+    unknown.firewall = 2;
+    VERIFY(restarted.onReport("A", true, unknown, wanted, true) == D::kNone);
+
+    // Rounds: 0, 2, 5, 10 s; then not confirmed, and no more restores for that instance.
+    VERIFY(restarted.restoreDelayMs() == 0);
+    VERIFY(restarted.onRestoreResult("B", false) == 2000);
+    VERIFY(restarted.onRestoreResult("B", false) == 5000);
+    VERIFY(restarted.onRestoreResult("B", false) == 10000);
+    VERIFY(restarted.onRestoreResult("B", false) == -1);
+    VERIFY(restarted.isNotConfirmed());
+    VERIFY(restarted.onReport("A", true, b, wanted, true) == D::kNone);
+    // Yet another instance: restored again.
+    ProtectionReport c = healthy;
+    c.instanceId = "C";
+    VERIFY(restarted.onReport("A", true, c, wanted, true) == D::kRestore);
+    VERIFY(restarted.onRestoreResult("C", true) == -1);
+    VERIFY(!restarted.isNotConfirmed());
+    // Restored into C: C is known now and healthy.
+    VERIFY(restarted.onReport("C", true, c, wanted, true) == D::kConfirmed);
+}
+
 int main()
 {
     testWindscribeOnlyPermitsNeedKnownPrograms();
@@ -1668,6 +2128,22 @@ int main()
     testUnclassifiedAdapterLeavesExclusionUnconfirmed();
     testUnreadableInterfaceStateLeavesSubnetUnrouted();
     testLoopbackRangeNeedsLoopbackPrefix();
+    testClientPresenceClassification();
+    testStopKeepsProtectionWhileClientMayRun();
+    testRestartWithClientKeepsFirewallAndSession();
+    testUnknownPresenceNeverEndsTheKeep();
+    testAbsentClientEndsKeepWithSessionCleanup();
+    testStartWithoutClientCleansUpSession();
+    testUnreadableSettingRetryChecksClient();
+    testFailedRestoreKeepsWaitingAndFirewallOffEndsKeep();
+    testCommandsRefusedWhileKeeping();
+    testRestoreSequenceValidation();
+    testRestoreFirewallMustBeComplete();
+    testRestartedHelperDeletesItsOwnRoutes();
+    testRestartedHelperClearsAdoptedRoutesAtSessionEnd();
+    testProtectionReportClassification();
+    testRestoreRoundsAndLostConnectionGrace();
+    testHealthCheckDecisions();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

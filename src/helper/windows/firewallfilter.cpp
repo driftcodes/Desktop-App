@@ -19,8 +19,14 @@ void FirewallFilter::release()
 {
 }
 
+bool FirewallFilter::areSplitTunnelPermitsInSync()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return splitTunnel_.isInSync();
+}
+
 bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstring> &ips, const std::vector<std::wstring> &windscribeOnlyIps,
-                        bool bAllowLocalTraffic, bool bIsCustomConfig, bool bHoldLanPermit)
+                        bool bAllowLocalTraffic, bool bIsCustomConfig, bool bHoldLanPermit, bool requireComplete)
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
 
@@ -66,7 +72,7 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
     }
 
     const auto plan = scoped_permits::planFirewallApply(hasBegun, areDefaultBlocksAdded[0], areDefaultBlocksAdded[1],
-                                                         areOtherRulesComplete);
+                                                         areOtherRulesComplete, requireComplete);
     bool isComplete = false;
     if (plan.commit) {
         const bool isCommitted = fwpmWrapper_.endTransaction();
@@ -80,8 +86,9 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
         }
         isComplete = isCommitted && plan.isComplete;
     } else {
-        spdlog::error("FirewallFilter::on(), a default block could not be added (v4 {}, v6 {}); aborted, the rules in place stay",
-                      areDefaultBlocksAdded[0], areDefaultBlocksAdded[1]);
+        spdlog::error("FirewallFilter::on(), a default block (v4 {}, v6 {}) or a required permit (complete {}) could not be added; "
+                      "aborted, the rules in place stay",
+                      areDefaultBlocksAdded[0], areDefaultBlocksAdded[1], areOtherRulesComplete);
         fwpmWrapper_.abortTransaction();
         ids.rollback();
     }

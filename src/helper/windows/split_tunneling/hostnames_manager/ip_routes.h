@@ -43,5 +43,9 @@ public:
 private:
     std::recursive_mutex mutex_;
     route_set::RouteSet<types::IpAddressRange, MIB_IPFORWARD_ROW2> routes_;
+    // Deletes the route; its ownership record goes once the route is gone.
     static route_set::DeleteResult removeRoute(const MIB_IPFORWARD_ROW2 &row);
+    // The routes a previous helper instance created (recorded) and that are still exactly in place:
+    // owned again. Records of routes that are gone are dropped.
+    void adoptRecordedRoutes();
 };

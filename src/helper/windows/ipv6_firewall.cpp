@@ -32,6 +32,18 @@ bool Ipv6Firewall::commitOrAbort(bool isComplete)
     return false;
 }
 
+bool Ipv6Firewall::isBlockInstalled()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return sync_.isBlockInstalled();
+}
+
+bool Ipv6Firewall::isPending()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return sync_.isPending();
+}
+
 bool Ipv6Firewall::enableIPv6()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);

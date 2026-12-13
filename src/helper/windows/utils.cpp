@@ -4,6 +4,7 @@
 #include <Fwpmu.h>
 #include <ws2def.h>
 #include <Psapi.h>
+#include <TlHelp32.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <wlanapi.h>
@@ -1062,7 +1063,7 @@ static BOOL isElevated()
     return fRet;
 }
 
-void disableFirewall()
+bool disableFirewall()
 {
     if (isElevated()) {
         FwpmWrapper fwpmWrapper;
@@ -1071,23 +1072,106 @@ void disableFirewall()
             // firewallOff (with it still in force, LAN permit included, they keep DNS off the LAN).
             const bool isOff = FirewallFilter::instance(&fwpmWrapper).off();
             const bool isIpv6Unblocked = Ipv6Firewall::instance(&fwpmWrapper).enableIPv6();
+            bool isDnsRemoved = false;
             if (isOff) {
-                DnsFirewall::instance(&fwpmWrapper).disable(DnsLeakFilterOwner::kAny);
+                isDnsRemoved = DnsFirewall::instance(&fwpmWrapper).disable(DnsLeakFilterOwner::kAny);
                 DnsFirewall::instance(&fwpmWrapper).setBaselineEnabled(false);
             }
             SplitTunneling::removeAllFilters(fwpmWrapper);
-            if (isOff && isIpv6Unblocked) {
+            if (isOff && isIpv6Unblocked && isDnsRemoved) {
                 printf(WS_PRODUCT_NAME " firewall deleted.\n");
-            } else {
-                printf("Some " WS_PRODUCT_NAME " firewall rules could not be deleted (the DNS leak rules stay while the\n"
-                       "firewall does); please run this again.\n");
+                return true;
             }
+            printf("Some " WS_PRODUCT_NAME " firewall rules could not be deleted (the DNS leak rules stay while the\n"
+                   "firewall does); please run this again.\n");
         } else {
             printf("Failed to initialize access to the Windows firewall manager.\n");
         }
     } else {
         printf("Please run the program with administrator rights.\n");
     }
+    return false;
+}
+
+namespace {
+// The full image path of a process, or empty if it cannot be read.
+std::wstring processImagePath(DWORD pid)
+{
+    wsl::Win32Handle process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!process.isValid()) {
+        return std::wstring();
+    }
+    wchar_t path[MAX_PATH * 2];
+    DWORD size = MAX_PATH * 2;
+    if (!::QueryFullProcessImageNameW(process.getHandle(), 0, path, &size)) {
+        return std::wstring();
+    }
+    return std::wstring(path, size);
+}
+
+template <typename Visit>
+bool forEachProcessNamed(const std::wstring &exeName, Visit visit)
+{
+    wsl::Win32Handle snapshot(::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snapshot.isValid()) {
+        spdlog::error("CreateToolhelp32Snapshot failed: {}", ::GetLastError());
+        return false;
+    }
+    PROCESSENTRY32W entry;
+    entry.dwSize = sizeof(entry);
+    if (!::Process32FirstW(snapshot.getHandle(), &entry)) {
+        spdlog::error("Process32FirstW failed: {}", ::GetLastError());
+        return false;
+    }
+    do {
+        if (iequals(entry.szExeFile, exeName)) {
+            visit(entry.th32ProcessID);
+        }
+    } while (::Process32NextW(snapshot.getHandle(), &entry));
+    return true;
+}
+} // namespace
+
+scoped_permits::ClientPresence clientPresence()
+{
+    const std::wstring clientPath = getExePath() + L"\\" WS_PRODUCT_NAME_W L".exe";
+    std::vector<scoped_permits::ProcessEntry> entries;
+    const bool isRead = forEachProcessNamed(WS_PRODUCT_NAME_W L".exe", [&](DWORD pid) {
+        const std::wstring path = processImagePath(pid);
+        scoped_permits::ImagePathCheck check = scoped_permits::ImagePathCheck::kUnreadable;
+        if (!path.empty()) {
+            check = iequals(path, clientPath) ? scoped_permits::ImagePathCheck::kMatches : scoped_permits::ImagePathCheck::kOther;
+        }
+        entries.push_back({true, check});
+    });
+    return scoped_permits::classifyClientPresence(isRead, entries);
+}
+
+bool terminateInstalledProcesses(const std::wstring &exeName)
+{
+    const std::wstring expectedPath = getExePath() + L"\\" + exeName;
+    bool isDone = true;
+    const bool isRead = forEachProcessNamed(exeName, [&](DWORD pid) {
+        const std::wstring path = processImagePath(pid);
+        if (path.empty()) {
+            spdlog::error(L"terminateInstalledProcesses: the path of {} (pid {}) could not be read; left running", exeName, pid);
+            isDone = false;
+            return;
+        }
+        if (!iequals(path, expectedPath)) {
+            spdlog::info(L"terminateInstalledProcesses: {} (pid {}) is not Windscribe's ({}); left running", exeName, pid, path);
+            return;
+        }
+        wsl::Win32Handle process(::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+        if (!process.isValid() || !::TerminateProcess(process.getHandle(), 1)) {
+            spdlog::error(L"terminateInstalledProcesses: could not end {} (pid {}): {}", exeName, pid, ::GetLastError());
+            isDone = false;
+            return;
+        }
+        ::WaitForSingleObject(process.getHandle(), 5000);
+        spdlog::info(L"terminateInstalledProcesses: ended {} (pid {})", exeName, pid);
+    });
+    return isRead && isDone;
 }
 
 }

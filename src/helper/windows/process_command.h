@@ -49,6 +49,16 @@ bool retryStartupLanHold();
 // by retryPendingFirewallWork() (periodic) until it works or the client takes over.
 void applyFirewallStateAtStart();
 void retryPendingFirewallWork();
+// While the rules are kept for a client after a restart: checks every 5 s whether it still runs
+// (stopped with the service).
+void startClientKeepWatcher();
+void stopClientKeepWatcher();
+// Service start: this process's instance id (getHelperInstanceId).
+void initHelperInstanceId();
+// The client's view of a restarted helper (see ProtectionReport and restoreClientState).
+std::string getHelperInstanceId(const std::string &pars);
+std::string getProtectionReport(const std::string &pars);
+std::string restoreClientState(const std::string &pars);
 std::string disableDnsLeaksProtection(const std::string &pars);
 std::string reinstallWanIkev2(const std::string &pars);
 std::string enableWanIkev2(const std::string &pars);
@@ -116,6 +126,9 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
     { HelperCommand::ssidFromInterfaceGUID, ssidFromInterfaceGUID },
     { HelperCommand::installerStageAndVerify, installerStageAndVerify },
     { HelperCommand::installerCleanupStaged, installerCleanupStaged },
+    { HelperCommand::getHelperInstanceId, getHelperInstanceId },
+    { HelperCommand::getProtectionReport, getProtectionReport },
+    { HelperCommand::restoreClientState, restoreClientState },
 };
 
 std::string processCommand(HelperCommand cmdId, const std::string &pars, HANDLE clientPipe);

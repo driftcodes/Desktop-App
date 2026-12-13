@@ -117,6 +117,14 @@ void SplitTunneling::release()
     assert(isSplitTunnelEnabled_ == false);
 }
 
+void SplitTunneling::releaseKeepingPermits()
+{
+    spdlog::info("SplitTunneling: stopping with the firewall's split-tunnel permits kept for the next helper instance");
+    calloutFilter_.disable();
+    hostnamesManager_.disable();
+    splitTunnelServiceManager_.stop();
+}
+
 void SplitTunneling::setSettings(bool isEnabled, bool isExclude, const std::vector<std::wstring>& apps,
                                  const std::vector<std::wstring>& ips, const std::vector<std::string>& hosts,
                                  bool isAllowLanTraffic)

@@ -3,7 +3,10 @@
 #include <windows.h>
 #include <ifdef.h>
 
+#include <string>
+
 #include "apps_ids.h"
+#include "scoped_permit_plan.h"
 #include "types/ipaddress.h"
 
 namespace Utils
@@ -64,5 +67,14 @@ namespace Utils
     std::string ssidFromInterfaceGUID(const std::wstring &interfaceGUID);
 
     void debugOut(const char* format, ...);
-    void disableFirewall();
+    // Whether every rule was removed (the -firewall_off command's exit code).
+    bool disableFirewall();
+
+    // Whether the Windscribe client (the app executable in the helper's own install directory) is
+    // running: see scoped_permits::classifyClientPresence.
+    scoped_permits::ClientPresence clientPresence();
+    // Ends every process whose full image path is exeName in the helper's install directory (a
+    // Windscribe program; never a process of the same name elsewhere). Returns false if one of them
+    // could not be ended or checked.
+    bool terminateInstalledProcesses(const std::wstring &exeName);
 }

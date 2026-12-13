@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <string>
 
 #include "fwpm_wrapper.h"
@@ -44,6 +46,8 @@ private:
         std::string response;
     };
     ClientMessage clientMessage_;
+    // Set by the Windows shutdown notification: the stop then releases every protection, as before.
+    std::atomic<bool> isWindowsShutdown_ = false;
 
 private:
     bool createClientPipe();

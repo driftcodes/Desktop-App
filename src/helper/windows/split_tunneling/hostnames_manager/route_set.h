@@ -11,7 +11,8 @@
 // route for the same prefix and interface through another next hop is someone else's: left alone,
 // and the destination is not in place. A route that could not be deleted stays tracked and is deleted again on the next update or
 // clear: it would otherwise keep sending that destination outside the tunnel after it was taken off
-// the list, with nothing left to remove it.
+// the list, with nothing left to remove it. The routes created are recorded (IpRoutes, in a volatile
+// registry key: gone on reboot, like the routes) so a restarted helper owns them again (adopt()).
 namespace route_set {
 
 enum class CreateResult { kCreated, kAlreadyThere, kFailed };
@@ -167,6 +168,15 @@ public:
         active_.clear();
         inPlace_.clear();
         return stale_.empty();
+    }
+
+    // A route this helper created before it was restarted (recorded, and found still in place): owned
+    // again, so a later update or clear deletes it as if it had been created now. Not in place until
+    // the next apply() wants it. A route that was already there when it was created is never
+    // recorded, so never adopted: someone else's stays someone else's.
+    void adopt(const Key &key, const Row &row)
+    {
+        active_[key] = row;
     }
 
     // Every wanted destination in place, and no route left behind that should be gone.
