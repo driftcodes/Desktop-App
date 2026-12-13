@@ -106,7 +106,8 @@ built**. The first independent review of it (seven findings, `2678cc6`) is answe
 corrections listed in section 9, item 16; the second (R1-R7, of `576f525`) by item 17 (5.6a,
 "Corrections after the second review"); the third (A-D, of `4fbc1fb`) by item 18 (5.6a,
 "Corrections after the third review"); the fourth (A1, A2, D of `ecb5900`; B and C passed) by
-item 19 (5.6a, "Corrections after the fourth review"). **Next: another independent review** of those
+item 19 (5.6a, "Corrections after the fourth review"); the fifth (findings 1-4 of `6397b1f`) by
+item 20 (5.6a, "Corrections after the fifth review"). **Next: another independent review** of those
 corrections;
 no Windows build ("start the build"), PR, VPS test or Phase 3 before it.
 
@@ -468,9 +469,10 @@ Corrections after the fourth review (section 9, item 19; A1, A2, D; B and C pass
   the firewall stays reported on meanwhile); the IPC server and windscribe-cli decide from the
   established state and that flag (`types/firewallrequest.h`): an on request is never taken for
   "already on" while an off waits, and is forwarded; an off already waiting is not resent. The CLI's
-  status shows "On (off requested, not confirmed yet)"; its non-blocking acknowledgement says
-  "requested", not "is on/off"; a blocking `firewall off` waits up to 30 s for the confirmation and
-  otherwise exits 1 saying the request stands. The DNS filter kept after a proxied session goes when
+  status shows "On (off requested, not confirmed yet)"; its acknowledgement says "requested", not "is
+  on/off". (A 30 s wait for a "blocking" `firewall off` was added here too, but the parser makes both
+  firewall commands non-blocking and rejects `--blocking`: it was unreachable, and the fifth review's
+  correction removed it. Exit 0 means the request was received, nothing more.) The DNS filter kept after a proxied session goes when
   off is confirmed (the existing `firewallStateChanged(false)` handler), not before.
 - **A2, a pending off survives refreshes.** `FirewallController` records an off asked for since the last
   on (`isFirewallOffRequested`); `isOnForRefresh()` is false then, so a location or whitelist update
@@ -506,6 +508,68 @@ Corrections after the fourth review (section 9, item 19; A1, A2, D; B and C pass
   order contract), the GUI toggle while an off waits (it shows the firewall on; a click asks for off
   again, and an on request while it waits comes from the CLI), and everything that needs Windows
   running (section 10).
+
+Corrections after the fifth review (section 9, item 20; findings 1-3 fixed, 4 corrected in the docs and
+the dead code; the accepted restore, DNS ownership, challenge id and deferred reconnect behaviour
+unchanged):
+- **1, an on that the helper did not confirm is not shown on.** `Engine::firewallOnImpl` and both
+  Automatic paths (before and after connecting) emitted `firewallStateChanged(true)` whatever the
+  helper answered; `Helper_win::firewallOn` returns false for an absent firewall, a partial one and a
+  lost (empty) reply alike. Now they all go through `reportFirewallOnRequested`: on is claimed only when
+  `firewall_policy::isOnApplied` (the controller committed this on: answered true, no off since).
+  Otherwise nothing is claimed (not on, and not guessed off): what was established stays shown, and the
+  on is reported pending (`firewallPendingChanged(isOffPending, isOnPending)`, the state's
+  `isFirewallOnPending_`, the CLI's "... (on requested, not confirmed yet)"). A check runs at once. It is
+  confirmed, once, by an update the helper applies completely (`confirmFirewallOnIfApplied` after
+  `updateFirewallSettings` and the connected rules) or by a report of the current instance
+  (`isFirewallOnVerified`: status on, every recorded filter, the DNS baseline in place and verified,
+  nothing pending, and this client's last `firewallOn` the command applied: a reply lost after the
+  helper applied it is confirmed this way). An off supersedes a pending on, an on a pending off. The
+  CLI and the IPC server never answer "already on" while an on waits: another on is a real retry, and
+  an off goes through (the firewall may be partly in). In the off path the engine no longer claims on
+  either (it kept what was established).
+- **2, a failed DNS baseline removal is not reported as done.** `runFirewallAction` ignored
+  `setBaselineEnabled(false)`, and `verifyBaseline` returned absent as soon as the baseline was disabled.
+  Now the result goes to `PendingFirewallWork::onBaselineRemoved`: until both sublayers (the current and
+  the first version's) are gone, the work is pending (`isPending`, the report's
+  `isFirewallWorkPending`), `firewallOff` answers not off and records no applied digest, and the
+  periodic retry removes it again (`kRetryBaselineRemoval`, the baseline only; the session clean-up
+  keeps its own revalidation). A disabled baseline is read back from Windows: `removedRuleSetCheck`
+  gives absent only when no removal failed since and both sublayers read as gone; otherwise
+  `Check::kNotRemoved` (new value 5) or unreadable. When a retry completes an off that was answered not
+  off, `PendingOffRecord` records it as applied then, once (before, an off whose removal failed at
+  first was never recorded); a `firewallOn` supersedes it and stops the retry. The session DNS filter's
+  lifetime is unchanged.
+- **3, one kind of credentials per attempt.** A login whose token failed kept its credentials; a signup
+  after it (back to Welcome without a logout) then had its token and captcha sent with the login's,
+  because both the token handler and `answerCaptcha` preferred the login's. Now `LoginWork::begin(kind)`
+  records the attempt's kind, `loginImpl` drops a signup's credentials and `signupImpl` a login's, a
+  final token failure (no connectivity, no API, a malformed or invalid answer, rate limited) retires the
+  attempt's credentials (`retireLoginCredentials`), and `tokenContinuation` / `answerCaptcha` continue
+  only the attempt's own kind. A token result that is discarded retires its attempt from the session
+  queue (`LoginWork::onTokenSent`, `SessionLoginRecovery::retire`), so it is not taken for a later
+  login's result. Also fixed: a signup without a captcha went out with an empty token
+  (`signupCredentials_->authToken` was never set on that path); it uses the token just received.
+- **4, the CLI firewall commands do not wait.** See the A1 note above: the unreachable wait is removed;
+  an off already waiting is reported and left. For the VPS, check removal separately (the status line
+  over several polls, and Windows' own filters), not from the exit code.
+- Also: `initHelperInstanceId` assigned a wide string to a narrow one (warning C4244, an error under the
+  helper's warnings-as-errors build, from phase 2.1); it narrows each (ASCII) character explicitly. Every
+  changed source in the branch was compiled with the configured build's flags (`/Zs`): clean.
+- Tested: `scopedpermits.test.cpp` (firewallOff, its retry and the report as process_command runs them,
+  each baseline sublayer failing in turn: not off, pending, not shown absent, no digest, not verified;
+  the retry completes it and publishes it once; a superseding on stops it; a main firewall removal
+  completed by a retry is recorded then; `removedRuleSetCheck`), `firewallpolicy.test.cpp` (absent,
+  partial and lost-reply ons: not shown on, pending, retried, confirmed once by an update or a verified
+  report of the current instance only; on and off superseding each other; the CLI and IPC decisions),
+  `proxysettings.test.cpp` (login failed then signup and the reverse, with and without a captcha, and
+  a replacement before the first token returned: only the attempt's own kind is sent, with its own
+  token; a discarded token result leaves the queue so the session retry stays unambiguous). Windows
+  (MSVC, static Qt): firewallpolicy 46, proxysettings 34 and 41 (CLI). The reviewer's diagnostic, built
+  here before and after (adapted to the new signatures): the failed on is no longer reported on, the
+  failed baseline removal is not verified until its retry, the signup after a failed login sends the
+  signup. Not checked: the GUI toggle while an on waits (it shows what was established, without a
+  pending look), and everything that needs Windows running (section 10).
 
 ### 5.7 IPv6 block (`Ipv6Firewall`, blocks IPv6 outside the tunnel while connected)
 - `scoped_permits::Ipv6BlockSync`: requested block/unblock apart from installed. A lift always goes to
@@ -906,6 +970,11 @@ Roughly in order, each review's findings were verified and fixed with tests:
     and waited for unrelated protection, and the UI and CLI took requests and acknowledgements for
     state; a background refresh could replace a pending off in the replayed request; a late captcha
     answer could consume a newer login. All fixed (5.6a, "Corrections after the fourth review").
+20. Phase 2.1 fifth review (of `6397b1f`; the earlier reproductions passed): an on the helper did not
+    confirm was shown on (also from both Automatic paths); a failed DNS baseline removal was answered,
+    reported and verified as done; a signup after a failed login sent the login's credentials (and a
+    signup without a captcha an empty token); the CLI's blocking firewall wait was unreachable. Fixed
+    (5.6a, "Corrections after the fifth review"); the CLI stays non-blocking, the docs corrected.
 
 ---
 
@@ -1000,9 +1069,10 @@ Proxy plan (this session):
   A direct one could be a stale off, or follow a cache reset, and remove rules the new instance kept.
   Until removal is confirmed the client reports the firewall on (fourth review: with "off requested,
   not confirmed" in the CLI), and nothing but an actual on request replaces the recorded off.
-- **The GUI toggle shows what is in place** (fourth review, A1): while an off waits it shows on, and a
-  click asks for off again (re-triggering the immediate restore, once per click). It has no separate
-  "pending" look; the CLI's status has. A user who wants the firewall kept on while an off waits uses
+- **The GUI toggle shows what is in place** (fourth review, A1; fifth review, 1): while an off waits it
+  shows what was established (on), and a click asks for off again (re-triggering the immediate restore,
+  once per click); while an on waits it shows what was established (usually off), and a click asks for
+  on again. It has no separate "pending" look; the CLI's status has. A user who wants the firewall kept on while an off waits uses
   the CLI's `firewall on` (forwarded, never "already on") or turns it on once the off is confirmed.
 - **Automatic attempts wait for the recovery; a user's connect does not** (third review, B). While
   held, the reconnection time cap still runs and may end the session (fail-closed). That cap is one
@@ -1010,7 +1080,12 @@ Proxy plan (this session):
   Windows (fourth review).
 - **A captcha answer names its challenge** (fourth review, D): the GUI, the IPC state and the CLI's
   login command carry the challenge id (both IPC messages gained a field: the CLI and the app must be
-  the same build, as before for `helperProtectionState_`).
+  the same build, as before for `helperProtectionState_`; the fifth review added `isFirewallOnPending_`
+  to the state too). The helper, the client and the CLI must come from one build.
+- **windscribe-cli firewall on/off do not wait** (fifth review, 4): exit 0 means the app received the
+  request. What is confirmed is in `windscribe-cli status`; on the VPS check removal independently.
+- **A login or signup that failed is entered again** (fifth review, 3): its credentials are retired with
+  the failure (no connectivity, no API, a malformed or invalid token answer, rate limited).
 - **Rules kept from a previous helper instance are "unknown"** (R3) until this instance rebuilds them:
   only their filter ids recorded at commit can verify them. The restore rebuilds them.
 - **GUI "not confirmed":** a dialog, the connection badge (instead of ON and the protocol, while
