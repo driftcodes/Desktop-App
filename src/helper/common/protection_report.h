@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "dns_filter_ownership.h"
 
 // What a Windows helper has in place, read from its own state and checked against what Windows has
 // installed (getProtectionReport), for the client to confirm its protection after a helper restart and
@@ -46,9 +49,10 @@ enum class Check {
     kAbsent = 4      // not installed, and not expected to be
 };
 
-// A rule set the helper checks by its block filters in its sublayer (the session DNS filter, the IPv6
-// block): expected (this instance installed it), whether the sublayer's filters could be listed, and
-// how many block filters it holds now.
+// A count of the block filters a sublayer holds can show a set is gone (none left) but never that it
+// is whole: one surviving inbound block says nothing about the outbound one, nor one target about the
+// others. So a positive count is "not known to be whole" (kUnknownSet), never kVerified; the helper
+// verifies by recorded filter ids instead (checkRecordedRuleSet). Kept for callers that only list.
 inline Check checkInstalledBlocks(bool isExpected, bool isReadable, size_t blocks)
 {
     if (!isExpected) {
@@ -57,7 +61,43 @@ inline Check checkInstalledBlocks(bool isExpected, bool isReadable, size_t block
     if (!isReadable) {
         return Check::kUnreadable;
     }
-    return blocks > 0 ? Check::kVerified : Check::kMissing;
+    return blocks > 0 ? Check::kUnknownSet : Check::kMissing;
+}
+
+// A rule set checked filter by filter, by the ids this instance recorded when its last rebuild
+// committed (not by counting what its sublayer holds: one surviving inbound block says nothing about
+// the outbound one, and one surviving target nothing about the others). Each block rule is one
+// addFilterV4/V6 call: an outbound (ALE connect) and an inbound (ALE receive/accept) filter.
+constexpr size_t kFiltersPerBlockRule = 2;
+struct RecordedRuleSet
+{
+    bool isExpected = false;          // the set should be installed now
+    bool isKnown = false;             // this instance built the set in place (and recorded its ids)
+    size_t requiredBlockRules = 0;    // block rules the committed plan has (0: a known empty plan)
+    std::vector<size_t> blockRuleIds; // committed filter ids per block rule
+    size_t missing = 0;               // recorded ids (blocks and permits) Windows does not have
+    size_t unreadable = 0;            // recorded ids whose lookup failed
+};
+inline Check checkRecordedRuleSet(const RecordedRuleSet &s)
+{
+    if (!s.isExpected) {
+        return Check::kAbsent;
+    }
+    if (!s.isKnown) {
+        return Check::kUnknownSet;
+    }
+    if (s.blockRuleIds.size() != s.requiredBlockRules) {
+        return Check::kMissing;
+    }
+    for (size_t ids : s.blockRuleIds) {
+        if (ids != kFiltersPerBlockRule) {
+            return Check::kMissing;  // a direction (or family) was never in
+        }
+    }
+    if (s.missing > 0) {
+        return Check::kMissing;
+    }
+    return s.unreadable > 0 ? Check::kUnreadable : Check::kVerified;
 }
 
 // The commands a restore replays, in this order (scoped_permits::RestoreStep).
@@ -274,6 +314,15 @@ public:
             state_ = State::kRestoring;
         }
     }
+    // The pipe to the helper broke: nothing is confirmed until a report says so again (the display's
+    // own deadline turns this into "not confirmed" whether or not a check runs meanwhile).
+    void onConnectionLost()
+    {
+        incompleteChecks_ = 0;
+        if (state_ == State::kConfirmed) {
+            state_ = State::kRestoring;
+        }
+    }
     bool isNotConfirmed() const { return isNotConfirmed_; }
     State state() const { return state_; }
 
@@ -342,7 +391,19 @@ inline bool isSentBeforeRestore(CommandClass c)
 class InstanceGate
 {
 public:
-    void onReconnected() { isProbeDue_ = true; }
+    // The first connection of this client: probed as well, before any other command, so the instance
+    // this client's state goes to is known from the start (not only from the first periodic report).
+    void onFirstConnection()
+    {
+        isProbeDue_ = true;
+        isFirstContact_ = true;
+    }
+    // A connection made after a broken one.
+    void onReconnected()
+    {
+        isProbeDue_ = true;
+        isFirstContact_ = false;
+    }
     bool isProbeDue() const { return isProbeDue_; }
     void onProbed(bool isAnswered, const std::string &instanceId, bool isKeepingForClient)
     {
@@ -350,9 +411,21 @@ public:
             return;  // still due
         }
         isProbeDue_ = false;
-        if (isKeepingForClient || (!restoredInstanceId_.empty() && instanceId != restoredInstanceId_)) {
+        if (isKeepingForClient) {
+            isRestoreRequired_ = true;
+        } else if (restoredInstanceId_.empty()) {
+            // First contact without kept rules: this client's state starts here. A reconnect before
+            // any instance was known (the first probe never answered) cannot tell an instance with
+            // this client's state from a replacement: restore first.
+            if (isFirstContact_) {
+                restoredInstanceId_ = instanceId;
+            } else {
+                isRestoreRequired_ = true;
+            }
+        } else if (instanceId != restoredInstanceId_) {
             isRestoreRequired_ = true;
         }
+        isFirstContact_ = false;
     }
     // This client's state is in instanceId (its restore was taken, or the instance was first found
     // without kept rules).
@@ -362,12 +435,112 @@ public:
         isRestoreRequired_ = false;
     }
     bool allows(CommandClass c) const { return isSentBeforeRestore(c) || (!isProbeDue_ && !isRestoreRequired_); }
+    // The instance this client's state is in (empty: none known yet).
+    const std::string &restoredInstanceId() const { return restoredInstanceId_; }
     bool isRestoreRequired() const { return isRestoreRequired_ || isProbeDue_; }
 
 private:
     bool isProbeDue_ = false;
+    bool isFirstContact_ = false;
     bool isRestoreRequired_ = false;
     std::string restoredInstanceId_;
+};
+
+// What the GUI, tray and CLI show (the frontend's thread, so the engine thread blocking on the helper's
+// pipe cannot delay it): the engine's state, escalated to "not confirmed" kNotConfirmedAfterMs after
+// protection stopped being confirmed (a lost pipe included), whether or not a check or a report came
+// meanwhile. Only the engine's "confirmed" clears it.
+constexpr long long kNotConfirmedAfterMs = 15000;
+class ProtectionDisplay
+{
+public:
+    // The engine's state (State as int) at nowMs.
+    void onEngineState(int engineState, long long nowMs)
+    {
+        if (engineState == static_cast<int>(State::kConfirmed)) {
+            shown_ = State::kConfirmed;
+            return;
+        }
+        if (shown_ == State::kConfirmed) {
+            unconfirmedSinceMs_ = nowMs;
+        }
+        if (engineState == static_cast<int>(State::kNotConfirmed)) {
+            shown_ = State::kNotConfirmed;
+        } else if (shown_ != State::kNotConfirmed) {
+            shown_ = State::kRestoring;
+        }
+        onTick(nowMs);
+    }
+    void onTick(long long nowMs)
+    {
+        if (shown_ == State::kRestoring && nowMs - unconfirmedSinceMs_ >= kNotConfirmedAfterMs) {
+            shown_ = State::kNotConfirmed;
+        }
+    }
+    State shown() const { return shown_; }
+    // The time to the escalation, for a timer (-1: none due).
+    long long msToDeadline(long long nowMs) const
+    {
+        return shown_ == State::kRestoring ? (std::max)(0LL, unconfirmedSinceMs_ + kNotConfirmedAfterMs - nowMs) : -1;
+    }
+
+private:
+    State shown_ = State::kConfirmed;
+    long long unconfirmedSinceMs_ = 0;
+};
+
+// What replaces a "connected" / "protected" claim while the protection is not confirmed (the GUI's
+// connection badge, the tray tooltip and the CLI's status all use it); nullptr: the claim stands.
+inline const char *unconfirmedStatusText(int shownState)
+{
+    if (shownState == static_cast<int>(State::kRestoring)) {
+        return "Restoring protection";
+    }
+    if (shownState == static_cast<int>(State::kNotConfirmed)) {
+        return "Protection not confirmed";
+    }
+    return nullptr;
+}
+
+// A restore the helper took (its keep ended) is not yet a confirmed one: the engine's reconnect of a
+// tunnel that did not survive the restart, and its protected status, wait for a complete, current,
+// same-instance report (HealthCheck state kConfirmed). Until then the session stays fail-closed (the
+// rules in place, no new dial); disconnect and the restore stay available.
+class ReconnectAfterRestore
+{
+public:
+    void onTunnelGone() { isPending_ = true; }
+    // The protection state now: true when the reconnect is to be made now (once).
+    bool onState(State state)
+    {
+        if (!isPending_ || state != State::kConfirmed) {
+            return false;
+        }
+        isPending_ = false;
+        return true;
+    }
+    // A disconnect or another session start supersedes it.
+    void cancel() { isPending_ = false; }
+    bool isPending() const { return isPending_; }
+
+private:
+    bool isPending_ = false;
+};
+
+// What a restore replays for the session DNS filter: the client's own view of whose filter it is
+// (the helper's rules, DnsLeakFilterOwnership), kept across helper restarts. An enable or disable is
+// recorded only when that owner may make it, whatever the helper answered (ignored, refused before a
+// restore, or lost): a late release from a previous connector while the engine holds the filter is
+// never recorded, so a fresh helper (with no owner yet) is never told to disable the engine's filter.
+class SessionDnsIntent
+{
+public:
+    bool onEnable(DnsLeakFilterOwner requester) { return ownership_.acceptEnable(requester); }
+    bool onDisable(DnsLeakFilterOwner requester) { return ownership_.acceptDisable(requester); }
+    const DnsLeakFilterOwnership &ownership() const { return ownership_; }
+
+private:
+    DnsLeakFilterOwnership ownership_;
 };
 
 // The connect status a restore replays: the tunnel recorded as connected is checked first. If its

@@ -91,6 +91,11 @@ public:
         return true;
     }
 
+    // The ids of what add() put in, per rule (block rules apart): DnsFirewall keeps them once the
+    // transaction commits, to verify the session's rules filter by filter.
+    std::vector<std::vector<UINT64>> blockIds;
+    std::vector<UINT64> permitIds;
+
     bool add(const scoped_permits::DnsRule &rule) override
     {
         // Blocks at weight 6, above the main firewall's LAN permit (4); permits for the permitted
@@ -101,10 +106,16 @@ public:
         const UINT8 weight = rule.isPermitForApps ? 7 : 6;
         AppsIds *apps = rule.isPermitForApps ? &permittedApps_ : nullptr;
         bool ret = false;
+        std::vector<UINT64> ids;
         if (rule.target.isV4()) {
-            ret = Utils::addFilterV4(engine_, nullptr, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, nullptr, &addr, 0, 53, apps, false);
+            ret = Utils::addFilterV4(engine_, &ids, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, nullptr, &addr, 0, 53, apps, false);
         } else if (rule.target.isV6()) {
-            ret = Utils::addFilterV6(engine_, nullptr, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, nullptr, &addr, 0, 53, apps, false);
+            ret = Utils::addFilterV6(engine_, &ids, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, nullptr, &addr, 0, 53, apps, false);
+        }
+        if (rule.isPermitForApps) {
+            permitIds.insert(permitIds.end(), ids.begin(), ids.end());
+        } else if (ret) {
+            blockIds.push_back(ids);
         }
         const char *kind = rule.isPermitForApps ? "permit (permitted programs)" : "block";
         if (!ret) {
@@ -213,12 +224,18 @@ private:
 
 } // namespace
 
-bool DnsFirewall::disable(DnsLeakFilterOwner requester, bool keepRules)
+bool DnsFirewall::disable(DnsLeakFilterOwner requester, bool keepRules, bool *isIgnored)
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (isIgnored != nullptr) {
+        *isIgnored = false;
+    }
     if (!requests_.acceptDisable(requester)) {
         spdlog::info("DnsFirewall::disable() from {} ignored: the filter belongs to {}", static_cast<int>(requester),
                      static_cast<int>(requests_.ownership().owner()));
+        if (isIgnored != nullptr) {
+            *isIgnored = true;
+        }
         return true;
     }
     if (keepRules) {
@@ -238,10 +255,12 @@ bool DnsFirewall::disable(DnsLeakFilterOwner requester, bool keepRules)
         }
         if (allDeleted) {
             const DWORD ret = FwpmSubLayerDeleteByKey0(hEngine, &subLayerGUID_);
-            if (ret != ERROR_SUCCESS && ret != FWP_E_SUBLAYER_NOT_FOUND) {
+            if (!scoped_permits::isSublayerDeleteDone(ret == ERROR_SUCCESS, ret == FWP_E_SUBLAYER_NOT_FOUND)) {
                 spdlog::error("DnsFirewall::disable(), FwpmSubLayerDeleteByKey0 failed: {}", ret);
+                fwmpWrapper_.abortTransaction();
+            } else {
+                isRemoved = fwmpWrapper_.endTransaction();
             }
-            isRemoved = fwmpWrapper_.endTransaction();
         } else {
             // Keep it whole rather than half removed; the client retries.
             fwmpWrapper_.abortTransaction();
@@ -251,6 +270,8 @@ bool DnsFirewall::disable(DnsLeakFilterOwner requester, bool keepRules)
 
     if (isRemoved) {
         bCurrentState_ = false;
+        sessionRules_ = RecordedSessionRules();
+        sessionRules_.isKnown = true;
         isDirty_ = false;
         appliedServers_.clear();
         permittedApps_.onNoPermitsInPlace();
@@ -303,6 +324,16 @@ DnsLeakFilterResult DnsFirewall::enableImpl()
         return DnsLeakFilterResult::kFailed;
     }
     bCurrentState_ = true;
+    // What is installed now, filter by filter (verifySessionRules).
+    sessionRules_ = RecordedSessionRules();
+    sessionRules_.isKnown = true;
+    for (const auto &rule : plan.rules) {
+        if (scoped_permits::isBlockRule(rule)) {
+            ++sessionRules_.requiredBlockRules;
+        }
+    }
+    sessionRules_.blockIds = store.blockIds;
+    sessionRules_.permitIds = store.permitIds;
     if (!plan.isFallback) {
         appliedServers_ = dnsServers;
     }
@@ -405,11 +436,21 @@ protection_report::Check DnsFirewall::verifyBaseline()
 protection_report::Check DnsFirewall::verifySessionRules()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
-    HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
-    size_t blocks = 0;
-    const bool isReadable = bCurrentState_ && Utils::countSublayerBlocks(hEngine, &subLayerGUID_, blocks);
-    fwmpWrapper_.unlock();
-    const protection_report::Check check = protection_report::checkInstalledBlocks(bCurrentState_, isReadable, blocks);
+    protection_report::RecordedRuleSet set;
+    set.isExpected = bCurrentState_;
+    set.isKnown = sessionRules_.isKnown;
+    set.requiredBlockRules = sessionRules_.requiredBlockRules;
+    std::vector<UINT64> all = sessionRules_.permitIds;
+    for (const auto &ids : sessionRules_.blockIds) {
+        set.blockRuleIds.push_back(ids.size());
+        all.insert(all.end(), ids.begin(), ids.end());
+    }
+    if (set.isExpected && set.isKnown) {
+        HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
+        Utils::lookupFilterIds(hEngine, all, set.missing, set.unreadable);
+        fwmpWrapper_.unlock();
+    }
+    const protection_report::Check check = protection_report::checkRecordedRuleSet(set);
     if (check == protection_report::Check::kMissing) {
         spdlog::error("DnsFirewall: the session DNS filter's blocks are not installed; marked for a rebuild");
         isDirty_ = true;
@@ -577,10 +618,29 @@ void DnsFirewall::applyBaselineImpl()
                  tunnels.size(), addresses.size(), permittedApps.count());
 }
 
+bool DnsFirewall::isRemoved()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
+    bool isGone = true;
+    for (const GUID *subLayer : {&subLayerGUID_, &baselineSubLayerGUID_, &legacyBaselineSubLayerGUID_}) {
+        bool isThisGone = false;
+        if (!Utils::isSublayerGone(hEngine, *subLayer, isThisGone) || !isThisGone) {
+            isGone = false;
+        }
+    }
+    fwmpWrapper_.unlock();
+    return isGone;
+}
+
 bool DnsFirewall::removeBaselineImpl()
 {
-    removeSublayerWithFilters(legacyBaselineSubLayerGUID_);
-    const bool isRemoved = removeSublayerWithFilters(baselineSubLayerGUID_);
+    // The first version's sublayer counts as well: its blocks are the baseline's too.
+    const bool isLegacyRemoved = removeSublayerWithFilters(legacyBaselineSubLayerGUID_);
+    if (!isLegacyRemoved) {
+        spdlog::error("DnsFirewall: the first version's DNS baseline could not be removed");
+    }
+    const bool isRemoved = scoped_permits::isBaselineRemovalComplete(isLegacyRemoved, removeSublayerWithFilters(baselineSubLayerGUID_));
     if (isRemoved) {
         isBaselineInPlace_ = false;
         baselineTunnels_.clear();
@@ -732,10 +792,13 @@ bool DnsFirewall::removeSublayerWithFilters(const GUID &subLayer)
         }
         if (allDeleted) {
             const DWORD ret = FwpmSubLayerDeleteByKey0(hEngine, &subLayer);
-            if (ret != ERROR_SUCCESS && ret != FWP_E_SUBLAYER_NOT_FOUND) {
+            if (!scoped_permits::isSublayerDeleteDone(ret == ERROR_SUCCESS, ret == FWP_E_SUBLAYER_NOT_FOUND)) {
+                // Reported, not taken for removed: a sublayer left behind is not "everything gone".
                 spdlog::error("DnsFirewall: FwpmSubLayerDeleteByKey0 failed: {}", ret);
+                fwmpWrapper_.abortTransaction();
+            } else {
+                isRemoved = fwmpWrapper_.endTransaction();
             }
-            isRemoved = fwmpWrapper_.endTransaction();
         } else {
             fwmpWrapper_.abortTransaction();
         }

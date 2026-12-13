@@ -53,6 +53,8 @@ public:
     // from a previous instance are unknown to this one (kUnknownSet) until the client's restore
     // rebuilds them. A split-tunnel permit found missing makes them out of sync (rebuilt by the retry).
     scoped_permits::RuleSetCheck verifyInstalledRules();
+    // Whether the main firewall's sublayer is gone from Windows (false also when unreadable).
+    bool isRemoved();
     // While rules are kept for a client (or its restore runs): split-tunnel changes are staged, not
     // applied on their own; the restore's firewall build applies them with everything else. Released,
     // a pending change is applied.

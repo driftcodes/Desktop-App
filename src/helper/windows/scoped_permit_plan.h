@@ -881,8 +881,13 @@ public:
         }
         return decide(status);
     }
-    // The client's firewallOff.
-    Action requestTurnOff() { return turnOff(false); }
+    // The client's firewallOff. A client is here: a clean-up decided earlier without one is
+    // superseded (the client owns the session's DNS filter and IPv6 block, through its own commands).
+    Action requestTurnOff()
+    {
+        isSessionCleanupDue_ = false;
+        return turnOff(false);
+    }
     // The result of a kTurnOff: the baseline goes only with the main firewall.
     Action onTurnedOff(bool isOff)
     {
@@ -894,16 +899,26 @@ public:
         return Action::kRemoveBaseline;
     }
     // The client's firewallOn: it rebuilds everything.
+    // A clean-up decided without a client is superseded: the new client owns what is installed.
     void onFirewallOn()
     {
         isDecisionPending_ = false;
         isTurnOffPending_ = false;
         isAbsenceTurnOff_ = false;
         isKeepingForClient_ = false;
+        isSessionCleanupDue_ = false;
     }
     // The client restored its state (restoreClientState): the keep ends; what the client asked for
-    // is in place now.
-    void onRestored() { isKeepingForClient_ = false; }
+    // is in place now, and no clean-up decided without it applies any more.
+    void onRestored()
+    {
+        isKeepingForClient_ = false;
+        if (isAbsenceTurnOff_) {
+            isTurnOffPending_ = false;
+            isAbsenceTurnOff_ = false;
+        }
+        isSessionCleanupDue_ = false;
+    }
     // A restore whose firewall step did not commit (the rules kept from before are still in force):
     // the keep goes on, and the client retries.
     void keepForClient() { isKeepingForClient_ = true; }
@@ -918,16 +933,19 @@ public:
     {
         if (isTurnOffPending_) {
             if (isAbsenceTurnOff_) {
-                // A removal decided by the helper alone (no client): only while Always On is still
-                // known to be disabled. Enabled since (or not readable, or a write pending): the
-                // rules stay; enabled ends the removal for good.
-                if (setting == BootSetting::kEnabled) {
+                // A removal decided by the helper alone (no client): revalidated before every
+                // attempt. Only while Always On is still known to be disabled and no client is
+                // known to run. Enabled since, or a client back: the removal ends for good and the
+                // rules stay (a client back is kept for, to restore its state). Not readable, a write
+                // pending, or the presence unknown: nothing now, checked again.
+                if (setting == BootSetting::kEnabled || presence == ClientPresence::kPresent) {
                     isTurnOffPending_ = false;
                     isAbsenceTurnOff_ = false;
                     isSessionCleanupDue_ = false;
+                    isKeepingForClient_ = presence == ClientPresence::kPresent && setting != BootSetting::kEnabled;
                     return Action::kAdoptBaseline;
                 }
-                if (setting != BootSetting::kDisabled) {
+                if (setting != BootSetting::kDisabled || presence != ClientPresence::kAbsent) {
                     return Action::kNone;
                 }
             }
@@ -940,7 +958,16 @@ public:
             return atStart(setting, status, presence);
         }
         if (isSessionCleanupDue_) {
-            // The firewall is off; its baseline removal and the session clean-up after it, again.
+            // The firewall is off; its baseline removal and the session clean-up after it, again,
+            // revalidated like the removal: a client back, or Always On enabled since, supersedes it
+            // (what is installed stays); not known either way: nothing now.
+            if (setting == BootSetting::kEnabled || presence == ClientPresence::kPresent) {
+                isSessionCleanupDue_ = false;
+                return Action::kNone;
+            }
+            if (setting != BootSetting::kDisabled || presence != ClientPresence::kAbsent) {
+                return Action::kNone;
+            }
             return Action::kRemoveBaseline;
         }
         return Action::kNone;
@@ -1041,6 +1068,30 @@ inline bool isValidRestoreSequence(const std::vector<RestoreStep> &steps)
         last = ordinal;
     }
     return true;
+}
+
+// The DNS baseline is removed only with both its sublayers gone: the current one and the first
+// version's (its blocks are the baseline's too). A sublayer delete that fails for another reason than
+// "not found" is a failure (removeSublayerWithFilters), not logged and taken for done.
+inline bool isBaselineRemovalComplete(bool isLegacyRemoved, bool isCurrentRemoved)
+{
+    return isLegacyRemoved && isCurrentRemoved;
+}
+// The result of deleting a sublayer whose filters are all gone: done, or already gone; any other
+// error leaves it (the transaction is aborted).
+inline bool isSublayerDeleteDone(bool isSuccess, bool isNotFound)
+{
+    return isSuccess || isNotFound;
+}
+
+// The split tunneling settings applied: the state was updated, and while split tunneling is on every
+// excluded program that exists was identified (an unresolved one has no permit: a firewall built from
+// these settings would replace the kept rules with a set missing it). A program that does not exist is
+// skipped, as before (it cannot run). Routes are not permits: they are reported apart
+// (areSplitTunnelRoutesApplied) and keep the protection from being confirmed until in place.
+inline bool isSplitStepApplied(bool isUpdated, bool isEnabled, bool areAppsResolved)
+{
+    return isUpdated && (!isEnabled || areAppsResolved);
 }
 
 // restoreClientState's outcome. The connect status and split tunneling steps set up what the

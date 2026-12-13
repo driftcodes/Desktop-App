@@ -2214,7 +2214,9 @@ void testInstalledRuleChecks()
     VERIFY(protection_report::checkInstalledBlocks(false, false, 0) == Check::kAbsent);
     VERIFY(protection_report::checkInstalledBlocks(true, false, 5) == Check::kUnreadable);
     VERIFY(protection_report::checkInstalledBlocks(true, true, 0) == Check::kMissing);
-    VERIFY(protection_report::checkInstalledBlocks(true, true, 2) == Check::kVerified);
+    // A positive count never verifies a set (review round 2, R3): one surviving block says nothing about
+    // the others. Only the recorded filter ids do (testRecordedFilterSetIsVerifiedExactly).
+    VERIFY(protection_report::checkInstalledBlocks(true, true, 2) == Check::kUnknownSet);
 }
 
 // The reviewer's failed-restore scenario: a restart keeps the rules, the restore fails, the client is
@@ -2432,6 +2434,311 @@ void testGoneTunnelIsReplayedDisconnected()
     VERIFY(!protection_report::shouldReplayAsDisconnected(false, false, false));
 }
 
+
+// Review round 2, R1: a session clean-up that failed belongs to the session that ended. A new client
+// session (firewallOn), a restore, Always On or a client present cancels it; an unknown presence or an
+// unreadable setting only defers it. Never a turn-off or a baseline removal under a new session.
+void testOldCleanupNeverRemovesNewSessionsProtection()
+{
+    using B = scoped_permits::BootSetting;
+    using C = scoped_permits::ClientPresence;
+    // (a) The reviewer's case: the clean-up fails, a new session starts, the retry comes with Always
+    // On and a client present.
+    FakeHelperFirewallState a;
+    a.failNextSessionCleanups = 1;
+    a.start(false);
+    VERIFY(a.isSessionRulesIn);  // failed: due again
+    a.clientOn();
+    VERIFY(!a.work.isSessionCleanupDue());
+    a.run(a.work.retry(B::kEnabled, a.readStatus(), C::kPresent));
+    VERIFY(a.isFirewallOn && a.isBaselineIn && !a.hasLeaked);
+    // Without a new firewallOn: a present client (or Always On) cancels it as well.
+    FakeHelperFirewallState a2;
+    a2.failNextSessionCleanups = 1;
+    a2.start(false);
+    a2.isFirewallOn = true;
+    a2.isBaselineIn = true;
+    a2.run(a2.work.retry(B::kDisabled, a2.readStatus(), C::kPresent));
+    VERIFY(a2.isBaselineIn && !a2.work.isSessionCleanupDue());
+    FakeHelperFirewallState a3;
+    a3.failNextSessionCleanups = 1;
+    a3.start(false);
+    a3.isBaselineIn = true;
+    a3.run(a3.work.retry(B::kEnabled, a3.readStatus(), C::kAbsent));
+    VERIFY(a3.isBaselineIn && !a3.work.isSessionCleanupDue());
+    // Unknown presence or an unreadable setting: deferred, nothing removed, still due.
+    FakeHelperFirewallState a4;
+    a4.failNextSessionCleanups = 1;
+    a4.start(false);
+    a4.isBaselineIn = true;
+    a4.run(a4.work.retry(B::kDisabled, a4.readStatus(), C::kUnknown));
+    VERIFY(a4.isBaselineIn && a4.work.isSessionCleanupDue());
+    a4.run(a4.work.retry(B::kUnreadable, a4.readStatus(), C::kAbsent));
+    VERIFY(a4.isBaselineIn && a4.work.isSessionCleanupDue());
+    // Disabled and absent (re-checked now): the clean-up of the ended session goes ahead.
+    a4.run(a4.work.retry(B::kDisabled, a4.readStatus(), C::kAbsent));
+    VERIFY(!a4.isSessionRulesIn && !a4.work.isSessionCleanupDue());
+    // A restore taken for a new client supersedes it too.
+    FakeHelperFirewallState a5;
+    a5.failNextSessionCleanups = 1;
+    a5.start(false);
+    a5.work.onRestored();
+    VERIFY(!a5.work.isSessionCleanupDue());
+
+    // (b) A failed absence turn-off, retried with a client present: adopted, not turned off.
+    FakeHelperFirewallState b;
+    b.failNextOffs = 1;
+    b.start(false);
+    VERIFY(b.isFirewallOn && b.work.isPending());
+    b.run(b.work.retry(B::kDisabled, b.readStatus(), C::kPresent));
+    VERIFY(b.isFirewallOn && b.isBaselineIn && b.offAttempts == 1 && !b.work.isPending());
+    // Unknown presence: deferred, no second turn-off.
+    FakeHelperFirewallState b2;
+    b2.failNextOffs = 1;
+    b2.start(false);
+    b2.run(b2.work.retry(B::kDisabled, b2.readStatus(), C::kUnknown));
+    VERIFY(b2.isFirewallOn && b2.offAttempts == 1 && b2.work.isPending());
+    // Always On now saved: adopted.
+    b2.run(b2.work.retry(B::kEnabled, b2.readStatus(), C::kAbsent));
+    VERIFY(b2.isFirewallOn && b2.offAttempts == 1 && !b2.work.isPending());
+    // Still disabled and absent: the turn-off is retried.
+    FakeHelperFirewallState b3;
+    b3.failNextOffs = 1;
+    b3.start(false);
+    b3.run(b3.work.retry(B::kDisabled, b3.readStatus(), C::kAbsent));
+    VERIFY(!b3.isFirewallOn && b3.offAttempts == 2);
+    // A restore cancels a pending absence turn-off.
+    FakeHelperFirewallState b4;
+    b4.failNextOffs = 1;
+    b4.start(false);
+    b4.work.onRestored();
+    b4.retry();
+    VERIFY(b4.isFirewallOn && b4.offAttempts == 1);
+    // The user's own firewallOff still turns it off (and clears an old clean-up first).
+    FakeHelperFirewallState u;
+    u.failNextSessionCleanups = 1;
+    u.start(false);
+    u.clientOn();
+    u.clientOff();
+    VERIFY(!u.isFirewallOn && !u.isBaselineIn);
+}
+
+// Review round 2, R2: what a restore replays for the session DNS filter. An ignored disable from a late
+// connector, a disable or enable refused by the gate, and a deliberate handover.
+void testIgnoredDnsDisableIsNeverReplayed()
+{
+    using O = DnsLeakFilterOwner;
+    // The engine holds the filter (proxied session); a connector's late release is ignored.
+    protection_report::SessionDnsIntent intent;
+    VERIFY(intent.onEnable(O::kProxiedSession));
+    VERIFY(!intent.onDisable(O::kConnection));  // not recorded: the replay keeps the engine's filter
+    VERIFY(intent.ownership().hasOwner() && intent.ownership().owner() == O::kProxiedSession);
+    // A fresh helper, then the replay: its own ownership accepts the replayed enable, and nothing
+    // releases it (the late disable was never recorded).
+    DnsLeakFilterOwnership freshHelper;
+    VERIFY(freshHelper.acceptEnable(intent.ownership().owner()));
+    VERIFY(freshHelper.owner() == O::kProxiedSession);
+    VERIFY(!freshHelper.acceptDisable(O::kConnection));
+    // A connector's enable while the engine holds it: refused, not recorded.
+    VERIFY(!intent.onEnable(O::kConnection));
+    VERIFY(intent.ownership().owner() == O::kProxiedSession);
+    // Refused by the gate (no answer): recorded by the same rule, whatever the helper answered. The
+    // engine's own release is recorded (it is the owner's).
+    VERIFY(intent.onDisable(O::kProxiedSession));
+    VERIFY(!intent.ownership().hasOwner());
+    // A deliberate handover: the connector takes it, then the engine claims it back.
+    VERIFY(intent.onEnable(O::kConnection));
+    VERIFY(intent.ownership().owner() == O::kConnection);
+    VERIFY(intent.onEnable(O::kProxiedSession));
+    VERIFY(!intent.onDisable(O::kConnection));
+    VERIFY(intent.ownership().owner() == O::kProxiedSession);
+}
+
+// Review round 2, R3: the session DNS filter and the IPv6 block are verified filter by filter, by the
+// ids the last committed rebuild recorded.
+void testRecordedFilterSetIsVerifiedExactly()
+{
+    using protection_report::Check;
+    using protection_report::RecordedRuleSet;
+    // A proxy-mode plan with several targets (each block rule: an outbound and an inbound filter).
+    const auto rules = scoped_permits::dnsFilterRules({}, {}, true, 0);
+    size_t blockRules = 0;
+    for (const auto &rule : rules) {
+        blockRules += scoped_permits::isBlockRule(rule) ? 1 : 0;
+    }
+    VERIFY(blockRules > 1);
+    RecordedRuleSet whole;
+    whole.isExpected = true;
+    whole.isKnown = true;
+    whole.requiredBlockRules = blockRules;
+    whole.blockRuleIds.assign(blockRules, protection_report::kFiltersPerBlockRule);
+    VERIFY(protection_report::checkRecordedRuleSet(whole) == Check::kVerified);
+    // The outbound block of one target gone, its inbound one still there.
+    RecordedRuleSet outboundGone = whole;
+    outboundGone.missing = 1;
+    VERIFY(protection_report::checkRecordedRuleSet(outboundGone) == Check::kMissing);
+    // One target never recorded (or one direction of it).
+    RecordedRuleSet targetMissing = whole;
+    targetMissing.blockRuleIds.pop_back();
+    VERIFY(protection_report::checkRecordedRuleSet(targetMissing) == Check::kMissing);
+    RecordedRuleSet oneDirection = whole;
+    oneDirection.blockRuleIds.back() = 1;
+    VERIFY(protection_report::checkRecordedRuleSet(oneDirection) == Check::kMissing);
+    // IPv6: the default block missing (both its filters), another block (split tunnel) surviving.
+    RecordedRuleSet ipv6;
+    ipv6.isExpected = true;
+    ipv6.isKnown = true;
+    ipv6.requiredBlockRules = 1;
+    ipv6.blockRuleIds = {protection_report::kFiltersPerBlockRule};
+    VERIFY(protection_report::checkRecordedRuleSet(ipv6) == Check::kVerified);
+    ipv6.missing = 2;
+    VERIFY(protection_report::checkRecordedRuleSet(ipv6) == Check::kMissing);
+    // A lookup that failed (not "not found"): unreadable, not verified.
+    RecordedRuleSet unreadable = whole;
+    unreadable.unreadable = 1;
+    VERIFY(protection_report::checkRecordedRuleSet(unreadable) == Check::kUnreadable);
+    // A known empty plan (zero targets) is verified; a set this instance did not build is unknown.
+    RecordedRuleSet empty;
+    empty.isExpected = true;
+    empty.isKnown = true;
+    VERIFY(protection_report::checkRecordedRuleSet(empty) == Check::kVerified);
+    RecordedRuleSet inherited;
+    inherited.isExpected = true;
+    VERIFY(protection_report::checkRecordedRuleSet(inherited) == Check::kUnknownSet);
+    RecordedRuleSet notExpected;
+    VERIFY(protection_report::checkRecordedRuleSet(notExpected) == Check::kAbsent);
+}
+
+// Review round 2, R4: an excluded program that exists but could not be identified fails the split
+// tunnel step, so a restore does not rebuild the firewall from it (the kept rules stay).
+void testUnresolvedExclusionFailsSplitStep()
+{
+    VERIFY(scoped_permits::isSplitStepApplied(true, true, true));
+    VERIFY(!scoped_permits::isSplitStepApplied(true, true, false));
+    VERIFY(!scoped_permits::isSplitStepApplied(false, true, true));
+    VERIFY(scoped_permits::isSplitStepApplied(true, false, false));  // split tunneling off: no permits
+    // With the split step failed, the restore's firewall step is not run: the retained rules stay.
+    using S = scoped_permits::RestoreStep;
+    scoped_permits::RestoreProgress progress(true);
+    progress.onStep(S::kSplitTunnel, scoped_permits::isSplitStepApplied(true, true, false));
+    VERIFY(!progress.shouldRunFirewall());
+}
+
+// Review round 2, R4: the tunnel lost with a restart is reconnected only once the restore is confirmed
+// (a complete, current, same-instance report), once; a disconnect cancels it.
+void testReconnectWaitsForConfirmedRestore()
+{
+    using protection_report::State;
+    protection_report::ReconnectAfterRestore r;
+    VERIFY(!r.onState(State::kConfirmed));  // nothing pending
+    r.onTunnelGone();
+    VERIFY(!r.onState(State::kRestoring));  // the restore was taken, not confirmed
+    VERIFY(!r.onState(State::kNotConfirmed));
+    VERIFY(r.onState(State::kConfirmed));
+    VERIFY(!r.onState(State::kConfirmed));  // once
+    r.onTunnelGone();
+    r.cancel();
+    VERIFY(!r.onState(State::kConfirmed));
+    // HealthCheck confirms only from a current report of the same instance: a taken restore whose
+    // report is incomplete, malformed or from another instance keeps the reconnect waiting.
+    protection_report::Wanted w;
+    ProtectionReport incomplete;
+    incomplete.instanceId = "B";
+    protection_report::HealthCheck h;
+    h.onConnectionLost();
+    VERIFY(h.state() == State::kRestoring);
+    r.onTunnelGone();
+    h.onRestoreResult("B", true, true, incomplete, w);
+    VERIFY(!r.onState(h.state()));
+    h.onRestoreResult("B", true, false, ProtectionReport(), w);  // malformed
+    VERIFY(!r.onState(h.state()));
+}
+
+// Review round 2, R5: the first connection's handshake, and a reconnect before any instance was known.
+void testFirstHandshakeEstablishesTheInstance()
+{
+    using protection_report::CommandClass;
+    // The reviewer's case: a reconnect and a probe before any restore or first report.
+    protection_report::InstanceGate never;
+    never.onReconnected();
+    never.onProbed(true, "B", false);
+    VERIFY(!never.allows(CommandClass::kMutating));
+    VERIFY(never.isRestoreRequired());
+    // The first connection: nothing but the probe goes before its answer; the instance it finds is
+    // this client's.
+    protection_report::InstanceGate first;
+    first.onFirstConnection();
+    VERIFY(!first.allows(CommandClass::kMutating) && first.allows(CommandClass::kQuery));
+    first.onProbed(false, "", false);  // no answer: still due
+    VERIFY(!first.allows(CommandClass::kMutating));
+    first.onProbed(true, "A", false);
+    VERIFY(first.allows(CommandClass::kMutating) && first.restoredInstanceId() == "A");
+    // A later reconnect to another instance needs a restore.
+    first.onReconnected();
+    first.onProbed(true, "B", false);
+    VERIFY(!first.allows(CommandClass::kMutating));
+    // The first connection's instance keeping rules for a client: restore first.
+    protection_report::InstanceGate keeping;
+    keeping.onFirstConnection();
+    keeping.onProbed(true, "A", true);
+    VERIFY(!keeping.allows(CommandClass::kMutating) && keeping.restoredInstanceId().empty());
+    // The pipe broke before the first answer: the reconnect cannot tell, restore first.
+    protection_report::InstanceGate broke;
+    broke.onFirstConnection();
+    broke.onReconnected();
+    broke.onProbed(true, "A", false);
+    VERIFY(!broke.allows(CommandClass::kMutating));
+}
+
+// Review round 2, R7: recovery reports exactly what was removed. A failure to remove only the first
+// version's baseline, or a sublayer delete that fails, is a failure; emergency recovery
+// (--firewall-off) needs every part removed and every sublayer confirmed gone.
+void testRecoveryReportsEveryRemovalFailure()
+{
+    VERIFY(scoped_permits::isBaselineRemovalComplete(true, true));
+    VERIFY(!scoped_permits::isBaselineRemovalComplete(false, true));  // legacy only
+    VERIFY(!scoped_permits::isBaselineRemovalComplete(true, false));
+    VERIFY(scoped_permits::isSublayerDeleteDone(true, false));
+    VERIFY(scoped_permits::isSublayerDeleteDone(false, true));
+    VERIFY(!scoped_permits::isSublayerDeleteDone(false, false));
+    // The legacy failure reaches the firewall-off summary as a failed baseline removal.
+    const bool isBaselineRemoved = scoped_permits::isBaselineRemovalComplete(false, true);
+    VERIFY(!scoped_permits::isFirewallOffComplete(true, true, true, isBaselineRemoved, true));
+    VERIFY(scoped_permits::isFirewallOffComplete(true, true, true, true, true));
+}
+
+// Review round 2, R5: the display escalates on a wall-clock deadline of its own, whether or not a
+// check or a report arrives (the engine's thread may block on the pipe for 30 s); only a confirmation
+// clears it. And the stale claims are replaced, not prefixed.
+void testUnconfirmedDisplayHasItsOwnDeadline()
+{
+    using protection_report::State;
+    protection_report::ProtectionDisplay d;
+    VERIFY(d.shown() == State::kConfirmed && d.msToDeadline(0) == -1);
+    d.onEngineState(static_cast<int>(State::kRestoring), 1000);  // the pipe was lost
+    VERIFY(d.shown() == State::kRestoring);
+    VERIFY(d.msToDeadline(1000) == protection_report::kNotConfirmedAfterMs);
+    d.onTick(1000 + protection_report::kNotConfirmedAfterMs - 1);
+    VERIFY(d.shown() == State::kRestoring);
+    d.onTick(1000 + protection_report::kNotConfirmedAfterMs);  // no engine update meanwhile
+    VERIFY(d.shown() == State::kNotConfirmed && d.msToDeadline(20000) == -1);
+    d.onEngineState(static_cast<int>(State::kRestoring), 20000);  // stays not confirmed
+    VERIFY(d.shown() == State::kNotConfirmed);
+    d.onEngineState(static_cast<int>(State::kConfirmed), 21000);
+    VERIFY(d.shown() == State::kConfirmed);
+    // A second loss starts its own deadline.
+    d.onEngineState(static_cast<int>(State::kRestoring), 30000);
+    VERIFY(d.msToDeadline(30000) == protection_report::kNotConfirmedAfterMs);
+    // The engine marks a lost pipe at once.
+    protection_report::HealthCheck h;
+    VERIFY(h.state() == State::kConfirmed);
+    h.onConnectionLost();
+    VERIFY(h.state() == State::kRestoring);
+    VERIFY(protection_report::unconfirmedStatusText(0) == nullptr);
+    VERIFY(protection_report::unconfirmedStatusText(1) != nullptr);
+    VERIFY(protection_report::unconfirmedStatusText(2) != nullptr);
+}
+
 int main()
 {
     testWindscribeOnlyPermitsNeedKnownPrograms();
@@ -2505,6 +2812,14 @@ int main()
     testRestoreWithoutFirewallStepKeepsFirewall();
     testInstanceGateRefusesStaleCommands();
     testGoneTunnelIsReplayedDisconnected();
+    testOldCleanupNeverRemovesNewSessionsProtection();
+    testIgnoredDnsDisableIsNeverReplayed();
+    testRecordedFilterSetIsVerifiedExactly();
+    testUnresolvedExclusionFailsSplitStep();
+    testReconnectWaitsForConfirmedRestore();
+    testFirstHandshakeEstablishesTheInstance();
+    testUnconfirmedDisplayHasItsOwnDeadline();
+    testRecoveryReportsEveryRemovalFailure();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

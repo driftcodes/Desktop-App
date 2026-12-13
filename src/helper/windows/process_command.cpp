@@ -148,12 +148,18 @@ std::string setSplitTunnelingSettings(const std::string &pars)
         spdlog::info("setSplitTunnelingSettings: {}", hosts[i]);
     }
 
-    const bool isApplied = SplitTunneling::instance().setSettings(isActive, isExclude, files, ips, hosts, isAllowLanTraffic);
+    const bool isUpdated = SplitTunneling::instance().setSettings(isActive, isExclude, files, ips, hosts, isAllowLanTraffic);
     g_SplitTunnelingPars.isEnabled = isActive;
     g_SplitTunnelingPars.isExclude = isExclude;
     g_SplitTunnelingPars.apps = files;
-    if (!isApplied) {
+    // An excluded program that exists but could not be identified has no permit: not applied, so a
+    // restore does not rebuild the firewall (and replace the kept rules) with a set missing it.
+    const bool areAppsResolved = SplitTunneling::instance().confirmation().areAppsResolved;
+    const bool isApplied = scoped_permits::isSplitStepApplied(isUpdated, isActive, areAppsResolved);
+    if (!isUpdated) {
         spdlog::error("setSplitTunnelingSettings: not applied completely (the split tunnel state could not be updated)");
+    } else if (!isApplied) {
+        spdlog::error("setSplitTunnelingSettings: not applied completely (an excluded program could not be identified)");
     }
     recordApplied(protection_report::kStepSplitTunnel, HelperCommand::setSplitTunnelingSettings, pars, isApplied);
     // false: not applied completely (a restore does not rebuild the firewall then; see RestoreProgress).
@@ -596,9 +602,11 @@ void retryPendingFirewallWork()
     }
     // A write still pending counts as unreadable: a removal decided without a client waits for it.
     const scoped_permits::BootSetting setting = effectiveBootSetting();
-    // Read only when it can matter: a start decision still pending with Always On disabled.
+    // Read only when it can matter, with Always On disabled: a start decision still pending, or a
+    // removal or clean-up decided without a client, revalidated before every attempt (a client back,
+    // or one that cannot be ruled out, stops it).
     const scoped_permits::ClientPresence presence = setting == scoped_permits::BootSetting::kDisabled
-        ? Utils::clientPresence() : scoped_permits::ClientPresence::kAbsent;
+        ? Utils::clientPresence() : scoped_permits::ClientPresence::kUnknown;
     const bool wasKeeping = g_pendingFirewallWork.isKeepingForClient();
     runFirewallAction(g_pendingFirewallWork.retry(setting, FirewallFilter::instance().firewallStatus(), presence));
     updateSplitSyncHold();
@@ -1444,7 +1452,13 @@ std::string disableDnsLeaksProtection(const std::string &pars)
     int owner = static_cast<int>(DnsLeakFilterOwner::kConnection);
     bool keepRules = false;
     deserializePars(pars, owner, keepRules);
-    const bool isDone = DnsFirewall::instance().disable(toDnsLeakFilterOwner(owner), keepRules);
+    bool isIgnored = false;
+    const bool isDone = DnsFirewall::instance().disable(toDnsLeakFilterOwner(owner), keepRules, &isIgnored);
+    if (isIgnored) {
+        // Another owner's filter: nothing changed, and what was applied last is still that owner's.
+        // Answered as such (the client tells its caller there is nothing of its own to remove).
+        return serializeResult(static_cast<int>(DnsLeakFilterResult::kIgnored));
+    }
     recordApplied(protection_report::kStepSessionDns, HelperCommand::disableDnsLeaksProtection, pars, isDone);
     return serializeResult(static_cast<int>(isDone ? DnsLeakFilterResult::kApplied : DnsLeakFilterResult::kFailed));
 }

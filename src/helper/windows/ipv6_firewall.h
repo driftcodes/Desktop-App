@@ -36,6 +36,8 @@ public:
     // The IPv6 block checked against what Windows has installed now; found missing, it is rebuilt by
     // the retry.
     protection_report::Check verifyBlock();
+    // Whether the IPv6 block's sublayer is gone from Windows (false also when unreadable).
+    bool isRemoved();
 
     // Split tunneling carve-outs in the global v6 block.
     // Inclusive: apps = tunnel-bound apps (included apps + VPN executables); everything else
@@ -60,6 +62,13 @@ private:
     AppsIds splitTunnelAppsIds_;
     std::vector<types::IpAddressRange> whitelistIps_;
     std::vector<UINT64> whitelistFilterIds_;
+    // The block's filter ids from the last committed rebuild (the default block's apart; it is
+    // required), for verifyBlock(). Not known for a block a previous instance left.
+    bool isBlockSetKnown_ = false;
+    std::vector<UINT64> defaultBlockIds_;
+    std::vector<UINT64> otherFilterIds_;
+    std::vector<UINT64> pendingDefaultBlockIds_;
+    std::vector<UINT64> pendingOtherFilterIds_;
     // The block requested apart from what is installed.
     scoped_permits::Ipv6BlockSync sync_;
     bool blockImpl();

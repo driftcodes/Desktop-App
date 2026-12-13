@@ -761,6 +761,16 @@ void FirewallFilter::setSplitSyncHeld(bool isHeld)
     }
 }
 
+bool FirewallFilter::isRemoved()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
+    bool isGone = false;
+    const bool isRead = Utils::isSublayerGone(hEngine, subLayerGUID_, isGone);
+    fwpmWrapper_.unlock();
+    return isRead && isGone;
+}
+
 scoped_permits::RuleSetCheck FirewallFilter::verifyInstalledRules()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);

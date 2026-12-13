@@ -44,18 +44,33 @@ bool Ipv6Firewall::isPending()
     return sync_.isPending();
 }
 
+bool Ipv6Firewall::isRemoved()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
+    bool isGone = false;
+    const bool isRead = Utils::isSublayerGone(hEngine, subLayerGUID_, isGone);
+    fwpmWrapper_.unlock();
+    return isRead && isGone;
+}
+
 protection_report::Check Ipv6Firewall::verifyBlock()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
-    const bool isExpected = sync_.isBlockInstalled();
-    size_t blocks = 0;
-    bool isReadable = false;
-    if (isExpected) {
+    protection_report::RecordedRuleSet set;
+    set.isExpected = sync_.isBlockInstalled();
+    set.isKnown = isBlockSetKnown_;
+    set.requiredBlockRules = 1;  // the default block (every other rule is a permit or optional)
+    set.blockRuleIds.push_back(defaultBlockIds_.size());
+    if (set.isExpected && set.isKnown) {
+        std::vector<UINT64> all = defaultBlockIds_;
+        all.insert(all.end(), otherFilterIds_.begin(), otherFilterIds_.end());
+        all.insert(all.end(), whitelistFilterIds_.begin(), whitelistFilterIds_.end());
         HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
-        isReadable = Utils::countSublayerBlocks(hEngine, &subLayerGUID_, blocks);
+        Utils::lookupFilterIds(hEngine, all, set.missing, set.unreadable);
         fwpmWrapper_.unlock();
     }
-    const protection_report::Check check = protection_report::checkInstalledBlocks(isExpected, isReadable, blocks);
+    const protection_report::Check check = protection_report::checkRecordedRuleSet(set);
     if (check == protection_report::Check::kMissing) {
         spdlog::error("Ipv6Firewall: the IPv6 block is not installed; rebuilding it");
         sync_.onUpdateFailed();
@@ -122,6 +137,9 @@ bool Ipv6Firewall::unblockImpl()
     // Recorded only once committed and confirmed; otherwise retried.
     if (isDone) {
         whitelistFilterIds_.clear();
+        isBlockSetKnown_ = true;
+        defaultBlockIds_.clear();
+        otherFilterIds_.clear();
         sync_.onUnblockCommitted();
     } else {
         sync_.onFailed();
@@ -150,6 +168,8 @@ bool Ipv6Firewall::blockImpl()
         spdlog::error("Ipv6Firewall: the existing filters could not all be deleted");
     }
     whitelistFilterIds_.clear();
+    pendingDefaultBlockIds_.clear();
+    pendingOtherFilterIds_.clear();
 
     if (isComplete) {
         FWPM_SUBLAYER0 subLayer = { 0 };
@@ -175,6 +195,9 @@ bool Ipv6Firewall::blockImpl()
     const bool isDone = commitOrAbort(isComplete);
     fwpmWrapper_.unlock();
     if (isDone) {
+        isBlockSetKnown_ = true;
+        defaultBlockIds_ = pendingDefaultBlockIds_;
+        otherFilterIds_ = pendingOtherFilterIds_;
         if (!arePermitsComplete) {
             // The blocks are in (fail closed); the missing permit (e.g. an excluded app's IPv6) is retried.
             spdlog::error("Ipv6Firewall: IPv6 blocked, but a permit is missing; retrying");
@@ -319,7 +342,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
     }
 
     // add block filter for all IPv6
-    bool ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW);
+    bool ret = Utils::addFilterV6(engineHandle, &pendingDefaultBlockIds_, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW);
     if (!ret) {
         spdlog::error("Ipv6Firewall::addFilters(), FwpmFilterAdd0 failed");
         areBlocksAdded = false;
@@ -342,7 +365,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
             continue;
         }
 
-        ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 0, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, &luid);
+        ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 0, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, &luid);
         if (!ret) {
             spdlog::error("Ipv6Firewall::addFilters(), add permit filter failed");
             arePermitsComplete = false;
@@ -351,7 +374,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
 
     // add permit filter for ipv6 localhost address
     const std::vector<types::IpAddressRange> localhost = { types::IpAddressRange("::1/128") };
-    ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, nullptr, &localhost);
+    ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, nullptr, &localhost);
     if (!ret) {
         spdlog::error("Could not add IPv6 localhost allow filter");
         arePermitsComplete = false;
@@ -362,7 +385,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
     // (FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT) and a hard block in any sublayer wins across sublayers
     // in WFP, so this sublayer must permit it too.
     const std::vector<types::IpAddressRange> linkLocal = { types::IpAddressRange("fe80::/10") };
-    ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, nullptr, &linkLocal);
+    ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, nullptr, &linkLocal);
     if (!ret) {
         spdlog::error("Could not add IPv6 link-local allow filter");
         arePermitsComplete = false;
@@ -373,12 +396,12 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
     // block-all above is a hard block (CLEAR_ACTION_RIGHT) that wins across sublayers, so these must
     // be permitted in this sublayer too. Weight 4, matching the other permits here, and mirroring
     // the main FirewallFilter sublayer.
-    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 130, 137, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW);
+    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 130, 137, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, true, &pendingOtherFilterIds_);
     if (!ret) {
         spdlog::error("Could not add ICMPv6 NDP/MLD (130-137) allow filter (ipv6 sublayer)");
         arePermitsComplete = false;
     }
-    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 143, 143, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW);
+    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 143, 143, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, true, &pendingOtherFilterIds_);
     if (!ret) {
         spdlog::error("Could not add ICMPv6 MLDv2 (143) allow filter (ipv6 sublayer)");
         arePermitsComplete = false;
@@ -389,7 +412,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
     // FirewallFilter's tunnel-scoped hard block for these ranges wins across sublayers.
     if (allowLanTraffic || isCustomConfig) {
         const std::vector<types::IpAddressRange> lanV6 = { types::IpAddressRange("fc00::/7"), types::IpAddressRange("ff00::/8") };
-        ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, nullptr, &lanV6);
+        ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, nullptr, &lanV6);
         if (!ret) {
             spdlog::error("Could not add IPv6 LAN traffic allow filter");
             arePermitsComplete = false;
@@ -400,7 +423,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
     // while tunnel-bound apps stay restricted to the tunnel.
     if (splitTunnelMode_ == SplitTunnelMode::Inclusive) {
         // Permit all v6 (weight 2, above the block-all) — restores native v6 for non-included apps.
-        ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW);
+        ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW);
         if (!ret) {
             spdlog::error("Could not add IPv6 inclusive ST permit filter");
             arePermitsComplete = false;
@@ -410,7 +433,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
             // Block tunnel-bound apps' v6 (weight 3): if the tunnel has no v6, their v6 must fail
             // so they fall back to v4, which the callout redirects into the tunnel. Loses to the
             // weight-4 permits above (localhost, link-local, NDP, LAN) and the tunnel permit below.
-            ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_BLOCK, 3, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW,
+            ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_BLOCK, 3, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW,
                                      nullptr, nullptr, 0, 0, &splitTunnelAppsIds_);
             if (!ret) {
                 spdlog::error("Could not add IPv6 inclusive ST apps block filter");
@@ -431,7 +454,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
                     continue;
                 }
 
-                ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, &luid);
+                ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, &luid);
                 if (!ret) {
                     spdlog::error("Could not add IPv6 inclusive ST tunnel permit filter");
                     arePermitsComplete = false;
@@ -444,7 +467,7 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
     // them off-tunnel; the callout sublayer's hard blocks on the VPN LUID still prevent
     // their v6 from entering the tunnel when no redirect is possible).
     if (splitTunnelMode_ == SplitTunnelMode::Exclusive && splitTunnelAppsIds_.count() > 0) {
-        ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW,
+        ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW,
                                  nullptr, nullptr, 0, 0, &splitTunnelAppsIds_);
         if (!ret) {
             spdlog::error("Could not add IPv6 exclusive ST apps permit filter");

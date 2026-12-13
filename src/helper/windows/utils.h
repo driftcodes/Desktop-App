@@ -14,7 +14,12 @@ namespace Utils
     bool deleteSublayerAndAllFilters(HANDLE engineHandle, const GUID *subLayerGUID);
     // Counts the block filters of a sublayer at the ALE connect and receive layers (both families) as
     // installed now; false if they could not all be listed.
-    bool countSublayerBlocks(HANDLE engineHandle, const GUID *subLayerGUID, size_t &blocks);
+    // Looks each filter id up: missing counts the ones Windows does not have, unreadable the lookups
+    // that failed otherwise.
+    void lookupFilterIds(HANDLE engineHandle, const std::vector<UINT64> &ids, size_t &missing, size_t &unreadable);
+    // Whether a sublayer is gone (Windows deletes a sublayer only with every filter in it gone).
+    // false: it could not be read.
+    bool isSublayerGone(HANDLE engineHandle, const GUID &subLayer, bool &isGone);
     // allDeleted (optional): set to false if any filter could not be enumerated or deleted.
     bool deleteAllFiltersForSublayer(HANDLE engineHandle, const GUID *subLayerGUID, GUID layerKey, bool *allDeleted = nullptr);
 

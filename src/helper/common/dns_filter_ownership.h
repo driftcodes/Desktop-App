@@ -5,10 +5,11 @@ enum class DnsLeakFilterResult : int {
     kFailed = 0,      // nothing changed: the rules in place before stay
     kIncomplete = 1,  // blocks are in place, but a permit is missing or the adapters could not be read
                       // (only local-network and last known resolvers covered); retried
-    kApplied = 2,     // also for a disable that was not the owner's to make (nothing of the caller's
-                      // is left to remove)
-    kIgnored = 3      // an enable that was not the owner's to make (see DnsLeakFilterOwnership): the
-                      // rules in place are someone else's
+    kApplied = 2,
+    kIgnored = 3      // an enable or disable that was not the owner's to make (see
+                      // DnsLeakFilterOwnership): the rules in place are someone else's. Helper_win
+                      // reports an ignored disable to its caller as kApplied (nothing of the caller's
+                      // is left to remove), and records neither.
 };
 
 // Whether a connector's own DNS leak filter is in place after its enable request: the blocks are in

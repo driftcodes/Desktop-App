@@ -41,7 +41,8 @@ public:
     // kApplied.
     // keepRules: the owner only lets go (hand-over); the rules stay in place, unwatched, until the
     // next owner's enable replaces them in one transaction or a later disable removes them.
-    bool disable(DnsLeakFilterOwner requester, bool keepRules = false);
+    // isIgnored: set when the request was not the owner's to make (nothing changed; true returned).
+    bool disable(DnsLeakFilterOwner requester, bool keepRules = false, bool *isIgnored = nullptr);
     // Blocks port 53 to every adapter's DNS servers (minus the custom connected DNS). permitApps (a
     // proxied session that is not connected) blocks every local-network range as well, so a router
     // on a network joined meanwhile is covered too, applies no exclusions, and lets Windscribe's own
@@ -68,6 +69,9 @@ public:
     // DNS blocks (both families), and the session filter's blocks. Found missing, the part is marked
     // for a rebuild.
     protection_report::Check verifyBaseline();
+    // Whether the session filter's, the baseline's and the first version's sublayers are all gone from
+    // Windows (false also when that cannot be read).
+    bool isRemoved();
     protection_report::Check verifySessionRules();
     // Called (from the monitor, outside its lock) when a baseline that was not in place gets in.
     void setBaselineReadyCallback(std::function<void()> callback);
@@ -91,6 +95,16 @@ private:
     std::recursive_mutex mutex_;
     scoped_permits::DnsFilterRequests requests_;  // owner, and what it wants
     bool bCurrentState_;           // rules of this filter are in place
+    // The session rules' filter ids from the last committed rebuild (not known for rules a previous
+    // instance left: those are reported kUnknownSet until rebuilt).
+    struct RecordedSessionRules
+    {
+        bool isKnown = false;
+        size_t requiredBlockRules = 0;
+        std::vector<std::vector<UINT64>> blockIds;
+        std::vector<UINT64> permitIds;
+    };
+    RecordedSessionRules sessionRules_;
     bool isDirty_ = false;         // the last rebuild failed or was incomplete
     AppsIds windscribeAppsIds_;
     AppsIds excludedAppsIds_;

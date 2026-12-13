@@ -66,41 +66,37 @@ bool listFiltersForSublayer(HANDLE engineHandle, const GUID *subLayerGUID, GUID 
 }
 } // namespace
 
-bool countSublayerBlocks(HANDLE engineHandle, const GUID *subLayerGUID, size_t &blocks)
+void lookupFilterIds(HANDLE engineHandle, const std::vector<UINT64> &ids, size_t &missing, size_t &unreadable)
 {
-    blocks = 0;
-    bool isListed = true;
-    const GUID layers[] = {FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                           FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
-    for (const GUID &layer : layers) {
-        FWPM_FILTER_ENUM_TEMPLATE0 enumTemplate;
-        ZeroMemory(&enumTemplate, sizeof(enumTemplate));
-        enumTemplate.layerKey = layer;
-        enumTemplate.actionMask = 0xFFFFFFFF;
-        HANDLE enumHandle = NULL;
-        DWORD ret = FwpmFilterCreateEnumHandle0(engineHandle, &enumTemplate, &enumHandle);
-        if (ret != ERROR_SUCCESS) {
-            spdlog::error("countSublayerBlocks - FwpmFilterCreateEnumHandle0 failed: {}", ret);
-            isListed = false;
-            continue;
-        }
-        FWPM_FILTER0 **filters = nullptr;
-        UINT32 count = 0;
-        while ((ret = FwpmFilterEnum0(engineHandle, enumHandle, INFINITE, &filters, &count)) == ERROR_SUCCESS && count > 0) {
-            for (UINT32 i = 0; i < count; ++i) {
-                if (filters[i]->subLayerKey == *subLayerGUID && filters[i]->action.type == FWP_ACTION_BLOCK) {
-                    ++blocks;
-                }
-            }
-            FwpmFreeMemory0((void **)&filters);
-        }
-        FwpmFilterDestroyEnumHandle0(engineHandle, enumHandle);
-        if (ret != ERROR_SUCCESS) {
-            spdlog::error("countSublayerBlocks - FwpmFilterEnum0 failed: {}", ret);
-            isListed = false;
+    for (UINT64 id : ids) {
+        FWPM_FILTER0 *filter = nullptr;
+        const DWORD ret = FwpmFilterGetById0(engineHandle, id, &filter);
+        if (ret == ERROR_SUCCESS) {
+            FwpmFreeMemory0((void **)&filter);
+        } else if (ret == FWP_E_FILTER_NOT_FOUND) {
+            ++missing;
+        } else {
+            spdlog::error("lookupFilterIds - FwpmFilterGetById0 failed: {}", ret);
+            ++unreadable;
         }
     }
-    return isListed;
+}
+
+bool isSublayerGone(HANDLE engineHandle, const GUID &subLayer, bool &isGone)
+{
+    isGone = false;
+    FWPM_SUBLAYER0 *found = nullptr;
+    const DWORD ret = FwpmSubLayerGetByKey0(engineHandle, &subLayer, &found);
+    if (ret == ERROR_SUCCESS) {
+        FwpmFreeMemory0((void **)&found);
+        return true;
+    }
+    if (ret == FWP_E_SUBLAYER_NOT_FOUND) {
+        isGone = true;
+        return true;
+    }
+    spdlog::error("isSublayerGone - FwpmSubLayerGetByKey0 failed: {}", ret);
+    return false;
 }
 
 bool deleteSublayerAndAllFilters(HANDLE engineHandle, const GUID *subLayerGUID)
@@ -1119,7 +1115,16 @@ bool disableFirewall()
                 isBaselineRemoved = DnsFirewall::instance(&fwpmWrapper).setBaselineEnabled(false);
             }
             const bool isCalloutRemoved = SplitTunneling::removeAllFilters(fwpmWrapper);
-            if (scoped_permits::isFirewallOffComplete(isOff, isIpv6Unblocked, isDnsRemoved, isBaselineRemoved, isCalloutRemoved)) {
+            // Then checked against Windows: every sublayer covered by the claim below is gone (none
+            // is deleted while a filter is left in it), the DNS baseline's first version included.
+            bool isVerifiedGone = FirewallFilter::instance(&fwpmWrapper).isRemoved();
+            isVerifiedGone = Ipv6Firewall::instance(&fwpmWrapper).isRemoved() && isVerifiedGone;
+            isVerifiedGone = DnsFirewall::instance(&fwpmWrapper).isRemoved() && isVerifiedGone;
+            printf("Removed: firewall %d, IPv6 block %d, DNS leak filter %d, DNS baseline %d, split tunnel callouts %d;"
+                   " confirmed gone %d\n", isOff, isIpv6Unblocked, isDnsRemoved, isBaselineRemoved, isCalloutRemoved,
+                   isVerifiedGone);
+            if (scoped_permits::isFirewallOffComplete(isOff, isIpv6Unblocked, isDnsRemoved, isBaselineRemoved, isCalloutRemoved) &&
+                isVerifiedGone) {
                 printf(WS_PRODUCT_NAME " firewall deleted.\n");
                 return true;
             }
