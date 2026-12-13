@@ -203,6 +203,12 @@ bool HelperBackend_win::isRestoreRequired() const
     return gate_.isRestoreRequired();
 }
 
+std::string HelperBackend_win::restoredInstanceId() const
+{
+    QMutexLocker locker(&mutex_);
+    return gate_.restoredInstanceId();
+}
+
 void HelperBackend_win::onProbeAnswer(const std::string &answer, bool isLost)
 {
     std::string id;
@@ -228,6 +234,11 @@ std::string HelperBackend_win::sendCmdLocked(int cmdId, const std::string &data,
     if (!connectToHelper(&isReconnected)) {
         isLost = true;
         return std::string();
+    }
+    if (isFirstConnectionOpened_) {
+        // The handshake: the first command of this client waits for the instance it goes to.
+        isFirstConnectionOpened_ = false;
+        gate_.onFirstConnection();
     }
     if (isReconnected) {
         gate_.onReconnected();
@@ -401,6 +412,9 @@ bool HelperBackend_win::connectToHelper(bool *reconnected)
             if (reconnected != nullptr) {
                 *reconnected = true;
             }
+        }
+        if (!hadConnection_) {
+            isFirstConnectionOpened_ = true;
         }
         hadConnection_ = true;
         isConnectionBroken_ = false;

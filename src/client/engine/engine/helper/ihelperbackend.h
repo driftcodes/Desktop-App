@@ -25,6 +25,8 @@ public:
     // Windows: a helper instance this client has not restored its state into answers: commands that
     // change state are refused (not sent) until it has.
     virtual bool isRestoreRequired() const { return false; }
+    // The instance the first connection's handshake found (or the last restore went to); empty if none.
+    virtual std::string restoredInstanceId() const { return std::string(); }
 
 signals:
     void lostConnectionToHelper();

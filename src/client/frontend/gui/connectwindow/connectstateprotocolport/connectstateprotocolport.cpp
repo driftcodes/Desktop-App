@@ -75,15 +75,15 @@ void ConnectStateProtocolPort::paint(QPainter *painter, const QStyleOptionGraphi
     painter->setOpacity(textOpacity_ * initOpacity);
     painter->setPen(textColor_);
 
-    // types::Protocol and port string
-    QString protocolString = protocol_.toLongString();
+    // types::Protocol and port string (or the unconfirmed protection's text)
+    QString protocolString = protocolText();
     QFont protocolFont = FontManager::instance().getFont(15, QFont::Medium);
     int protocolWidth = QFontMetrics(protocolFont).horizontalAdvance(protocolString);
     painter->setFont(protocolFont);
     painter->drawText(QRect(badgePixmap_.width() + kSpacerWidth*G_SCALE, 0, protocolWidth, badgePixmap_.height()), Qt::AlignLeft | Qt::AlignVCenter, protocolString);
 
     // port
-    const QString portString = QString::number(port_);
+    const QString portString = portText();
     const int portPosX = badgePixmap_.width() + kSpacerWidth*G_SCALE + protocolWidth + 2*G_SCALE;
     QFont portFont = FontManager::instance().getFont(15, QFont::Normal);
     const int portWidth = QFontMetrics(portFont).horizontalAdvance(portString);
@@ -93,9 +93,44 @@ void ConnectStateProtocolPort::paint(QPainter *painter, const QStyleOptionGraphi
     painter->restore();
 }
 
+bool ConnectStateProtocolPort::isUnconfirmedShown() const
+{
+    return !unconfirmedText_.isEmpty() && connectState_.connectState == CONNECT_STATE_CONNECTED;
+}
+
+QString ConnectStateProtocolPort::protocolText() const
+{
+    return isUnconfirmedShown() ? unconfirmedText_ : protocol_.toLongString();
+}
+
+QString ConnectStateProtocolPort::portText() const
+{
+    return isUnconfirmedShown() ? QString() : QString::number(port_);
+}
+
+void ConnectStateProtocolPort::setUnconfirmedText(const QString &text)
+{
+    if (unconfirmedText_ == text) {
+        return;
+    }
+    unconfirmedText_ = text;
+    updateStateDisplay(connectState_);
+    update();
+}
+
 void ConnectStateProtocolPort::updateStateDisplay(const types::ConnectState &connectState)
 {
-    if (connectivity_)
+    if (!unconfirmedText_.isEmpty() && connectState.connectState == CONNECT_STATE_CONNECTED)
+    {
+        // Not "ON": the service restarted and what is in place is not confirmed (disconnect stays).
+        badgeBgColor_ = QColor(0x09, 0x0E, 0x19, 255*0.25);
+        badgeFgImage_ = ImageResourcesSvg::instance().getIndependentPixmap("connection-badge/NO_INT");
+        textOpacity_ = 1.0;
+        textColor_ = FontManager::instance().getBrightYellowColor();
+        connectionBadgeDots_->hide();
+        connectionBadgeDots_->stop();
+    }
+    else if (connectivity_)
     {
         if (connectState.connectState == CONNECT_STATE_CONNECTED)
         {
@@ -265,11 +300,11 @@ void ConnectStateProtocolPort::recalcSize()
     QFont protocolFont = FontManager::instance().getFont(15, QFont::Medium);
     QFontMetrics fm(protocolFont);
 
-    const QString protocolString = protocol_.toLongString();
+    const QString protocolString = protocolText();
     const int protocolWidth = fm.horizontalAdvance(protocolString);
     QFont portFont = FontManager::instance().getFont(15, QFont::Normal);
     QFontMetrics portFm(portFont);
-    const QString portString = QString::number(port_);
+    const QString portString = portText();
     const int portWidth = portFm.horizontalAdvance(portString);
     const int badgeWidth = 36*G_SCALE;
     const int separatorWidth = kSpacerWidth*G_SCALE;

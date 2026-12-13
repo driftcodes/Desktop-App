@@ -163,6 +163,7 @@ private:
     std::map<int, std::pair<HelperCommand, std::string>> sentState_;
     protection_report::Wanted wanted_;
     std::string knownInstanceId_;
+    protection_report::SessionDnsIntent sessionDnsIntent_;
     // restorePars: what a restore replays; livePars: what was sent now (the helper's applied digest is
     // of these until a restore replays restorePars). Empty livePars: the same.
     void recordSent(int step, HelperCommand cmdId, const std::string &restorePars, const std::string &livePars = std::string());

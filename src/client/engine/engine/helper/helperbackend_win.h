@@ -26,6 +26,7 @@ public:
     std::string sendCmd(int cmdId, const std::string &data) override;
     void onInstanceRestored(const std::string &instanceId) override;
     bool isRestoreRequired() const override;
+    std::string restoredInstanceId() const override;
     // What a command is to the instance gate (protection_report::isSentBeforeRestore).
     static protection_report::CommandClass commandClass(int cmdId);
 
@@ -48,6 +49,8 @@ private:
 
     // Set when a connection breaks; the next one made is to a restarted helper.
     bool hadConnection_ = false;
+    // The first pipe of this client is opened: its instance is asked before the first command.
+    bool isFirstConnectionOpened_ = false;
     bool isConnectionBroken_ = false;
 
     // The command in flight, for the watchdog.

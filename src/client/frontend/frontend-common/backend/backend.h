@@ -1,9 +1,11 @@
 #pragma once
 
 #include <QObject>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <wsnet/WSNet.h>
 
+#include "../../../../helper/common/protection_report.h"
 #include "connectstatehelper.h"
 #include "firewallstatehelper.h"
 #include "locations/locationsmodel_manager.h"
@@ -311,6 +313,12 @@ private:
     bool isCanLoginWithAuthHash_;
     bool isFirewallEnabled_;
     int helperProtectionState_ = 0;
+    // The engine's state with a wall-clock deadline of this thread's own (the engine's thread may be
+    // blocked on the helper's pipe): see protection_report::ProtectionDisplay.
+    protection_report::ProtectionDisplay protectionDisplay_;
+    QElapsedTimer protectionClock_;
+    QTimer protectionDeadlineTimer_;
+    void showProtectionState();
 
     PreferencesHelper preferencesHelper_;
     Preferences preferences_;

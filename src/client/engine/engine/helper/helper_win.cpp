@@ -469,12 +469,18 @@ DnsLeakFilterResult Helper_win::enableDnsLeaksProtection(bool permitWindscribeAp
     auto result = sendSerialized(HelperCommand::enableDnsLeaksProtection, pars);
     int answer = static_cast<int>(DnsLeakFilterResult::kFailed);
     deserializeAnswer(result, answer);
-    if (static_cast<DnsLeakFilterResult>(answer) != DnsLeakFilterResult::kIgnored) {
-        // Not another owner's: this is what the session DNS filter should be.
+    bool isOwners = false;
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        isOwners = sessionDnsIntent_.onEnable(owner);
+    }
+    if (isOwners) {
+        // The owner's request (by the client's own view, whatever the helper answered, refused or
+        // lost included): this is what the session DNS filter should be.
         recordSent(kStepSessionDns, HelperCommand::enableDnsLeaksProtection, pars);
         std::lock_guard<std::mutex> lock(sentStateMutex_);
         wanted_.isSessionDnsOn = true;
-        wanted_.sessionDnsOwner = static_cast<int>(owner);
+        wanted_.sessionDnsOwner = static_cast<int>(owner == DnsLeakFilterOwner::kAny ? DnsLeakFilterOwner::kConnection : owner);
     }
     return static_cast<DnsLeakFilterResult>(answer);
 }
@@ -485,11 +491,24 @@ DnsLeakFilterResult Helper_win::disableDnsLeaksProtection(DnsLeakFilterOwner own
     auto result = sendSerialized(HelperCommand::disableDnsLeaksProtection, pars);
     int answer = static_cast<int>(DnsLeakFilterResult::kFailed);
     deserializeAnswer(result, answer);
-    if (static_cast<DnsLeakFilterResult>(answer) != DnsLeakFilterResult::kIgnored) {
+    bool isOwners = false;
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        isOwners = sessionDnsIntent_.onDisable(owner);
+    }
+    if (isOwners) {
         // A hand-over (keepRules) leaves the rules for the next owner's enable: nothing to restore.
         recordSent(kStepSessionDns, HelperCommand::disableDnsLeaksProtection, pars);
         std::lock_guard<std::mutex> lock(sentStateMutex_);
         wanted_.isSessionDnsOn = false;
+    } else {
+        // A release that was not this owner's to make (a previous connector ending late): the saved
+        // enable, its digest and the wanted owner stay; a restore replays the owner's filter.
+        qCInfo(LOG_BASIC) << "disableDnsLeaksProtection from" << static_cast<int>(owner) << "is not the owner's; not recorded";
+    }
+    // Ignored by the helper: nothing of the caller's is left to remove (its usual answer).
+    if (static_cast<DnsLeakFilterResult>(answer) == DnsLeakFilterResult::kIgnored) {
+        return DnsLeakFilterResult::kApplied;
     }
     return static_cast<DnsLeakFilterResult>(answer);
 }

@@ -38,6 +38,9 @@ public:
     bool isProtocolButtonVisible() const;
     void setProtocolButtonVisible(bool visible);
     void setIsPreferredProtocol(bool on);
+    // Empty: the protection is confirmed. Otherwise the text shown instead of the protocol and port
+    // while connected, with a warning badge in place of "ON".
+    void setUnconfirmedText(const QString &text);
 
     void updateScaling() override;
 
@@ -61,6 +64,10 @@ private:
     types::ConnectState connectState_;
     types::ConnectState prevConnectState_;
     bool connectivity_;
+    QString unconfirmedText_;
+    bool isUnconfirmedShown() const;
+    QString protocolText() const;
+    QString portText() const;
     types::Protocol protocol_;
     uint port_;
     QColor textColor_;

@@ -102,9 +102,15 @@ void Backend::init()
     connect(engine_, &Engine::emergencyConnectError, this, &Backend::onEngineEmergencyConnectError);
     connect(engine_, &Engine::testTunnelResult, this, &Backend::onEngineTestTunnelResult);
     connect(engine_, &Engine::lostConnectionToHelper, this, &Backend::onEngineLostConnectionToHelper);
+    protectionClock_.start();
+    protectionDeadlineTimer_.setSingleShot(true);
+    connect(&protectionDeadlineTimer_, &QTimer::timeout, this, [this]() {
+        protectionDisplay_.onTick(protectionClock_.elapsed());
+        showProtectionState();
+    });
     connect(engine_, &Engine::helperProtectionStateChanged, this, [this](int state) {
-        helperProtectionState_ = state;
-        emit helperProtectionStateChanged(state);
+        protectionDisplay_.onEngineState(state, protectionClock_.elapsed());
+        showProtectionState();
     });
     connect(engine_, &Engine::proxySharingStateChanged, this, &Backend::onEngineProxySharingStateChanged);
     connect(engine_, &Engine::wifiSharingStateChanged, this, &Backend::onEngineWifiSharingStateChanged);
@@ -1192,4 +1198,19 @@ void Backend::fetchControldDevices(const QString &apiKey)
 void Backend::clearWifiHistory()
 {
     engine_->clearWifiHistory();
+}
+
+void Backend::showProtectionState()
+{
+    const int state = static_cast<int>(protectionDisplay_.shown());
+    const long long msToDeadline = protectionDisplay_.msToDeadline(protectionClock_.elapsed());
+    if (msToDeadline >= 0) {
+        protectionDeadlineTimer_.start(static_cast<int>(msToDeadline));
+    } else {
+        protectionDeadlineTimer_.stop();
+    }
+    if (state != helperProtectionState_) {
+        helperProtectionState_ = state;
+        emit helperProtectionStateChanged(state);
+    }
 }

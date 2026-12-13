@@ -30,6 +30,8 @@ private slots:
     void testNoRetryWhileInvalidOrAfterLogout();
     void testCredentialLoginIsNotRetried();
     void testStaleBlockedResultIsIgnored();
+    void testEarlyProxyCorrectionRetriesOnce();
+    void testObsoleteCredentialCallbacksAreDiscarded();
     void testOverlappingLoginsKeepTheirOwnIdentity();
     void testBlockedResultUsesTheAttemptsProxy();
 #ifdef CLI_ONLY

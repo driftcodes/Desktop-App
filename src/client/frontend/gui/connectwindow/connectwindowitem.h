@@ -55,6 +55,8 @@ public slots:
     void updateNetworkState(types::NetworkInterface network);
     void setSplitTunnelingState(bool on);
     void setInternetConnectivity(bool connectivity);
+    // See ConnectStateProtocolPort::setUnconfirmedText.
+    void setProtectionUnconfirmedText(const QString &text);
     void setProtocolPort(const types::Protocol &protocol, const uint port);
     // Whether the rotate item may be used right now; the app decides this for the GUI and the command line alike.
     void setIpRotateReady(bool ready);

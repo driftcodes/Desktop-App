@@ -115,11 +115,13 @@ void TrayIcon::setProtectionState(int state)
 
 void TrayIcon::applyTooltip()
 {
+    // While the protection is not confirmed, the connection's own tooltip ("Connected to ...") is
+    // replaced, not prefixed: it would still claim what is not confirmed.
     QString tooltip = tooltip_;
     if (protectionState_ == 1) {
-        tooltip = tr("Restoring protection after a service restart") + "\n" + tooltip;
+        tooltip = tr("Restoring protection after a service restart");
     } else if (protectionState_ == 2) {
-        tooltip = tr("Protection not confirmed") + "\n" + tooltip;
+        tooltip = tr("Protection not confirmed");
     }
 #if defined(Q_OS_WIN)
     WidgetUtils_win::updateSystemTrayIcon(QPixmap(), tooltip);

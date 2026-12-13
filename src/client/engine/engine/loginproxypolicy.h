@@ -43,6 +43,19 @@ struct LoginAttempt
 // attributed to the oldest attempt in flight (wsnet answers them in the order they were made), and is
 // trusted for a retry only when exactly one attempt was in flight: an ambiguous result can only miss a
 // retry, never make one, and credentials or a signup are never sent again by a retry.
+// A blocked result: the credentials held are dropped only when they are this attempt's own (a
+// credentials login, attributed unambiguously). Otherwise they may be a newer attempt's.
+inline bool shouldDropCredentialsOnBlocked(const LoginAttempt &attempt, bool isUnambiguous)
+{
+    return isUnambiguous && attempt.kind == LoginKind::kCredentials;
+}
+// A token result continues a login or signup only if its credentials are still held; one that
+// arrives after they were dropped (logout, cancel, a blocked result) is discarded.
+inline bool hasCredentialsForToken(bool hasLoginCredentials, bool hasSignupCredentials)
+{
+    return hasLoginCredentials || hasSignupCredentials;
+}
+
 class SessionLoginRecovery
 {
 public:

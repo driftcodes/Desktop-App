@@ -875,6 +875,12 @@ void Engine::onLostConnectionToHelper()
     }
     qCWarning(LOG_BASIC) << "Lost connection to the helper; trying to reach it again";
     isRecoveringHelperConnection_ = true;
+    // At once: the protection is not confirmed while the helper cannot be asked, and a restore planned
+    // for the instance that answered before is void (the next check decides again).
+    protectionHealth_.onConnectionLost();
+    ++restoreGeneration_;
+    isRestoreScheduled_ = false;
+    updateProtectionState();
     lostHelperConnectionTimer_.start();
     QTimer::singleShot(2000, this, &Engine::probeLostHelper);
 #else
@@ -966,10 +972,12 @@ void Engine::checkHelperProtection()
     if (hasReport) {
         onInstanceSeen(report.instanceId);
     }
-    if (hasReport && helper_->knownInstanceId().empty() && !report.isKeepingForClient) {
-        // First contact: the instance this client's state goes to.
+    if (hasReport && helper_->knownInstanceId().empty() && !report.isKeepingForClient &&
+        !helper_->backend()->isRestoreRequired() && helper_->backend()->restoredInstanceId() == report.instanceId) {
+        // First contact: the instance the first connection's handshake found (before any command of
+        // this client went to it) is the one this report is from. Another one (the helper restarted
+        // in between) gets this client's restore instead.
         helper_->setKnownInstanceId(report.instanceId);
-        helper_->backend()->onInstanceRestored(report.instanceId);
     }
     // Initialized (checked above): this client's state can be restored.
     const auto decision = protectionHealth_.onReport(helper_->knownInstanceId(), hasReport, report,
@@ -981,7 +989,16 @@ void Engine::checkHelperProtection()
     } else if (decision == protection_report::HealthCheck::Decision::kNone && !hasReport) {
         qCWarning(LOG_BASIC) << "No (or a malformed) protection report from the helper: not confirmed";
     }
+    reconnectIfRestoreConfirmed();
     updateProtectionState();
+}
+
+void Engine::reconnectIfRestoreConfirmed()
+{
+    if (reconnectAfterRestore_.onState(protectionHealth_.state()) && connectionManager_) {
+        qCWarning(LOG_BASIC) << "The restore is confirmed; reconnecting the tunnel that did not survive the helper's restart";
+        connectionManager_->reconnect();
+    }
 }
 
 void Engine::scheduleRestore(const std::string &instanceId, int delayMs)
@@ -1013,12 +1030,15 @@ void Engine::restoreHelperState(const std::string &instanceId)
         helper_->setKnownInstanceId(instanceId);
         helper_->backend()->onInstanceRestored(instanceId);
         if (result.isTunnelGone && connectionManager_) {
-            qCWarning(LOG_BASIC) << "The tunnel did not survive the helper's restart; reconnecting";
-            connectionManager_->reconnect();
+            // Not before the restore is confirmed: a reconnect would dial out through rules that may
+            // be incomplete (the session stays fail-closed until then; disconnect stays available).
+            qCWarning(LOG_BASIC) << "The tunnel did not survive the helper's restart; reconnecting once the restore is confirmed";
+            reconnectAfterRestore_.onTunnelGone();
         }
     }
     const int nextDelayMs = protectionHealth_.onRestoreResult(instanceId, result.isTaken, result.hasReport, result.report,
                                                               helper_->wantedProtection());
+    reconnectIfRestoreConfirmed();
     if (protectionHealth_.state() == protection_report::State::kConfirmed) {
         qCInfo(LOG_BASIC) << "This client's state is restored into helper instance" << QString::fromStdString(instanceId)
                           << "and confirmed";
@@ -1266,6 +1286,9 @@ void Engine::sendConfirmEmailImpl()
 void Engine::connectClickImpl(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode)
 {
     pendingDisconnectError_ = ConnectError::kNoError;
+#ifdef Q_OS_WIN
+    reconnectAfterRestore_.cancel();  // this request supersedes it
+#endif
     // The proxy settings this request is made with, kept until the session ends.
     requestProxySettings_.onRequest(ProxyServerController::instance().getCurrentProxySettings());
     // A location switch never passes through DISCONNECTED: point the API, the firewall's proxy
@@ -1412,6 +1435,9 @@ void Engine::connectImpl(const LocationID &locationId, const types::ConnectionSe
 
 void Engine::disconnectClickImpl(DISCONNECT_REASON reason)
 {
+#ifdef Q_OS_WIN
+    reconnectAfterRestore_.cancel();  // the user's disconnect stands
+#endif
     stopFetchingServerCredentials();
     connectionManager_->setProperty("senderSource", QVariant());
     connectionManager_->clickDisconnect(reason);
@@ -3135,14 +3161,18 @@ bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::Lo
     qCWarning(LOG_BASIC) << "Login blocked: the proxy settings are invalid (attempt" << attempt.id << ", kind"
                          << static_cast<int>(attempt.kind) << ", unambiguous" << isUnambiguous << ")";
     sessionLoginRecovery_.onBlocked(attempt, isUnambiguous);
-    if (attempt.kind == login_proxy::LoginKind::kCredentials || !isUnambiguous) {
-        // Not kept for a retry: the user sends them again once the proxy is fixed.
+    if (login_proxy::shouldDropCredentialsOnBlocked(attempt, isUnambiguous)) {
+        // This attempt's own credentials: not kept for a retry (the user sends them again once the
+        // proxy is fixed). An ambiguous result leaves them: they may be a newer attempt's, still
+        // waiting for its token (dropped with it, they would be missing when it arrives).
         loginCredentials_.reset();
         signupCredentials_.reset();
     }
     emit loginError(LoginResult::kSomeError,
                     "The proxy settings are invalid, so Windscribe cannot reach its servers. Fix them in "
                     "Preferences > Connection > Proxy Settings, or turn the proxy off.");
+    // Fixed already (before this result arrived): the one retry goes now, from the event loop.
+    QTimer::singleShot(0, this, &Engine::retryBlockedSessionLogin);
     return true;
 }
 
@@ -3165,7 +3195,12 @@ void Engine::onApiResourcesManagerServerCredentialsFetched()
 
 void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
 {
-    WS_ASSERT(loginCredentials_ != nullptr || signupCredentials_ != nullptr);
+    if (!login_proxy::hasCredentialsForToken(loginCredentials_ != nullptr, signupCredentials_ != nullptr)) {
+        // An obsolete token result (its attempt was logged out, cancelled or replaced): nothing to
+        // continue, and nothing is sent.
+        qCWarning(LOG_BASIC) << "An auth token result arrived with no login or signup waiting for it; ignored";
+        return;
+    }
 
     // The attempt stays in flight while its login or signup follows (with the token, or after a
     // captcha); every other outcome here is its final result.
@@ -3652,7 +3687,14 @@ void Engine::updateProxySettings()
     ProxyServerController::instance().updateProxySettings(engineSettings_.proxySettings());
     applyEngineTrafficProxy();
 
-    // A session login blocked by an invalid proxy: made again once, now that it is usable.
+    retryBlockedSessionLogin();
+}
+
+void Engine::retryBlockedSessionLogin()
+{
+    // A session login blocked by an invalid proxy: made again once, as soon as the proxy is usable.
+    // Checked when the proxy changes and when the blocked result arrives (the user may have fixed the
+    // proxy before it did); takeRetry consumes the one retry either way.
     const types::ProxySettings proxy = requestProxySettings();
     if (sessionLoginRecovery_.takeRetry(!proxy.isProxyEnabled() || proxy.isValid(),
                                         !WSNet::instance()->apiResourcersManager()->authHash().empty(), isLoggedIn_)) {

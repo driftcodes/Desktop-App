@@ -339,6 +339,149 @@ void TestProxySettings::testStaleBlockedResultIsIgnored()
     QVERIFY(isUnambiguous && !attempt.isProxyBlocked);
 }
 
+namespace {
+// Engine's login handling reduced to what the review checks: the session login's one retry (checked
+// when the proxy changes and when the blocked result arrives), the credentials held for a login or
+// signup waiting for its token, and how many times credentials were sent.
+struct FakeLoginEngine
+{
+    login_proxy::SessionLoginRecovery recovery;
+    bool isProxyUsable = false;
+    bool hasLoginCredentials = false;
+    int sessionLoginsSent = 0;
+    int credentialSends = 0;
+    int ignoredTokenResults = 0;
+
+    login_proxy::LoginAttempt startSession(bool isRetry = false)
+    {
+        ++sessionLoginsSent;
+        return recovery.onLoginStarted(login_proxy::LoginKind::kSession, !isProxyUsable, isRetry);
+    }
+    login_proxy::LoginAttempt startCredentials()
+    {
+        hasLoginCredentials = true;  // held until the token result continues the login
+        return recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, !isProxyUsable);
+    }
+    void retryIfUsable()
+    {
+        if (recovery.takeRetry(isProxyUsable, true, false)) {
+            startSession(true);
+        }
+    }
+    void onProxyChanged(bool usable)
+    {
+        isProxyUsable = usable;
+        retryIfUsable();
+    }
+    // A final blocked result (handleLoginBlockedByProxy).
+    void onBlockedResult()
+    {
+        login_proxy::LoginAttempt attempt;
+        bool isUnambiguous = false;
+        if (!recovery.onResult(attempt, isUnambiguous)) {
+            return;
+        }
+        recovery.onBlocked(attempt, isUnambiguous);
+        if (login_proxy::shouldDropCredentialsOnBlocked(attempt, isUnambiguous)) {
+            hasLoginCredentials = false;
+        }
+        retryIfUsable();
+    }
+    // The token result of a credentials attempt (onApiResourcesManagerAuthTokenFinished).
+    void onTokenResult()
+    {
+        if (!login_proxy::hasCredentialsForToken(hasLoginCredentials, false)) {
+            ++ignoredTokenResults;
+            return;
+        }
+        ++credentialSends;
+        hasLoginCredentials = false;  // sent once, then dropped
+    }
+    void logout()
+    {
+        recovery.onLogout();
+        hasLoginCredentials = false;
+    }
+};
+} // namespace
+
+void TestProxySettings::testEarlyProxyCorrectionRetriesOnce()
+{
+    // The user fixes the proxy before the blocked result arrives: the retry goes when it arrives.
+    FakeLoginEngine e;
+    e.startSession();
+    e.onProxyChanged(true);  // nothing pending yet
+    QCOMPARE(e.sessionLoginsSent, 1);
+    e.onBlockedResult();
+    QCOMPARE(e.sessionLoginsSent, 2);
+    QVERIFY(!e.recovery.isPending());
+    // Consumed once: a later settings change sends nothing more.
+    e.onProxyChanged(true);
+    QCOMPARE(e.sessionLoginsSent, 2);
+    // Fixed only after the result: the retry goes with the fix, once.
+    FakeLoginEngine late;
+    late.startSession();
+    late.onBlockedResult();
+    QCOMPARE(late.sessionLoginsSent, 1);
+    QVERIFY(late.recovery.isPending());
+    late.onProxyChanged(true);
+    late.onProxyChanged(true);
+    QCOMPARE(late.sessionLoginsSent, 2);
+    // The retry blocked as well (the proxy turned invalid again): not made again.
+    FakeLoginEngine again;
+    again.startSession();
+    again.isProxyUsable = true;
+    again.onBlockedResult();
+    QCOMPARE(again.sessionLoginsSent, 2);
+    again.isProxyUsable = false;
+    again.onBlockedResult();  // the retry's own result, judged by the proxy it started with
+    again.onProxyChanged(true);
+    QCOMPARE(again.sessionLoginsSent, 2);
+}
+
+void TestProxySettings::testObsoleteCredentialCallbacksAreDiscarded()
+{
+    // Overlapping: a session login blocked, a credentials login still waiting for its token. The
+    // ambiguous blocked result keeps the newer attempt's credentials; its token result sends them once.
+    FakeLoginEngine e;
+    e.startSession();
+    e.startCredentials();
+    e.onBlockedResult();  // two in flight: ambiguous
+    QVERIFY(e.hasLoginCredentials);
+    e.onTokenResult();
+    QCOMPARE(e.credentialSends, 1);
+    e.onTokenResult();  // a late duplicate: nothing held, nothing sent
+    QCOMPARE(e.credentialSends, 1);
+    QCOMPARE(e.ignoredTokenResults, 1);
+    // The credentials attempt itself blocked (unambiguous): dropped, and its late token result (or a
+    // captcha left unanswered) sends nothing. The user sends them again.
+    FakeLoginEngine c;
+    c.startCredentials();
+    c.onBlockedResult();
+    QVERIFY(!c.hasLoginCredentials);
+    c.onTokenResult();
+    QCOMPARE(c.credentialSends, 0);
+    QVERIFY(!c.recovery.isPending());
+    c.onProxyChanged(true);
+    QCOMPARE(c.credentialSends, 0);
+    QCOMPARE(c.sessionLoginsSent, 0);
+    // Logout while a credentials attempt waits (captcha abandoned): the late token result is discarded.
+    FakeLoginEngine l;
+    l.startCredentials();
+    l.logout();
+    l.onTokenResult();
+    QCOMPARE(l.credentialSends, 0);
+    QCOMPARE(l.ignoredTokenResults, 1);
+    QVERIFY(!login_proxy::hasCredentialsForToken(false, false));
+    login_proxy::LoginAttempt session;
+    session.kind = login_proxy::LoginKind::kSession;
+    login_proxy::LoginAttempt credentials;
+    credentials.kind = login_proxy::LoginKind::kCredentials;
+    QVERIFY(login_proxy::shouldDropCredentialsOnBlocked(credentials, true));
+    QVERIFY(!login_proxy::shouldDropCredentialsOnBlocked(credentials, false));
+    QVERIFY(!login_proxy::shouldDropCredentialsOnBlocked(session, true));
+}
+
 #ifdef CLI_ONLY
 namespace {
 void writeProxyIni(QSettings &ini, const QString &mode, const QString &address, int port)

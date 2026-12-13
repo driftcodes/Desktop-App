@@ -420,7 +420,9 @@ void BackendCommander::onStateResponse(IPC::Command *command)
     }
     if (cmd->loginState_ != LOGIN_STATE_LOGGED_OUT) {
         const QString connection = connectStateString(cmd->connectState_, cmd->location_, cmd->tunnelTestState_);
-        items << qMakePair(QString("Connection"), protection.isEmpty() ? connection : connection + " (not confirmed)");
+        // Replaced, not annotated: "Connected to ..." would still claim what is not confirmed.
+        const bool isClaimReplaced = !protection.isEmpty() && cmd->connectState_.connectState == CONNECT_STATE_CONNECTED;
+        items << qMakePair(QString("Connection"), isClaimReplaced ? protection : connection);
     }
 
     // While connecting or disconnecting, the reported address still belongs to the previous state.

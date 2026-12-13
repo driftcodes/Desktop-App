@@ -2624,6 +2624,14 @@ void MainWindow::onBackendTestTunnelResult(bool success)
 void MainWindow::onBackendHelperProtectionStateChanged(int state)
 {
     trayIcon_->setProtectionState(state);
+    // The main window's connection badge as well: "ON" and the protocol give way to the state.
+    QString unconfirmedText;
+    if (state == 1) {
+        unconfirmedText = tr("Restoring protection");
+    } else if (state == 2) {
+        unconfirmedText = tr("Protection not confirmed");
+    }
+    mainWindowController_->getConnectWindow()->setProtectionUnconfirmedText(unconfirmedText);
     if (state == 0 && isProtectionWarningShown_) {
         isProtectionWarningShown_ = false;
         qCInfo(LOG_BASIC) << "The protection is confirmed again";

@@ -259,6 +259,11 @@ void ConnectWindowItem::updateConnectState(const types::ConnectState &newConnect
     }
 }
 
+void ConnectWindowItem::setProtectionUnconfirmedText(const QString &text)
+{
+    connectStateProtocolPort_->setUnconfirmedText(text);
+}
+
 void ConnectWindowItem::updateFirewallState(bool isFirewallEnabled)
 {
     firewallButton_->setState(isFirewallEnabled);

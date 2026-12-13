@@ -367,6 +367,7 @@ private slots:
 private:
     void initPart2();
     void updateProxySettings();
+    void retryBlockedSessionLogin();
     // The connected state's firewall request (firewall_policy::applyConnectedState).
     void applyConnectedFirewall();
     // Points the engine's own traffic (API, firewall proxy exception, imported-server probes) at
@@ -397,6 +398,9 @@ private:
     QTimer *protectionCheckTimer_ = nullptr;
     protection_report::HealthCheck protectionHealth_;
     bool isRestoreScheduled_ = false;
+    // A tunnel lost with the helper's restart: reconnected only once the restore is confirmed.
+    protection_report::ReconnectAfterRestore reconnectAfterRestore_;
+    void reconnectIfRestoreConfirmed();
     // Bumped when another instance answers and with every restore scheduled: a timer of an older
     // generation does nothing when it fires.
     quint64 restoreGeneration_ = 0;
