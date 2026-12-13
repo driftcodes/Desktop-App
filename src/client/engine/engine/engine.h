@@ -17,6 +17,7 @@
 #include "networkdetectionmanager/waitfornetworkconnectivity.h"
 #include "firewall/firewallcontroller.h"
 #include "firewall/firewallpolicy.h"
+#include "loginproxypolicy.h"
 #include "requestproxysettings.h"
 #include "proxy/proxyowner.h"
 #include "shutdownawarewait.h"
@@ -518,6 +519,12 @@ private:
         QString authToken;
     };
     std::unique_ptr<SignupCredentials> signupCredentials_;
+    // A login blocked by an invalid proxy setting (see login_proxy).
+    login_proxy::SessionLoginRecovery sessionLoginRecovery_;
+    login_proxy::LoginKind loginKind_ = login_proxy::LoginKind::kSession;
+    uint64_t loginGeneration_ = 0;
+    // true: the failure was reported as blocked by the proxy.
+    bool handleLoginBlockedByProxy();
 
     void doCheckUpdate();
     void loginImpl(bool isUseAuthHash, const QString &username, const QString &password, const QString &code2fa);

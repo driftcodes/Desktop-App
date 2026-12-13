@@ -6,6 +6,7 @@
 #include <QtTest>
 
 #include "types/proxysettings.h"
+#include "../../engine/engine/loginproxypolicy.h"
 
 namespace {
 
@@ -196,6 +197,84 @@ void TestProxySettings::testJsonRoundTripKeepsInvalidSocks()
     verifyKeptAndBlocked(loaded, PROXY_OPTION_SOCKS, types::ProxySettings::Validity::kInvalidAddress);
     QCOMPARE(loaded.address(), QString("not-an-ip"));
     QCOMPARE(loaded.getPassword(), QString("pass"));
+}
+
+void TestProxySettings::testInvalidProxyLoginIsNotAnSslError()
+{
+    using login_proxy::NoApiConnectivityError;
+    const types::ProxySettings invalid = make(PROXY_OPTION_SOCKS, "not-an-ip", 1080);
+    QVERIFY(invalid.isProxyEnabled() && !invalid.isValid());
+    // Before: kSslError (the "ignore SSL errors" prompt), which cannot help.
+    QVERIFY(login_proxy::mapNoApiConnectivity(invalid.isProxyEnabled(), invalid.isValid(), false) ==
+            NoApiConnectivityError::kBlockedByProxy);
+    QVERIFY(login_proxy::mapNoApiConnectivity(invalid.isProxyEnabled(), invalid.isValid(), true) ==
+            NoApiConnectivityError::kBlockedByProxy);
+    // A valid proxy, or none: unchanged (genuine certificate handling is kept).
+    const types::ProxySettings valid = make(PROXY_OPTION_HTTP, "192.0.2.10", 8080);
+    QVERIFY(valid.isValid());
+    QVERIFY(login_proxy::mapNoApiConnectivity(valid.isProxyEnabled(), valid.isValid(), false) ==
+            NoApiConnectivityError::kSslError);
+    QVERIFY(login_proxy::mapNoApiConnectivity(valid.isProxyEnabled(), valid.isValid(), true) ==
+            NoApiConnectivityError::kNoApiConnectivity);
+    const types::ProxySettings none;
+    QVERIFY(login_proxy::mapNoApiConnectivity(none.isProxyEnabled(), none.isValid(), false) ==
+            NoApiConnectivityError::kSslError);
+}
+
+void TestProxySettings::testSessionLoginRetriedOnceAfterFix()
+{
+    login_proxy::SessionLoginRecovery recovery;
+    const uint64_t generation = recovery.onLoginStarted();
+    recovery.onBlocked(login_proxy::LoginKind::kSession, generation);
+    QVERIFY(recovery.isPending());
+    QVERIFY(recovery.takeRetry(true, true, false));
+    // Exactly once: further proxy changes make no more logins.
+    QVERIFY(!recovery.takeRetry(true, true, false));
+    // Not without a saved session, nor once logged in.
+    login_proxy::SessionLoginRecovery noHash;
+    noHash.onBlocked(login_proxy::LoginKind::kSession, noHash.onLoginStarted());
+    QVERIFY(!noHash.takeRetry(true, false, false));
+    login_proxy::SessionLoginRecovery loggedIn;
+    loggedIn.onBlocked(login_proxy::LoginKind::kSession, loggedIn.onLoginStarted());
+    QVERIFY(!loggedIn.takeRetry(true, true, true));
+}
+
+void TestProxySettings::testNoRetryWhileInvalidOrAfterLogout()
+{
+    login_proxy::SessionLoginRecovery recovery;
+    recovery.onBlocked(login_proxy::LoginKind::kSession, recovery.onLoginStarted());
+    // Still invalid: no request goes out, the retry waits.
+    for (int i = 0; i < 5; ++i) {
+        QVERIFY(!recovery.takeRetry(false, true, false));
+    }
+    QVERIFY(recovery.isPending());
+    recovery.onLogout();
+    QVERIFY(!recovery.takeRetry(true, true, false));
+    // A login of the user's own replaces the one waiting.
+    login_proxy::SessionLoginRecovery replaced;
+    replaced.onBlocked(login_proxy::LoginKind::kSession, replaced.onLoginStarted());
+    replaced.onLoginStarted();
+    QVERIFY(!replaced.takeRetry(true, true, false));
+}
+
+void TestProxySettings::testCredentialLoginIsNotRetried()
+{
+    // Credentials, 2FA and signup: never made again automatically (the engine clears them).
+    login_proxy::SessionLoginRecovery recovery;
+    recovery.onBlocked(login_proxy::LoginKind::kCredentials, recovery.onLoginStarted());
+    QVERIFY(!recovery.isPending());
+    QVERIFY(!recovery.takeRetry(true, true, false));
+}
+
+void TestProxySettings::testStaleBlockedResultIsIgnored()
+{
+    login_proxy::SessionLoginRecovery recovery;
+    const uint64_t before = recovery.onLoginStarted();
+    recovery.onLogout();
+    QVERIFY(!recovery.isCurrent(before));
+    recovery.onBlocked(login_proxy::LoginKind::kSession, before);
+    QVERIFY(!recovery.isPending());
+    QVERIFY(!recovery.takeRetry(true, true, false));
 }
 
 #ifdef CLI_ONLY

@@ -24,6 +24,12 @@ private slots:
     void testClearedWhenOptionNone();
     void testDisabledProxyIsValid();
     void testJsonRoundTripKeepsInvalidSocks();
+    // A login blocked by an invalid proxy (login_proxy)
+    void testInvalidProxyLoginIsNotAnSslError();
+    void testSessionLoginRetriedOnceAfterFix();
+    void testNoRetryWhileInvalidOrAfterLogout();
+    void testCredentialLoginIsNotRetried();
+    void testStaleBlockedResultIsIgnored();
 #ifdef CLI_ONLY
     void testIniValidEditApplied();
     void testIniInvalidEditKeepsPrevious();

@@ -1442,6 +1442,7 @@ void Engine::logoutImpl(bool keepFirewallOn)
 
 void Engine::logoutImplAfterDisconnect(bool keepFirewallOn)
 {
+    sessionLoginRecovery_.onLogout();
     locationsModel_->clear();
 
 #if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
@@ -3028,6 +3029,9 @@ void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QSt
         emit loginError(LoginResult::kNoConnectivity, QString());
         tryLoginNextConnectOrDisconnect_ = true;
     } else if (loginResult == LoginResult::kNoApiConnectivity) {
+        if (handleLoginBlockedByProxy()) {
+            return;
+        }
         // The connectivity diagnostic fires only on this kNoApiConnectivity branch
         // (and its twin in onApiResourcesManagerAuthTokenFinished); there is no
         // successful-login trigger. run() is self-rate-limited, so the repeated
@@ -3051,6 +3055,32 @@ void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QSt
     } else {
         WS_ASSERT(false);
     }
+}
+
+bool Engine::handleLoginBlockedByProxy()
+{
+    const types::ProxySettings proxy = requestProxySettings();
+    if (login_proxy::mapNoApiConnectivity(proxy.isProxyEnabled(), proxy.isValid(), ignoreSslErrors_) !=
+        login_proxy::NoApiConnectivityError::kBlockedByProxy) {
+        return false;
+    }
+    // Not an SSL problem: ignoring SSL errors would not help, and no request goes out with this
+    // proxy (none is retried until it is fixed).
+    if (!sessionLoginRecovery_.isCurrent(loginGeneration_)) {
+        qCInfo(LOG_BASIC) << "A login started before the logout was blocked by the proxy settings; ignored";
+        return true;
+    }
+    qCWarning(LOG_BASIC) << "Login blocked: the proxy settings are invalid";
+    sessionLoginRecovery_.onBlocked(loginKind_, loginGeneration_);
+    if (loginKind_ == login_proxy::LoginKind::kCredentials) {
+        // Not kept for a retry: the user sends them again once the proxy is fixed.
+        loginCredentials_.reset();
+        signupCredentials_.reset();
+    }
+    emit loginError(LoginResult::kSomeError,
+                    "The proxy settings are invalid, so Windscribe cannot reach its servers. Fix them in "
+                    "Preferences > Connection > Proxy Settings, or turn the proxy off.");
+    return true;
 }
 
 void Engine::onApiResourcesManagerLocationsUpdated()
@@ -3077,6 +3107,9 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
     if (loginResult == LoginResult::kNoConnectivity) {
         emit loginError(LoginResult::kNoConnectivity, QString());
     } else if (loginResult == LoginResult::kNoApiConnectivity) {
+        if (handleLoginBlockedByProxy()) {
+            return;
+        }
         // See onApiResourcesManagerLoginFailed: the diagnostic only ever fires on
         // kNoApiConnectivity, never on a successful login. run() self-rate-limits.
         if (connectivityDiagnostic_)
@@ -3544,6 +3577,14 @@ void Engine::updateProxySettings()
 {
     ProxyServerController::instance().updateProxySettings(engineSettings_.proxySettings());
     applyEngineTrafficProxy();
+
+    // A session login blocked by an invalid proxy: made again once, now that it is usable.
+    const types::ProxySettings proxy = requestProxySettings();
+    if (sessionLoginRecovery_.takeRetry(!proxy.isProxyEnabled() || proxy.isValid(),
+                                        !WSNet::instance()->apiResourcersManager()->authHash().empty(), isLoggedIn_)) {
+        qCInfo(LOG_BASIC) << "The proxy settings are usable again; logging in with the saved session";
+        loginImpl(true, QString(), QString(), QString());
+    }
 }
 
 void Engine::applyEngineTrafficProxy()
@@ -3664,6 +3705,8 @@ void Engine::doCheckUpdate()
 void Engine::loginImpl(bool isUseAuthHash, const QString &username, const QString &password, const QString &code2fa)
 {
     bool isOnline = networkDetectionManager_->isOnline();
+    loginKind_ = isUseAuthHash ? login_proxy::LoginKind::kSession : login_proxy::LoginKind::kCredentials;
+    loginGeneration_ = sessionLoginRecovery_.onLoginStarted();
 
     if (isUseAuthHash) {
         if (WSNet::instance()->apiResourcersManager()->isExist()) {
@@ -3713,6 +3756,8 @@ void Engine::loginImpl(bool isUseAuthHash, const QString &username, const QStrin
 
 void Engine::signupImpl(const QString &username, const QString &password, const QString &referringUsername, const QString &email, const QString &voucherCode)
 {
+    loginKind_ = login_proxy::LoginKind::kCredentials;
+    loginGeneration_ = sessionLoginRecovery_.onLoginStarted();
     // Let's save this data as we will need it later when calling the signup API
     signupCredentials_ = std::make_unique<SignupCredentials>();
     signupCredentials_->username = username;
