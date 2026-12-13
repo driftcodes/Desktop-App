@@ -19,6 +19,8 @@ target_link_libraries(engine PRIVATE Qt6::Core Qt6::Network wsnet::wsnet OpenSSL
 
 if(WIN32)
     target_compile_definitions(engine PRIVATE CMAKE_LIBRARY_LIBRARY WIN32_LEAN_AND_MEAN PIO_APC_ROUTINE_DEFINED)
+    # proxy/proxyowner_win.cpp reads the TCP listener table
+    target_link_libraries(engine PRIVATE iphlpapi)
 endif()
 
 target_include_directories(engine PRIVATE

@@ -3181,6 +3181,34 @@ void TestConnectionManager::testUdpThroughHttpProxyIsRefused()
     QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyRequiresTcp);
 }
 
+void TestConnectionManager::testSocksUdpAttemptSignalsForUdpThroughSocks()
+{
+    // The proxy-owner diagnostic runs for OpenVPN UDP through SOCKS5, and does not change the attempt:
+    // it proceeds to the connector as without the signal.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    QSignalSpy attemptSpy(cm_, &ConnectionManager::socksUdpAttemptStarting);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    FakeConnection *conn = connectionFactory_->lastCreated();
+    QVERIFY(conn != nullptr);
+    QTRY_VERIFY(conn->prepareCount() > 0);
+    QCOMPARE(attemptSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void TestConnectionManager::testSocksUdpAttemptSignalNotForTcp()
+{
+    CurrentConnectionDescr tcp = makeOpenVpnUdpDescr();
+    tcp.protocol = types::Protocol::OPENVPN_TCP;
+    attemptStrategyFactory_->setCurrentConnectionSettings(tcp);
+    QSignalSpy attemptSpy(cm_, &ConnectionManager::socksUdpAttemptStarting);
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    FakeConnection *conn = connectionFactory_->lastCreated();
+    QVERIFY(conn != nullptr);
+    QTRY_VERIFY(conn->prepareCount() > 0);
+    QCOMPARE(attemptSpy.count(), 0);
+}
+
 void TestConnectionManager::testSocksUdpUnavailableMovesOnToTcp_data()
 {
     QTest::addColumn<bool>("automatic");

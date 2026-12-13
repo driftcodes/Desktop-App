@@ -231,6 +231,7 @@ private slots:
     void onBackendSyncRobertResult(bool success);
     void onBackendProtocolStatusChanged(const QVector<types::ProtocolStatus> &status, bool isAutomaticMode);
     void onSplitTunnelingStartFailed(SPLIT_TUNNEL_START_FAIL_REASON reason);
+    void onSocksUdpProxyOwnerExcluded(const QString &ownerPath);
     void onBackendBridgeApiAvailabilityChanged(bool isAvailable);
     void onBackendIpRotateResult(bool success);
     void onBackendIpRotateReadyChanged();

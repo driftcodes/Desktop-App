@@ -272,6 +272,7 @@ signals:
     void controldDevicesFetched(CONTROLD_FETCH_RESULT result, const QList<QPair<QString, QString>> &devices);
 
     void splitTunnelingStartFailed(SPLIT_TUNNEL_START_FAIL_REASON reason = SPLIT_TUNNEL_START_FAIL_REASON_DEFAULT);
+    void socksUdpProxyOwnerExcluded(const QString &ownerPath);
     void connectionIdChanged(const QString &connId);
 
     void bridgeApiAvailabilityChanged(bool isAvailable);

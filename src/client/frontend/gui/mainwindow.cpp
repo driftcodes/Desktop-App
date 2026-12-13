@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QMouseEvent>
@@ -166,6 +167,7 @@ MainWindow::MainWindow() :
     connect(backend_, &Backend::setRobertFilterResult, this, &MainWindow::onBackendSetRobertFilterResult);
     connect(backend_, &Backend::protocolStatusChanged, this, &MainWindow::onBackendProtocolStatusChanged);
     connect(backend_, &Backend::splitTunnelingStartFailed, this, &MainWindow::onSplitTunnelingStartFailed);
+    connect(backend_, &Backend::socksUdpProxyOwnerExcluded, this, &MainWindow::onSocksUdpProxyOwnerExcluded);
     notificationsController_.connect(backend_, &Backend::notificationsChanged, &notificationsController_, &NotificationsController::updateNotifications);
     connect(this, &MainWindow::wireGuardKeyLimitUserResponse, backend_, &Backend::wireGuardKeyLimitUserResponse);
 
@@ -3876,6 +3878,19 @@ void MainWindow::onSelectedLocationRemoved()
                                                                       selectedLocation_->countryCode(), selectedLocation_->pingTime(),
                                                                       selectedLocation_->locationdId().isCustomConfigsLocation());
     }
+}
+
+void MainWindow::onSocksUdpProxyOwnerExcluded(const QString &ownerPath)
+{
+    // Informational: the connection attempt is not changed (the engine reports each finding once).
+    const QString program = ownerPath.isEmpty() ? tr("your proxy program") : QFileInfo(ownerPath).fileName();
+    GeneralMessageController::instance().showMessage(
+        "WARNING_YELLOW",
+        tr("OpenVPN UDP through the proxy"),
+        tr("%1 serves your SOCKS5 proxy and is excluded in Split Tunneling. Windows split tunneling moves an excluded"
+           " program's UDP to your network adapter, so OpenVPN UDP through the proxy is not expected to work: Windscribe"
+           " still tries it and moves on to OpenVPN TCP if it gets no answer. Nothing was changed.").arg(program),
+        GeneralMessageController::tr(GeneralMessageController::kOk));
 }
 
 void MainWindow::onSplitTunnelingStartFailed(SPLIT_TUNNEL_START_FAIL_REASON reason)

@@ -52,6 +52,8 @@
     #include <shellapi.h>
     #include "engine/adaptermetricscontroller_win.h"
     #include "engine/dnsinfo_win.h"
+    #include <QHostAddress>
+    #include "proxy/proxyowner_win.h"
     #include "utils/bfe_service_win.h"
     #include "utils/executable_signature/executable_signature.h"
     #include "utils/network_utils/network_utils_win.h"
@@ -759,6 +761,7 @@ void Engine::initPart2()
     connect(connectionManager_, &ConnectionManager::disconnected, this, &Engine::onConnectionManagerDisconnected);
     connect(connectionManager_, &ConnectionManager::reconnecting, this, &Engine::onConnectionManagerReconnecting);
     connect(connectionManager_, &ConnectionManager::errorDuringConnection, this, &Engine::onConnectionManagerError);
+    connect(connectionManager_, &ConnectionManager::socksUdpAttemptStarting, this, &Engine::onSocksUdpAttemptStarting);
     connect(connectionManager_, &ConnectionManager::statisticsUpdated, this, &Engine::onConnectionManagerStatisticsUpdated);
     connect(connectionManager_, &ConnectionManager::interfaceUpdated, this, &Engine::onConnectionManagerInterfaceUpdated);
     connect(connectionManager_, &ConnectionManager::testTunnelResult, this, &Engine::onConnectionManagerTestTunnelResult);
@@ -1085,6 +1088,46 @@ void Engine::connectClickImpl(const LocationID &locationId, const types::Connect
     // Throne turned on and an imported profile picked: no more direct lookups or pings of it).
     applyEngineTrafficProxy();
     connectImpl(locationId, connectionSettings, pinnedNode);
+}
+
+void Engine::onSocksUdpAttemptStarting()
+{
+#ifdef Q_OS_WIN
+    // Diagnostics only: Exclusive split tunneling rebinds every non-TCP socket of an excluded program to
+    // the physical adapter, which breaks a local proxy's UDP relay (docs/fork-windows-build.md). Tell the
+    // user once if the program serving the proxy is excluded. Nothing about the attempt or the
+    // exclusions changes: the attempt goes ahead, and moves on to OpenVPN TCP if UDP gets no answer.
+    if (!isSplitTunnelActive_ || !isSplitTunnelExclude_ || splitTunnelFiles_.isEmpty()) {
+        return;
+    }
+    const types::ProxySettings proxy = requestProxySettings();
+    const QHostAddress address(proxy.address());
+    if (proxy.option() != PROXY_OPTION_SOCKS || address.protocol() != QAbstractSocket::IPv4Protocol || !address.isLoopback()) {
+        return;
+    }
+    const proxy_owner::Finding finding = proxy_owner::findProxyOwner(proxy.address(), static_cast<quint16>(proxy.getPort()), splitTunnelFiles_);
+    const QString owners = finding.ownerPaths.join(", ");
+    const QString key = QString::fromLatin1(proxy_owner::toString(finding.verdict)) + "|" + QString::number(proxy.getPort()) + "|" + owners;
+    if (!proxyOwnerReported_.firstTime(key.toStdWString())) {
+        return;   // repeated attempts and retries: reported already
+    }
+    switch (finding.verdict) {
+    case proxy_owner::Verdict::kExcluded:
+        qCWarning(LOG_CONNECTION) << "The SOCKS5 proxy at" << proxy.address() + ":" + QString::number(proxy.getPort())
+                                  << "is served by" << owners
+                                  << "which is excluded in split tunneling (Exclusive). Its UDP sockets are moved to the physical"
+                                     " adapter, so OpenVPN UDP through this proxy is not expected to work; the attempt goes ahead"
+                                     " and moves on to OpenVPN TCP if UDP gets no answer.";
+        emit socksUdpProxyOwnerExcluded(finding.ownerPaths.value(0));
+        break;
+    case proxy_owner::Verdict::kNotExcluded:
+        qCInfo(LOG_CONNECTION) << "SOCKS5 proxy served by" << owners << "- not excluded in split tunneling";
+        break;
+    default:
+        qCInfo(LOG_CONNECTION) << "SOCKS5 proxy owner check:" << proxy_owner::toString(finding.verdict) << owners << finding.detail;
+        break;
+    }
+#endif
 }
 
 types::ProxySettings Engine::requestProxySettings() const

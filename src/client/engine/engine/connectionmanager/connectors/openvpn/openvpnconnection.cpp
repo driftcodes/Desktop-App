@@ -268,12 +268,18 @@ void OpenVPNConnection::onSocksProbeData(QTcpSocket *socket)
             // "SOCKS proxy wants us to send UDP to <addr>".
             qCInfo(LOG_CONNECTION) << "The SOCKS5 proxy offers a UDP relay at"
                                    << QHostAddress(relay.ipv4).toString() + ":" + QString::number(relay.port);
-            // TODO(fork, phase 3 firewall permit): under the Always On firewall, OpenVPN's UDP packets to
-            // the relay (the proxy machine's own address, often a NIC address, not 127.0.0.1) need a
-            // permit: windscribeopenvpn.exe only, outbound UDP IPv4, loopback-flagged
-            // (FWP_CONDITION_FLAG_IS_LOOPBACK), ALE_AUTH_CONNECT_V4, only during a SOCKS UDP session,
-            // removed with it. Not implemented until the VM trace (relay address, pktmon, WFP drops)
-            // shows exactly what is blocked; see docs/fork-handoff.md.
+            // A clue, not a decision: this probe's association is not OpenVPN's (it asks for its own),
+            // so nothing is skipped or changed here.
+            if (QHostAddress(sessionParams_.proxySettings.address()).isLoopback() && !QHostAddress(relay.ipv4).isLoopback()) {
+                qCWarning(LOG_CONNECTION) << "The local SOCKS5 proxy offered a relay on a non-loopback address. With Exclusive"
+                                             " split tunneling this can mean the proxy program is excluded as an app, which keeps"
+                                             " OpenVPN UDP through it from working.";
+            }
+            // TODO(fork, phase 3 firewall permit), parked: the VM test (docs/fork-handoff.md 11.3) found the
+            // relay on 127.0.0.1, covered by the localhost permit, whenever the proxy program is not an
+            // excluded app; when it is, its UDP is broken by the split-tunnel bind redirect and a permit
+            // would not help. If ever needed: windscribeopenvpn.exe only, outbound UDP IPv4, loopback-
+            // flagged, ALE_AUTH_CONNECT_V4, only during a SOCKS UDP session, removed with it.
         }
         onProxyProbeFinished(ConnectError::kNoError, QString());
     } else if (outcome == socks5::Outcome::kUdpRefused || outcome == socks5::Outcome::kUdpRelayUnusable) {

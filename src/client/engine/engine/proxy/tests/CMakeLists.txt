@@ -11,4 +11,14 @@ if(IS_BUILD_TESTS)
     )
     set_target_properties(proxyprotocols.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(proxyprotocols)
+
+    # Which program serves a local proxy, against the split tunneling exclusions. Pure, no Qt.
+    add_executable(proxyowner.test
+        proxyowner.test.cpp
+    )
+    target_include_directories(proxyowner.test PRIVATE
+        ${PROJECT_DIRECTORY}/engine
+    )
+    set_target_properties(proxyowner.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(proxyowner)
 endif(IS_BUILD_TESTS)

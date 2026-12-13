@@ -102,6 +102,8 @@ signals:
     void connectingToHostname(const QString &hostname, const QString &ip, const QStringList &dnsServers, int nodeId);
     void disconnected(DISCONNECT_REASON reason);
     void errorDuringConnection(ConnectError errorCode, const CurrentConnectionDescr &descr, const QString &errorDetail);
+    // An OpenVPN UDP attempt through the SOCKS5 proxy is about to be dialed (diagnostics only).
+    void socksUdpAttemptStarting();
     void reconnecting();
     void statisticsUpdated(quint64 bytesIn, quint64 bytesOut, bool isTotalBytes);
     void interfaceUpdated(const QString &interfaceName);  // WireGuard-specific.

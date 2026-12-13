@@ -17,6 +17,7 @@
 #include "firewall/firewallcontroller.h"
 #include "firewall/firewallpolicy.h"
 #include "requestproxysettings.h"
+#include "proxy/proxyowner.h"
 #include "api_responses/notification.h"
 #include "bridgeapi/bridgeapimanager.h"
 #include "locationsmodel/enginelocationsmodel.h"
@@ -210,6 +211,9 @@ signals:
     void initCleanup(bool isUpdating);
 
     void splitTunnelingStartFailed(SPLIT_TUNNEL_START_FAIL_REASON reason = SPLIT_TUNNEL_START_FAIL_REASON_DEFAULT);
+    // Windows: the program serving the local SOCKS5 proxy is excluded in Exclusive split tunneling, so
+    // OpenVPN UDP through it is not expected to work. Emitted once per distinct finding; informational.
+    void socksUdpProxyOwnerExcluded(const QString &ownerPath);
     void systemExtensionAvailabilityChanged(bool available);
 
     void connectionIdChanged(const QString &connId);
@@ -283,6 +287,7 @@ private slots:
     void onConnectionManagerDisconnected(DISCONNECT_REASON reason);
     void onConnectionManagerReconnecting();
     void onConnectionManagerError(ConnectError err, const CurrentConnectionDescr &descr, const QString &errorDetail);
+    void onSocksUdpAttemptStarting();
     void onConnectionManagerInternetConnectivityChanged(bool connectivity);
     void onConnectionManagerStatisticsUpdated(quint64 bytesIn, quint64 bytesOut, bool isTotalBytes);
     void onConnectionManagerInterfaceUpdated(const QString &interfaceName);
@@ -370,6 +375,10 @@ private:
     QStringList splitTunnelFiles_;
     QStringList splitTunnelIps_;
     QStringList splitTunnelHosts_;
+#ifdef Q_OS_WIN
+    // Findings of the proxy-owner check already reported (see onSocksUdpAttemptStarting).
+    proxy_owner::OnceGate proxyOwnerReported_;
+#endif
     // Set when the engine stops a session itself with an error (see onConnectionManagerConnected).
     ConnectError pendingDisconnectError_ = ConnectError::kNoError;
 
