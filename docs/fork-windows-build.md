@@ -365,6 +365,31 @@ Connection switch the firewall off once connected. A profile that really only ro
 still switches it off, because blocking everything else would cut your internet. **Always On** never
 switches the firewall off.
 
+### If the Windscribe service restarts
+
+The helper service (`WindscribeService`) runs the firewall. In the official app, a service restart
+while the app is open (a crash, an update of the service alone, `Restart-Service`) removes the split
+tunneling permits while the blocks stay, which can cut off excluded programs such as Throne or a remote
+desktop session. In this fork:
+
+- **The protection stays.** While the app is running, a stopping service leaves the firewall with its
+  permits, the DNS blocks and the IPv6 block in place. The new service keeps them and refuses changes
+  until the app has restored its own state: the app notices the new service within about 5 seconds,
+  sends its last settings again in one step, and checks the result against Windows' own filters. Only
+  when no Windscribe app is running (and Always On is off) does the new service remove them.
+- **What you see.** While this happens the app shows a notice, the tray tooltip says the protection
+  is being restored, and `windscribe-cli status` shows a `Protection` line ("Restoring after a service
+  restart (not confirmed)"). Connection and Firewall are marked "not confirmed" and the IP is hidden.
+  If the restore cannot be confirmed after several tries the notice says so and the rules in place
+  stay. When it is confirmed, a "Protection confirmed" notice follows.
+- **Firewall on and off are shown only once done.** If the service does not confirm a firewall change
+  (it failed, only part of it was applied, or the answer was lost), the app keeps showing the last
+  confirmed state and `windscribe-cli status` adds "(on requested, not confirmed yet)" or "(off
+  requested, not confirmed yet)". The app keeps checking, and asking again sends the request again.
+  `windscribe-cli firewall on` / `off` do not wait for the result; check `windscribe-cli status`.
+
+None of this has been checked on a real Windows machine yet (the next test run covers it).
+
 ## Checking for DNS leaks (Windows)
 
 Test with an app that is **not** excluded from the tunnel (not Edge, if you exclude it; for example

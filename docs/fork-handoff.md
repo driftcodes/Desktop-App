@@ -100,6 +100,22 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
+**Latest (2026-12-13, evening): Windows build of Phase 2.1 failed at moc; fix proposed, not applied.**
+The seventh independent review (of `31ec4f13`) passed. The user then authorized one dev-mode build:
+**run #30** (run id 49151763161, `31ec4f136273061e2ed668266c19102dec2620ef`, `inputs[signing]=dev-mode`)
+**failed after ~10 min** in "Build app and installer" (step 11); signature check, smoke test, installer
+upload and unit tests were skipped, so **no installer artifact and no test results**. Cause: Qt's moc
+refuses `src/client/frontend/gui/mainwindow.h:222`, `bool isProtectionWarningShown_ = false;`, a data
+member declared inside the `private slots:` block ("Not a signal or slot declaration"), added in
+`37f68b72` (phase 2.1, protection notice). Nothing else is known to be wrong: moc run locally on all 17
+Qt headers changed since run #29 (`0c26ef13`) fails only on that one, and the engine had compiled
+before the build stopped. **Proposed fix (needs the user's go-ahead, the instruction was to report
+before further production changes):** move that line into the `private:` data section of `MainWindow`
+(starts at line 313); `mainwindow.cpp` uses it only at lines 2637-2651. Then rerun moc on the changed
+headers, commit, push, and rebuild only when the user says so (dev-mode, as section 8). Lesson recorded
+in section 7: run moc on changed Qt headers before a build; the `/Zs` syntax checks do not run moc.
+No VPS install, PR or Phase 3 yet.
+
 **Phase 2.1 (2026-12-13):** helper restart recovery, invalid-proxy login and CLI disconnect are
 implemented and pushed (section 5.6a; plan revision 3 in `udp-socks-test/PHASE2.1-PLAN.md`), **not
 built**. The first independent review of it (seven findings, `2678cc6`) is answered by the
@@ -809,6 +825,13 @@ credentials, helper refusals and the INI rule apply to them too).
 
 ## 7. Running the tests on Linux
 
+**Before any Windows build: run moc on every changed Qt header** (run #30 failed on one). On this
+Windows machine: `moc.exe` from `C:\vcpkg\installed-ws-x64-windows-static-release\ws-x64-windows-static-release\tools\Qt6\bin`
+with `-I` that tree's `include`, `include/Qt6`, `include/Qt6/QtCore`, `src/client/engine` and
+`src/client/client-common`, over each header from `git diff --name-only <last built sha>..HEAD -- '*.h'`
+that contains `Q_OBJECT`; any output is an error. The `/Zs` syntax checks and the Linux suites do not
+moc the GUI.
+
 **Everything at once (preferred):** `tools/fork-linux-tests/run_all.sh [work-dir]` builds and runs the
 portable tests, firewallpolicy, the Windows firewall controller (`firewallcontrollerwin`, against a
 scripted helper), proxysettings (also with `CLI_ONLY`), and the connection-manager,
@@ -911,8 +934,17 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   `gh api repos/driftcodes/Desktop-App/actions/jobs/<job_id>/logs`; artifacts:
   `gh api repos/driftcodes/Desktop-App/actions/runs/<run_id>/artifacts`.)
 - Run history: #24 success (`f84729a`); #25 and #26 cancelled by the user (code was still changing);
-  **#27 success (`c2d353c`)**; **#28 success (`1fdc35f`, the proxy phases 1-3 after five audits)**; #29 (`0c26ef13`, Phase 1
-  stabilisation and its review fixes) dispatched 2026-12-12, result not recorded here yet.
+  **#27 success (`c2d353c`)**; **#28 success (`1fdc35f`, the proxy phases 1-3 after five audits)**;
+  **#29 success (`0c26ef13`, Phase 1 stabilisation and its review fixes; 28 min)**; **#30 failure**
+  (`31ec4f13`, Phase 2.1 after seven reviews, dev-mode, 2026-12-13 19:13 UTC; moc error in
+  `mainwindow.h`, see section 4; no artifact).
+- **Without `gh` (this Windows machine):** `gh` is not installed. Run #30 was listed, dispatched and
+  read with `curl` against the same REST paths, authenticated by the token Git's credential manager
+  already holds for github.com (`printf 'protocol=https\nhost=github.com\n\n' | git credential fill`,
+  the `password=` line; never print it). The auto-mode permission check blocks that until the user
+  approves it in the prompt. Dispatch body: `{"ref":"claude/adoring-fermi-qyxwb9","inputs":{"signing":"dev-mode"}}`
+  (answer HTTP 204); the job log is `GET .../actions/jobs/<job_id>/logs` (follow the redirect, `-L`).
+  The repository's Actions pages are public and readable in the in-app browser without signing in.
   Earlier runs were push-triggered and mostly superseded.
 - The vcpkg binary cache is evicted by GitHub after 7 days without use; the next run then compiles all
   dependencies from source (run #28: the build step took ~80 minutes instead of ~15). Tell the user to
@@ -1340,6 +1372,15 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ---
 
 ## 13. First steps for the new session
+
+**Current (2026-12-13, supersedes the list below where they differ):** read section 4's "Latest"
+paragraph. The next step is the user's decision on the proposed one-line `mainwindow.h` fix for run #30.
+With their go-ahead: apply it, run the moc check (section 7) and the suites as in 5.6a, commit, push,
+then rebuild **only on their explicit instruction** (dev-mode, section 8; ~28 min with a warm cache),
+monitor build, unit tests and the OpenVPN proxy smoke test, and report run number, SHA, test results
+and the installer artifact. No VPS install, PR or Phase 3 until the user says so. The user-facing
+guide is `docs/fork-windows-build.md` (its "If the Windscribe service restarts" section describes
+Phase 2.1 for the VPS test).
 
 1. Check out `claude/adoring-fermi-qyxwb9` (reviewed head `a442e46`, plus this hand-off update, or later)
    and run `tools/fork-linux-tests/run_all.sh` (section 7) to confirm a clean state. For the wsnet patch
