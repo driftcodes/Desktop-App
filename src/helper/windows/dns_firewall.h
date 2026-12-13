@@ -11,6 +11,7 @@
 #include "fwpm_wrapper.h"
 #include "scoped_permit_plan.h"
 #include "../common/helper_commands.h"
+#include "../common/protection_report.h"
 #include "types/ipaddress.h"
 
 class DnsFirewall
@@ -61,7 +62,13 @@ public:
     // place once Windows loads persistent filters at boot with Always On. While on, the monitor
     // rebuilds it when Windscribe's tunnel adapters, the programs or the custom DNS change, and
     // retries a rebuild that failed. Returns whether its blocks are in place (always true for off).
+    // Disabling: whether the baseline is removed now (if not, the monitor retries the removal).
     bool setBaselineEnabled(bool isEnabled);
+    // Checked against what Windows has installed now (the getProtectionReport): the baseline's global
+    // DNS blocks (both families), and the session filter's blocks. Found missing, the part is marked
+    // for a rebuild.
+    protection_report::Check verifyBaseline();
+    protection_report::Check verifySessionRules();
     // Called (from the monitor, outside its lock) when a baseline that was not in place gets in.
     void setBaselineReadyCallback(std::function<void()> callback);
     // Service start with the firewall kept from before (firewall on boot): keep the persistent rules
@@ -128,7 +135,8 @@ private:
     bool removeBaselineImpl();
     bool removeSublayerWithFilters(const GUID &subLayer);
     // Looks for the baseline's global port-53 blocks among the installed filters.
-    void findBaselineBlocks(bool &isV4Found, bool &isV6Found);
+    // isReadable (optional): false if the filters could not all be listed.
+    void findBaselineBlocks(bool &isV4Found, bool &isV6Found, bool *isReadable = nullptr);
     void addTunnelPermitsWhileWaiting();
     // Removes the baseline's non-persistent filters (tunnel / custom DNS permits) left from before the
     // service restarted; the persistent block and program permits stay.

@@ -1004,48 +1004,65 @@ bool CalloutFilter::deleteSublayer(HANDLE engineHandle)
     if (dwRet != NO_ERROR && dwRet != FWP_E_SUBLAYER_NOT_FOUND) {
         spdlog::error("CalloutFilter::deleteSublayer(), FwpmSubLayerDeleteByKey0 failed: {}", dwRet);
     }
-    return b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && dwRet == NO_ERROR;
+    // Nothing there to delete counts as removed.
+    return b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && (dwRet == NO_ERROR || dwRet == FWP_E_SUBLAYER_NOT_FOUND);
 }
 
 bool CalloutFilter::removeAllFilters(FwpmWrapper &fwmpWrapper)
 {
     HANDLE hEngine = fwmpWrapper.getHandleAndLock();
-    fwmpWrapper.beginTransaction();
-
-    removeAllObjectsLocked(hEngine);
-
-    fwmpWrapper.endTransaction();
+    // One transaction: committed only if every object went (or was not there); otherwise aborted and
+    // reported, so a caller that claims the clean-up (the -firewall_off command) does not.
+    bool isRemoved = fwmpWrapper.beginTransaction();
+    if (isRemoved) {
+        isRemoved = removeAllObjectsLocked(hEngine);
+        if (isRemoved) {
+            isRemoved = fwmpWrapper.endTransaction();
+        } else {
+            fwmpWrapper.abortTransaction();
+        }
+    }
     fwmpWrapper.unlock();
-
-    return true;
+    if (!isRemoved) {
+        spdlog::error("CalloutFilter::removeAllFilters(), the split tunnel callout objects could not all be removed");
+    }
+    return isRemoved;
 }
 
-void CalloutFilter::removeAllObjectsLocked(HANDLE hEngine)
+bool CalloutFilter::removeAllObjectsLocked(HANDLE hEngine)
 {
-    DWORD ret = deleteSublayer(hEngine);
+    bool isRemoved = deleteSublayer(hEngine);
+    DWORD ret = ERROR_SUCCESS;
 
     ret = FwpmCalloutDeleteByKey(hEngine, &BIND_CALLOUT_GUID);
     if (ret != ERROR_SUCCESS && ret != FWP_E_CALLOUT_NOT_FOUND) {
         spdlog::error("CalloutFilter::removeAllFilters(), FwpmCalloutDeleteByKey (non-TCP) failed: {}", ret);
+        isRemoved = false;
     }
     ret = FwpmCalloutDeleteByKey(hEngine, &TCP_CALLOUT_GUID);
     if (ret != ERROR_SUCCESS && ret != FWP_E_CALLOUT_NOT_FOUND) {
         spdlog::error("CalloutFilter::removeAllFilters(), FwpmCalloutDeleteByKey (TCP) failed: {}", ret);
+        isRemoved = false;
     }
     ret = FwpmCalloutDeleteByKey(hEngine, &BIND_CALLOUT_V6_GUID);
     if (ret != ERROR_SUCCESS && ret != FWP_E_CALLOUT_NOT_FOUND) {
         spdlog::error("CalloutFilter::removeAllFilters(), FwpmCalloutDeleteByKey (non-TCP v6) failed: {}", ret);
+        isRemoved = false;
     }
     ret = FwpmCalloutDeleteByKey(hEngine, &TCP_CALLOUT_V6_GUID);
     if (ret != ERROR_SUCCESS && ret != FWP_E_CALLOUT_NOT_FOUND) {
         spdlog::error("CalloutFilter::removeAllFilters(), FwpmCalloutDeleteByKey (TCP v6) failed: {}", ret);
+        isRemoved = false;
     }
     ret = FwpmProviderContextDeleteByKey(hEngine, &CALLOUT_PROVIDER_CONTEXT_IP_GUID);
     if (ret != ERROR_SUCCESS && ret != FWP_E_PROVIDER_CONTEXT_NOT_FOUND) {
         spdlog::error("CalloutFilter::removeAllFilters(), FwpmProviderContextDeleteByKey (IPv4) failed: {}", ret);
+        isRemoved = false;
     }
     ret = FwpmProviderContextDeleteByKey(hEngine, &CALLOUT_PROVIDER_CONTEXT_IPV6_GUID);
     if (ret != ERROR_SUCCESS && ret != FWP_E_PROVIDER_CONTEXT_NOT_FOUND) {
         spdlog::error("CalloutFilter::removeAllFilters(), FwpmProviderContextDeleteByKey (IPv6) failed: {}", ret);
+        isRemoved = false;
     }
+    return isRemoved;
 }

@@ -42,16 +42,21 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
     }
     // offImpl/addFilters replace the recorded split-tunnel filter ids; kept as they were unless this
     // commits (Windows keeps the old filters then).
-    scoped_permits::FilterIdsSnapshot<std::vector<UINT64>> ids({&filterIdsApps_, &filterIdsSplitRoutingIps_});
+    scoped_permits::FilterIdsSnapshot<std::vector<UINT64>> ids(
+        {&filterIdsApps_, &filterIdsSplitRoutingIps_, &filterIdsDefaultBlocks_, &filterIdsRequired_});
+    const bool wasRuleSetKnown = isRuleSetKnown_;
 
     if (currentStatusImpl(hEngine) == true && !offImpl(hEngine)) {
         // Some of the old rules would stay in force beside the new ones: commit nothing.
         spdlog::error("FirewallFilter::on(), the rules in place could not all be removed; aborted, they stay");
         fwpmWrapper_.abortTransaction();
         ids.rollback();
+        isRuleSetKnown_ = wasRuleSetKnown;
         fwpmWrapper_.unlock();
         return false;
     }
+    filterIdsDefaultBlocks_.clear();
+    filterIdsRequired_.clear();
 
     FWPM_SUBLAYER0 subLayer = {0};
     subLayer.subLayerKey = subLayerGUID_;
@@ -79,7 +84,9 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
         if (!isCommitted) {
             spdlog::error("FirewallFilter::on(), commit failed; the rules in place stay");
             ids.rollback();
+            isRuleSetKnown_ = wasRuleSetKnown;
         } else {
+            isRuleSetKnown_ = true;  // every filter of this build is recorded (verifyInstalledRules)
             // The split-tunnel filters now follow the latest request (rebuilt by the retry if a
             // permit is missing).
             splitTunnel_.onFirewallRebuilt(isSplitTunnelComplete);
@@ -91,17 +98,18 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
                       areDefaultBlocksAdded[0], areDefaultBlocksAdded[1], areOtherRulesComplete);
         fwpmWrapper_.abortTransaction();
         ids.rollback();
+        isRuleSetKnown_ = wasRuleSetKnown;
     }
     fwpmWrapper_.unlock();
     return isComplete;
 }
 
-bool FirewallFilter::addLinkLocalDnsBlock(HANDLE engineHandle)
+bool FirewallFilter::addLinkLocalDnsBlock(HANDLE engineHandle, std::vector<UINT64> *filterIds)
 {
     // IPv6 link-local stays permitted (weight 8) whatever the LAN setting, for neighbor discovery and
     // the like; DNS to it is not, while the DNS baseline is missing. Weight 9: above that permit.
     const std::vector<types::IpAddressRange> linkLocalV6 = { types::IpAddressRange("fe80::/10") };
-    const bool ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_BLOCK, 9, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW,
+    const bool ret = Utils::addFilterV6(engineHandle, filterIds, FWP_ACTION_BLOCK, 9, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW,
                                         nullptr, &linkLocalV6, 0, 53);
     if (!ret) {
         spdlog::error("Could not add the IPv6 link-local DNS block");
@@ -156,9 +164,16 @@ bool FirewallFilter::holdLanPermit()
                 isHeld = false;
             }
         }
-        isHeld = isHeld && addLinkLocalDnsBlock(hEngine);
+        isHeld = isHeld && addLinkLocalDnsBlock(hEngine, nullptr);
         if (isHeld) {
             isHeld = fwpmWrapper_.endTransaction();
+            if (isHeld) {
+                // Deliberately gone: not "missing" for verifyInstalledRules().
+                for (const UINT64 id : lanPermits) {
+                    filterIdsRequired_.erase(std::remove(filterIdsRequired_.begin(), filterIdsRequired_.end(), id),
+                                             filterIdsRequired_.end());
+                }
+            }
         } else {
             fwpmWrapper_.abortTransaction();
         }
@@ -185,7 +200,9 @@ bool FirewallFilter::off()
 
 bool FirewallFilter::runTransaction(const std::function<bool()> &body)
 {
-    scoped_permits::FilterIdsSnapshot<std::vector<UINT64>> ids({&filterIdsApps_, &filterIdsSplitRoutingIps_});
+    scoped_permits::FilterIdsSnapshot<std::vector<UINT64>> ids(
+        {&filterIdsApps_, &filterIdsSplitRoutingIps_, &filterIdsDefaultBlocks_, &filterIdsRequired_});
+    const bool wasRuleSetKnown = isRuleSetKnown_;
     if (!fwpmWrapper_.beginTransaction()) {
         spdlog::error("FirewallFilter: could not begin a transaction; nothing changed");
         return false;
@@ -195,6 +212,7 @@ bool FirewallFilter::runTransaction(const std::function<bool()> &body)
         spdlog::error("FirewallFilter: a step failed; aborted, the filters in place (and their recorded ids) stay");
         fwpmWrapper_.abortTransaction();
         ids.rollback();
+        isRuleSetKnown_ = wasRuleSetKnown;
         return false;
     }
     if (fwpmWrapper_.endTransaction()) {
@@ -203,13 +221,14 @@ bool FirewallFilter::runTransaction(const std::function<bool()> &body)
     spdlog::error("FirewallFilter: commit failed; the filters in place (and their recorded ids) stay");
     fwpmWrapper_.abortTransaction();
     ids.rollback();
+    isRuleSetKnown_ = wasRuleSetKnown;
     return false;
 }
 
 void FirewallFilter::retryPendingSplitTunnelUpdate()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
-    if (!splitTunnel_.isPending()) {
+    if (isSplitSyncHeld_ || !splitTunnel_.isPending()) {
         return;
     }
     spdlog::info("FirewallFilter: retrying the split-tunnel filters, not yet in line with the latest settings");
@@ -259,6 +278,9 @@ bool FirewallFilter::offImpl(HANDLE engineHandle)
     // Cleared either way: on failure the caller aborts its transaction and puts the ids back.
     filterIdsApps_.clear();
     filterIdsSplitRoutingIps_.clear();
+    filterIdsDefaultBlocks_.clear();
+    filterIdsRequired_.clear();
+    isRuleSetKnown_ = false;
     if (Utils::deleteSublayerAndAllFilters(engineHandle, &subLayerGUID_)) {
         spdlog::info("FirewallFilter::offImpl(), all filters deleted");
         return true;
@@ -272,6 +294,11 @@ void FirewallFilter::syncSplitTunnelFilters()
     // Called with mutex_ held. Brings the split-tunnel filters in line with the latest combined
     // request (mode, apps, IPs), whichever setter changed it; a failure leaves the filters in place
     // as they were and the request pending (retryPendingSplitTunnelUpdate).
+    if (isSplitSyncHeld_) {
+        // Rules kept for a client, or its restore in progress: the request is staged; the restore's
+        // firewall build applies all of it in one transaction (or the kept permits stay).
+        return;
+    }
     HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
     const scoped_permits::SplitTunnelStep step = splitTunnel_.step(firewallStatusImpl(hEngine));
     if (step == scoped_permits::SplitTunnelStep::kFirewallOff) {
@@ -353,13 +380,13 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     }
 
     // add block filter for all IPs, for all adapters, IPv4.
-    bool ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW);
+    bool ret = Utils::addFilterV4(engineHandle, &filterIdsDefaultBlocks_, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW);
     areDefaultBlocksAdded[0] = ret;
     if (!ret) {
         spdlog::error("Could not add IPv4 block filter");
     }
     // add block filter for all IPs, for all adapters, IPv6.
-    ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW);
+    ret = Utils::addFilterV6(engineHandle, &filterIdsDefaultBlocks_, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW);
     areDefaultBlocksAdded[1] = ret;
     if (!ret) {
         spdlog::error("Could not add IPv6 block filter");
@@ -385,18 +412,20 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
         // Always allow 10.255.255.0/24 (Windscribe reserved) regardless of custom config,
         // because the Allow LAN flag later blocks the entire 10/8 range
         const std::vector<types::IpAddressRange> reserved = { types::IpAddressRange("10.255.255.0/24") };
-        ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, &reserved, 0, 0, nullptr, false);
+        ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, &reserved, 0, 0, nullptr, false);
         if (!ret) {
             spdlog::error(L"Could not add reserved allow filter on VPN interface");
+            isComplete = false;
         }
 
         if (!bIsCustomConfig) {
             // We want to allow access to local VPN interface addresses regardless of which interface the packet will go through, not just a VPN interface
             const std::vector<types::IpAddressRange> localAddrs = types::IpAddressRange::fromStrings(ai.getAdapterAddresses(*it));
             if (!localAddrs.empty()) {
-                ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localAddrs, 0, 0, nullptr, false);
+                ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localAddrs, 0, 0, nullptr, false);
                 if (!ret) {
                     spdlog::error("Could not add reserved allow filter on private address for VPN interface");
+                    isComplete = false;
                 }
             }
             // Carve-out (LAN-into-tunnel blocks): only needed when "Allow LAN traffic" is on. With
@@ -407,34 +436,38 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
                 // Disallow all other private, link-local, loopback networks from going over tunnel
                 const std::vector<types::IpAddressRange> priv = types::IpAddressRange::fromStrings(
                     {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4"});
-                ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_BLOCK, 6, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, &priv, 0, 0, nullptr, false);
+                ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_BLOCK, 6, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, &priv, 0, 0, nullptr, false);
                 if (!ret) {
                     spdlog::error("Could not add private network block filter on VPN interface");
+                    isComplete = false;
                 }
 
                 // Same carve-out for IPv6: LAN-destined ULA/multicast must not enter the (dual-stack)
                 // tunnel. Weight 6 outweighs the unscoped weight-4 LAN permits and the weight-1 tunnel
                 // permit, so these ranges are dropped on the tunnel but still pass on the physical NIC.
                 const std::vector<types::IpAddressRange> privV6 = { types::IpAddressRange("fc00::/7"), types::IpAddressRange("ff00::/8") };
-                ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_BLOCK, 6, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, &privV6, 0, 0, nullptr, false);
+                ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_BLOCK, 6, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, &privV6, 0, 0, nullptr, false);
                 if (!ret) {
                     spdlog::error("Could not add private network IPv6 block filter on VPN interface");
+                    isComplete = false;
                 }
             }
         }
 
         // Allow other IPv4 traffic on this interface
-        ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 1, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, nullptr, 0, 0, nullptr, false);
+        ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 1, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, nullptr, 0, 0, nullptr, false);
         if (!ret) {
             spdlog::error("Could not add IPv4 allow filter on VPN interface");
+            isComplete = false;
         }
         // Allow IPv6 traffic on this interface, but only when the tunnel actually carries a routable
         // (non-link-local) v6 address — mirrors the macOS/Linux hasV6Addr gate (probeInterfaceAddresses)
         // so v6 isn't blanket-permitted on a v4-only tunnel.
         if (ai.hasNonLinkLocalV6(*it)) {
-            ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 1, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, nullptr, 0, 0, nullptr, false);
+            ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 1, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &luid, nullptr, 0, 0, nullptr, false);
             if (!ret) {
                 spdlog::error("Could not add IPv6 allow filter on VPN interface");
+                isComplete = false;
             }
         }
     }
@@ -447,14 +480,17 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
         isComplete = false;
     }
 
-    addPermitFilterForVpnAndSystemServices(engineHandle, connectingIp);
+    if (!addPermitFilterForVpnAndSystemServices(engineHandle, connectingIp)) {
+        isComplete = false;
+    }
 
     // add permit filter for specific IPs
     for (size_t i = 0; i < ips.size(); ++i) {
         const std::vector<types::IpAddressRange> ipAddr = { types::IpAddressRange(ips[i]) };
-        ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &ipAddr);
+        ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &ipAddr);
         if (!ret) {
             spdlog::error("Could not add " WS_PRODUCT_NAME " IPs allow filter");
+            isComplete = false;
         }
     }
 
@@ -472,7 +508,7 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     }
     for (const auto &ip : scopedIps) {
         const std::vector<types::IpAddressRange> ipAddr = { types::IpAddressRange(ip) };
-        ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr,
+        ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr,
                                  &ipAddr, 0, 0, &windscribeAppsIds_);
         if (!ret) {
             spdlog::error("Could not add " WS_PRODUCT_NAME "-only IPs allow filter");
@@ -484,43 +520,50 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     // Weight must be higher than the LAN block below (weight 4): DHCP lease renewal is unicast to
     // the DHCP server, which usually lives in a private range. With a lower weight the veto LAN
     // block would override this permit when "Allow LAN" is off, breaking renewal and dropping Wi-Fi.
-    ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 68);
+    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 68);
     if (!ret) {
         spdlog::error("Could not add DHCP allow filter (68)");
+        isComplete = false;
     }
     // add permit filter for DHCP
-    ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 67);
+    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 67);
     if (!ret) {
         spdlog::error("Could not add DHCP allow filter (67)");
+        isComplete = false;
     }
 
     // DHCPv6 (client port 546, server port 547)
-    ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 546);
+    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 546);
     if (!ret) {
         spdlog::error("Could not add DHCPv6 allow filter (546)");
+        isComplete = false;
     }
-    ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 547);
+    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 547);
     if (!ret) {
         spdlog::error("Could not add DHCPv6 allow filter (547)");
+        isComplete = false;
     }
 
     // Always allow localhost
     const std::vector<types::IpAddressRange> localhostV4 = { types::IpAddressRange("127.0.0.0/8") };
-    ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV4);
+    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV4);
     if (!ret) {
         spdlog::error("Could not add localhost v4 allow filter");
+        isComplete = false;
     }
     const std::vector<types::IpAddressRange> localhostV6 = { types::IpAddressRange("::1/128") };
-    ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV6);
+    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV6);
     if (!ret) {
         spdlog::error("Could not add localhost v6 allow filter.");
+        isComplete = false;
     }
 
     // Always allow IPv6 link-local (required for neighbor discovery, Apple Continuity, etc.)
     const std::vector<types::IpAddressRange> linkLocalV6 = { types::IpAddressRange("fe80::/10") };
-    ret = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &linkLocalV6);
+    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &linkLocalV6);
     if (!ret) {
         spdlog::error("Could not add IPv6 link-local allow filter.");
+        isComplete = false;
     }
 
     // ICMPv6 NDP/MLD (types 130-137, 143): always permit, independent of the Allow LAN setting, so
@@ -528,13 +571,15 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     // is blocked. NS/RS and MLD reports use ff02:: multicast destinations that would otherwise be
     // caught by the gated ff00::/8 rule (block when LAN off) or the weight-0 block-all. Weight 8,
     // like the other always-on essentials. Mirrors the Linux/macOS rulesets.
-    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 130, 137, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW);
+    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 130, 137, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, true, &filterIdsRequired_);
     if (!ret) {
         spdlog::error("Could not add ICMPv6 NDP/MLD (130-137) allow filter.");
+        isComplete = false;
     }
-    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 143, 143, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW);
+    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 143, 143, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, true, &filterIdsRequired_);
     if (!ret) {
         spdlog::error("Could not add ICMPv6 MLDv2 (143) allow filter.");
+        isComplete = false;
     }
 
     // add permit/block filters for Local Network.
@@ -543,14 +588,15 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     // Held back while the DNS baseline is not in place: the LAN permit would let any program query a
     // router's DNS.
     bool bAllowLan = (bAllowLocalTraffic || bIsCustomConfig) && !bHoldLanPermit;
-    if (bHoldLanPermit && !addLinkLocalDnsBlock(engineHandle)) {
+    if (bHoldLanPermit && !addLinkLocalDnsBlock(engineHandle, &filterIdsRequired_)) {
         isComplete = false;
     }
     const std::vector<types::IpAddressRange> privV4 = types::IpAddressRange::fromStrings(
         {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"});
-    ret = Utils::addFilterV4(engineHandle, nullptr, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &privV4);
+    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &privV4);
     if (!ret) {
         spdlog::error("Could not add IPv4 LAN traffic allow/block filter.");
+        isComplete = false;
     }
 
     // 10.255.255.0/24 (in-tunnel WG DNS): always blocked off the tunnel, regardless of the Allow LAN
@@ -558,36 +604,40 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     // this weight-5 block outranks the weight-4 LAN rule (so it drops on the physical NIC) but is
     // outranked by the weight-8 tunnel permit. Matches the Linux/macOS "tunnel pass, physical block".
     const std::vector<types::IpAddressRange> reservedDns = { types::IpAddressRange("10.255.255.0/24") };
-    ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_BLOCK, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &reservedDns);
+    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_BLOCK, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &reservedDns);
     if (!ret) {
         spdlog::error("Could not add reserved in-tunnel DNS block filter.");
+        isComplete = false;
     }
 
     // add permit/block filters for multicast
     const std::vector<types::IpAddressRange> multicastV4 = { types::IpAddressRange("224.0.0.0/4") };
-    ret = Utils::addFilterV4(engineHandle, nullptr, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &multicastV4);
+    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &multicastV4);
     if (!ret) {
         spdlog::error("Could not add IPv4 multicast allow/block filter.");
+        isComplete = false;
     }
 
     const std::vector<types::IpAddressRange> multicastV6 = { types::IpAddressRange("ff00::/8") };
-    ret = Utils::addFilterV6(engineHandle, nullptr, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &multicastV6);
+    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &multicastV6);
     if (!ret) {
         spdlog::error("Could not add IPv6 multicast allow/block filter.");
+        isComplete = false;
     }
 
     // IPv6 ULA (the v6 analogue of the private v4 ranges above). NOTE (#1687): while connected the
     // Ipv6Firewall sublayer (ipv6_firewall.cpp) gates LAN v6 too, with the same allowLan condition,
     // so the two sublayers must be kept in sync.
     const std::vector<types::IpAddressRange> ulaV6 = { types::IpAddressRange("fc00::/7") };
-    ret = Utils::addFilterV6(engineHandle, nullptr, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &ulaV6);
+    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, bAllowLan ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK, 4, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &ulaV6);
     if (!ret) {
         spdlog::error("Could not add IPv6 ULA LAN traffic allow/block filter.");
+        isComplete = false;
     }
     return isComplete;
 }
 
-void FirewallFilter::addPermitFilterForVpnAndSystemServices(HANDLE engineHandle, const wchar_t *connectingIp)
+bool FirewallFilter::addPermitFilterForVpnAndSystemServices(HANDLE engineHandle, const wchar_t *connectingIp)
 {
     int ret = 0;
 
@@ -599,10 +649,11 @@ void FirewallFilter::addPermitFilterForVpnAndSystemServices(HANDLE engineHandle,
 
     // add allow filter for connecting IP (IPv4-only — connectingIp is always IPv4)
     const std::vector<types::IpAddressRange> connectingIpAddr = { types::IpAddressRange(connectingIp) };
-    ret = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &connectingIpAddr, 0, 0, &allowedIds, false);
+    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &connectingIpAddr, 0, 0, &allowedIds, false);
     if (!ret) {
         spdlog::error("Could not add connecting IP allow filter");
     }
+    return ret != 0;
 }
 
 bool FirewallFilter::addSplitTunnelingFilters(HANDLE engineHandle)
@@ -696,4 +747,55 @@ bool FirewallFilter::removeIpsSplitTunnelingFilter(HANDLE engineHandle)
         filterIdsSplitRoutingIps_, [&](UINT64 id) { return deleteFilter(engineHandle, id, "IP"); });
     filterIdsSplitRoutingIps_.clear();
     return isRemoved;
+}
+
+void FirewallFilter::setSplitSyncHeld(bool isHeld)
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (isSplitSyncHeld_ == isHeld) {
+        return;
+    }
+    isSplitSyncHeld_ = isHeld;
+    if (!isHeld && splitTunnel_.isPending()) {
+        syncSplitTunnelFilters();
+    }
+}
+
+scoped_permits::RuleSetCheck FirewallFilter::verifyInstalledRules()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
+    scoped_permits::InstalledRules rules;
+    rules.isKnown = isRuleSetKnown_;
+    rules.defaultBlocks = filterIdsDefaultBlocks_.size();
+    bool isSplitPermitMissing = false;
+    const auto check = [&](const std::vector<UINT64> &ids, bool isSplit) {
+        for (const UINT64 id : ids) {
+            FWPM_FILTER0 *filter = nullptr;
+            const DWORD ret = FwpmFilterGetById0(hEngine, id, &filter);
+            if (ret == ERROR_SUCCESS) {
+                FwpmFreeMemory0((void **)&filter);
+            } else if (ret == FWP_E_FILTER_NOT_FOUND) {
+                ++rules.missing;
+                isSplitPermitMissing = isSplitPermitMissing || isSplit;
+            } else {
+                ++rules.unreadable;
+            }
+        }
+    };
+    if (rules.isKnown) {
+        check(filterIdsDefaultBlocks_, false);
+        check(filterIdsRequired_, false);
+        check(filterIdsApps_, true);
+        check(filterIdsSplitRoutingIps_, true);
+    }
+    fwpmWrapper_.unlock();
+    const scoped_permits::RuleSetCheck result = scoped_permits::classifyInstalledRules(rules);
+    if (result == scoped_permits::RuleSetCheck::kMissing) {
+        spdlog::error("FirewallFilter: {} of the firewall's filters are no longer installed", rules.missing);
+        if (isSplitPermitMissing) {
+            splitTunnel_.onFiltersLost();  // no longer in sync: rebuilt by the retry
+        }
+    }
+    return result;
 }

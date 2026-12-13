@@ -44,6 +44,25 @@ bool Ipv6Firewall::isPending()
     return sync_.isPending();
 }
 
+protection_report::Check Ipv6Firewall::verifyBlock()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    const bool isExpected = sync_.isBlockInstalled();
+    size_t blocks = 0;
+    bool isReadable = false;
+    if (isExpected) {
+        HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
+        isReadable = Utils::countSublayerBlocks(hEngine, &subLayerGUID_, blocks);
+        fwpmWrapper_.unlock();
+    }
+    const protection_report::Check check = protection_report::checkInstalledBlocks(isExpected, isReadable, blocks);
+    if (check == protection_report::Check::kMissing) {
+        spdlog::error("Ipv6Firewall: the IPv6 block is not installed; rebuilding it");
+        sync_.onUpdateFailed();
+    }
+    return check;
+}
+
 bool Ipv6Firewall::enableIPv6()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);

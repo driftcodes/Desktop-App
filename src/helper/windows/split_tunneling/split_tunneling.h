@@ -22,7 +22,8 @@ public:
     // tunnel they bypass ends with this stop).
     void releaseKeepingPermits();
 
-    void setSettings(bool isEnabled, bool isExclude, const std::vector<std::wstring>& apps, const std::vector<std::wstring>& ips,
+    // false if the state could not be applied (the split tunnel driver did not start, say).
+    bool setSettings(bool isEnabled, bool isExclude, const std::vector<std::wstring>& apps, const std::vector<std::wstring>& ips,
                      const std::vector<std::string>& hosts, bool isAllowLanTraffic);
     bool setConnectStatus(ConnectStatus& connectStatus);
     bool updateState();
@@ -54,7 +55,8 @@ public:
         receivedHosts_ = hosts;
     }
 
-    static void removeAllFilters(FwpmWrapper& fwmpWrapper);
+    // false if the callout objects could not all be removed.
+    static bool removeAllFilters(FwpmWrapper& fwmpWrapper);
 
     // Looks for Windscribe's programs again when none could be identified at service start (the
     // scoped firewall and DNS permits need them). Returns how many are known afterwards.

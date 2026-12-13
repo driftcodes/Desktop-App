@@ -3,6 +3,7 @@
 
 #include "ip_routes.h"
 #include "../../adapters_info.h"
+#include "../../scoped_permit_plan.h"
 
 #include <cstring>
 #include <set>
@@ -259,13 +260,22 @@ void forget(const MIB_IPFORWARD_ROW2 &row)
     }
 }
 
-std::vector<Record> readAll()
+// isComplete: false if the records could not all be read (retried).
+std::vector<Record> readAll(bool &isComplete)
 {
     std::vector<Record> records;
-    HKEY key = openKey(false);
-    if (key == nullptr) {
+    isComplete = true;
+    HKEY key = nullptr;
+    const LONG openRet = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kKey, 0, KEY_READ | KEY_WRITE, &key);
+    if (openRet == ERROR_FILE_NOT_FOUND) {
+        return records;  // nothing recorded
+    }
+    if (openRet != ERROR_SUCCESS) {
+        spdlog::error("IpRoutes: the route ownership records could not be opened: {}", openRet);
+        isComplete = false;
         return records;
     }
+    unsigned consecutiveErrors = 0;
     for (DWORD i = 0;; ++i) {
         wchar_t name[256];
         DWORD nameLength = 256;
@@ -276,7 +286,19 @@ std::vector<Record> readAll()
         if (ret == ERROR_NO_MORE_ITEMS) {
             break;
         }
-        if (ret == ERROR_SUCCESS && type == REG_BINARY && size == sizeof(r) && (r.family == AF_INET || r.family == AF_INET6)) {
+        if (ret != ERROR_SUCCESS) {
+            // ERROR_MORE_DATA: a value that is not a record (too long), skipped. Others: an error.
+            if (ret != ERROR_MORE_DATA) {
+                isComplete = false;
+                if (++consecutiveErrors >= scoped_permits::kMaxConsecutiveLedgerErrors) {
+                    spdlog::error("IpRoutes: the route ownership records could not be read: {}", ret);
+                    break;
+                }
+            }
+            continue;
+        }
+        consecutiveErrors = 0;
+        if (type == REG_BINARY && size == sizeof(r) && (r.family == AF_INET || r.family == AF_INET6)) {
             records.push_back(r);
         }
     }
@@ -296,27 +318,46 @@ IpRoutes::IpRoutes()
 void IpRoutes::adoptRecordedRoutes()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
-    for (const auto &record : route_ledger::readAll()) {
+    bool isComplete = true;
+    bool isRetryNeeded = false;
+    for (const auto &record : route_ledger::readAll(isComplete)) {
         MIB_IPFORWARD_ROW2 row = route_ledger::toRow(record);
         MIB_IPFORWARD_ROW2 existing = row;
-        const DWORD lookup = GetIpForwardEntry2(&existing);
+        const DWORD ret = GetIpForwardEntry2(&existing);
         // Exactly the recorded route (family, prefix, interface, next hop address): created by this
         // helper before.
         const route_ledger::Record found = route_ledger::toRecord(existing);
-        if (lookup == NO_ERROR && existing.InterfaceIndex == record.interfaceIndex && found.family == record.family &&
-            found.prefixLength == record.prefixLength &&
-            std::memcmp(found.prefix, record.prefix, sizeof(found.prefix)) == 0 &&
-            std::memcmp(found.nextHop, record.nextHop, sizeof(found.nextHop)) == 0) {
-            const types::IpAddressRange key = toRange(existing.DestinationPrefix);
-            if (key.isValid()) {
-                spdlog::info("IpRoutes: owning again the route for {} created before the restart", key.toString());
-                routes_.adopt(key, existing);
-                continue;
-            }
+        const types::IpAddressRange key = toRange(existing.DestinationPrefix);
+        scoped_permits::RecordedRouteLookup lookup = scoped_permits::RecordedRouteLookup::kFailed;
+        if (ret == NO_ERROR) {
+            const bool isSame = existing.InterfaceIndex == record.interfaceIndex && found.family == record.family &&
+                                found.prefixLength == record.prefixLength &&
+                                std::memcmp(found.prefix, record.prefix, sizeof(found.prefix)) == 0 &&
+                                std::memcmp(found.nextHop, record.nextHop, sizeof(found.nextHop)) == 0 && key.isValid();
+            lookup = isSame ? scoped_permits::RecordedRouteLookup::kSameRoute : scoped_permits::RecordedRouteLookup::kOtherRoute;
+        } else if (ret == ERROR_NOT_FOUND || ret == ERROR_FILE_NOT_FOUND || ret == ERROR_INVALID_PARAMETER) {
+            // No such route, no such interface (the adapter went), or a record that is no route.
+            lookup = scoped_permits::RecordedRouteLookup::kGone;
         }
-        // Gone (the adapter went, or it was deleted): nothing to own.
-        route_ledger::forget(row);
+        switch (scoped_permits::planRecordedRoute(lookup)) {
+        case scoped_permits::RecordedRouteAction::kAdopt:
+            if (routes_.isActive(key)) {
+                break;  // owned already (adopted on an earlier try, or created since)
+            }
+            spdlog::info("IpRoutes: owning again the route for {} created before the restart", key.toString());
+            routes_.adopt(key, existing);
+            break;
+        case scoped_permits::RecordedRouteAction::kForget:
+            route_ledger::forget(row);
+            break;
+        case scoped_permits::RecordedRouteAction::kRetry:
+            spdlog::warn("IpRoutes: a recorded route could not be looked up ({}); its record is kept and tried again", ret);
+            isRetryNeeded = true;
+            break;
+        }
     }
+    // Tried again on the next route change (setIps / clear).
+    isLedgerAdoptionPending_ = isRetryNeeded || !isComplete;
 }
 
 bool IpRoutes::setIps(const types::IpAddress &gatewayIp,
@@ -326,6 +367,9 @@ bool IpRoutes::setIps(const types::IpAddress &gatewayIp,
                       bool isExclude)
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (isLedgerAdoptionPending_) {
+        adoptRecordedRoutes();
+    }
 
     // Fetched lazily: only exclude mode can collide with an existing on-link route, and only
     // when there is at least one new destination to install.
@@ -490,5 +534,8 @@ bool IpRoutes::hasLeftovers()
 bool IpRoutes::clear()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (isLedgerAdoptionPending_) {
+        adoptRecordedRoutes();
+    }
     return routes_.clear(&IpRoutes::removeRoute);
 }

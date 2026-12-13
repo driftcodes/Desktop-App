@@ -7,6 +7,7 @@
 #include "fwpm_wrapper.h"
 #include "types/ipaddress.h"
 #include "scoped_permit_plan.h"
+#include "../common/protection_report.h"
 
 class Ipv6Firewall
 {
@@ -32,6 +33,9 @@ public:
     // asked for is still pending. A helper that restarted knows nothing installed until asked.
     bool isBlockInstalled();
     bool isPending();
+    // The IPv6 block checked against what Windows has installed now; found missing, it is rebuilt by
+    // the retry.
+    protection_report::Check verifyBlock();
 
     // Split tunneling carve-outs in the global v6 block.
     // Inclusive: apps = tunnel-bound apps (included apps + VPN executables); everything else

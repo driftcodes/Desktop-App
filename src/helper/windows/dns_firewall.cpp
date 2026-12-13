@@ -375,8 +375,46 @@ bool DnsFirewall::setBaselineEnabled(bool isEnabled)
     if (!removeBaselineImpl()) {
         isBaselineDirty_ = true;  // the monitor retries the removal
         startMonitor();
+        return false;
     }
     return true;
+}
+
+protection_report::Check DnsFirewall::verifyBaseline()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (!isBaselineEnabled_) {
+        return protection_report::Check::kAbsent;
+    }
+    bool isV4Found = false;
+    bool isV6Found = false;
+    bool isReadable = true;
+    findBaselineBlocks(isV4Found, isV6Found, &isReadable);
+    if (isV4Found && isV6Found) {
+        return protection_report::Check::kVerified;
+    }
+    if (!isReadable) {
+        return protection_report::Check::kUnreadable;
+    }
+    spdlog::error("DnsFirewall: the DNS baseline's blocks are not installed (v4 {}, v6 {}); rebuilding it", isV4Found, isV6Found);
+    isBaselineInPlace_ = false;
+    isBaselineDirty_ = true;
+    return protection_report::Check::kMissing;
+}
+
+protection_report::Check DnsFirewall::verifySessionRules()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
+    size_t blocks = 0;
+    const bool isReadable = bCurrentState_ && Utils::countSublayerBlocks(hEngine, &subLayerGUID_, blocks);
+    fwmpWrapper_.unlock();
+    const protection_report::Check check = protection_report::checkInstalledBlocks(bCurrentState_, isReadable, blocks);
+    if (check == protection_report::Check::kMissing) {
+        spdlog::error("DnsFirewall: the session DNS filter's blocks are not installed; marked for a rebuild");
+        isDirty_ = true;
+    }
+    return check;
 }
 
 void DnsFirewall::setBaselineReadyCallback(std::function<void()> callback)
@@ -555,10 +593,13 @@ bool DnsFirewall::removeBaselineImpl()
     return isRemoved;
 }
 
-void DnsFirewall::findBaselineBlocks(bool &isV4Found, bool &isV6Found)
+void DnsFirewall::findBaselineBlocks(bool &isV4Found, bool &isV6Found, bool *isReadable)
 {
     isV4Found = false;
     isV6Found = false;
+    if (isReadable != nullptr) {
+        *isReadable = true;
+    }
     HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
     const GUID layers[2] = {FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6};
     for (int i = 0; i < 2; ++i) {
@@ -570,11 +611,15 @@ void DnsFirewall::findBaselineBlocks(bool &isV4Found, bool &isV6Found)
         HANDLE enumHandle = NULL;
         if (FwpmFilterCreateEnumHandle0(hEngine, &enumTemplate, &enumHandle) != ERROR_SUCCESS) {
             spdlog::error("DnsFirewall: could not enumerate filters to verify the DNS baseline");
+            if (isReadable != nullptr) {
+                *isReadable = false;
+            }
             continue;
         }
         FWPM_FILTER0 **filters = nullptr;
         UINT32 count = 0;
-        while (!isFound && FwpmFilterEnum0(hEngine, enumHandle, INFINITE, &filters, &count) == ERROR_SUCCESS && count > 0) {
+        DWORD enumRet = ERROR_SUCCESS;
+        while (!isFound && (enumRet = FwpmFilterEnum0(hEngine, enumHandle, INFINITE, &filters, &count)) == ERROR_SUCCESS && count > 0) {
             for (UINT32 k = 0; k < count && !isFound; ++k) {
                 const FWPM_FILTER0 &f = *filters[k];
                 if (f.subLayerKey != baselineSubLayerGUID_) {
@@ -599,6 +644,9 @@ void DnsFirewall::findBaselineBlocks(bool &isV4Found, bool &isV6Found)
                 isFound = scoped_permits::isGlobalBaselineBlock(summary);
             }
             FwpmFreeMemory0((void **)&filters);
+        }
+        if (enumRet != ERROR_SUCCESS && isReadable != nullptr) {
+            *isReadable = false;
         }
         FwpmFilterDestroyEnumHandle0(hEngine, enumHandle);
     }

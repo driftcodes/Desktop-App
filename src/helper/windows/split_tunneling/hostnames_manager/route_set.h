@@ -178,6 +178,8 @@ public:
     {
         active_[key] = row;
     }
+    // Whether a route for key is owned (created or adopted) now.
+    bool isActive(const Key &key) const { return active_.count(key) != 0; }
 
     // Every wanted destination in place, and no route left behind that should be gone.
     bool isApplied(const std::set<Key> &wanted) const

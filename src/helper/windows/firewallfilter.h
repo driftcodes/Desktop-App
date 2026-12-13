@@ -48,6 +48,15 @@ public:
     scoped_permits::FirewallStatus firewallStatus();
     // The split-tunnel permits (app and IP exclusions) this instance built match the latest settings.
     bool areSplitTunnelPermitsInSync();
+    // Checks every filter this instance's last build added (both default blocks, every permit and
+    // block, the split-tunnel permits) against what Windows has installed now, by filter id. Rules kept
+    // from a previous instance are unknown to this one (kUnknownSet) until the client's restore
+    // rebuilds them. A split-tunnel permit found missing makes them out of sync (rebuilt by the retry).
+    scoped_permits::RuleSetCheck verifyInstalledRules();
+    // While rules are kept for a client (or its restore runs): split-tunnel changes are staged, not
+    // applied on their own; the restore's firewall build applies them with everything else. Released,
+    // a pending change is applied.
+    void setSplitSyncHeld(bool isHeld);
 
     // split tunnelling parameters: each changes its part of the latest request, then the filters are
     // rebuilt from the whole request (see scoped_permits::SplitTunnelFilterSync)
@@ -79,8 +88,8 @@ private:
     bool addFilters(HANDLE engineHandle, const wchar_t *connectingIp, const std::vector<std::wstring> &ips,
                     const std::vector<std::wstring> &windscribeOnlyIps, bool bAllowLocalTraffic, bool bIsCustomConfig,
                     bool bHoldLanPermit, bool areDefaultBlocksAdded[2], bool *isSplitTunnelComplete);
-    void addPermitFilterForVpnAndSystemServices(HANDLE engineHandle, const wchar_t *ip);
-    bool addLinkLocalDnsBlock(HANDLE engineHandle);
+    bool addPermitFilterForVpnAndSystemServices(HANDLE engineHandle, const wchar_t *ip);
+    bool addLinkLocalDnsBlock(HANDLE engineHandle, std::vector<UINT64> *filterIds);
     // Runs body in one WFP transaction; if it does not commit, the recorded split-tunnel filter ids
     // are put back as they were (Windows keeps the old filters). Returns whether it committed.
     // body returns false when a step failed (e.g. a filter could not be deleted): aborted then.
@@ -105,4 +114,9 @@ private:
 
     std::vector<UINT64> filterIdsApps_;
     std::vector<UINT64> filterIdsSplitRoutingIps_;
+    // Every other filter of the last committed build, for verifyInstalledRules().
+    std::vector<UINT64> filterIdsDefaultBlocks_;
+    std::vector<UINT64> filterIdsRequired_;
+    bool isRuleSetKnown_ = false;  // this instance built the rules in place (and recorded their ids)
+    bool isSplitSyncHeld_ = false;
 };

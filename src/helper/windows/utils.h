@@ -12,6 +12,9 @@
 namespace Utils
 {
     bool deleteSublayerAndAllFilters(HANDLE engineHandle, const GUID *subLayerGUID);
+    // Counts the block filters of a sublayer at the ALE connect and receive layers (both families) as
+    // installed now; false if they could not all be listed.
+    bool countSublayerBlocks(HANDLE engineHandle, const GUID *subLayerGUID, size_t &blocks);
     // allDeleted (optional): set to false if any filter could not be enumerated or deleted.
     bool deleteAllFiltersForSublayer(HANDLE engineHandle, const GUID *subLayerGUID, GUID layerKey, bool *allDeleted = nullptr);
 
@@ -62,7 +65,8 @@ namespace Utils
     // setting. FWPM_CONDITION_ICMP_TYPE aliases IP_LOCAL_PORT at the ALE layers, so it is paired with
     // an IP_PROTOCOL == IPPROTO_ICMPV6 condition to avoid matching non-ICMP traffic on the same field.
     bool addPermitFilterV6IcmpTypeRange(HANDLE engineHandle, uint16_t typeLow, uint16_t typeHigh, UINT8 weight,
-                     GUID subLayerKey, wchar_t *subLayerName, bool persistent = true);
+                     GUID subLayerKey, wchar_t *subLayerName, bool persistent = true,
+                     std::vector<UINT64> *filterIds = nullptr);
 
     std::string ssidFromInterfaceGUID(const std::wstring &interfaceGUID);
 
@@ -70,11 +74,17 @@ namespace Utils
     // Whether every rule was removed (the -firewall_off command's exit code).
     bool disableFirewall();
 
-    // Whether the Windscribe client (the app executable in the helper's own install directory) is
-    // running: see scoped_permits::classifyClientPresence.
+    // Whether the Windscribe client that owns the rules is running: the client process recorded by
+    // recordClientOwner() (by id and creation time, kept in a volatile registry value across helper
+    // restarts, gone at reboot) if there is one, otherwise any client from the helper's own install
+    // directory (see scoped_permits::ownerPresence and classifyClientPresence).
     scoped_permits::ClientPresence clientPresence();
+    // The client process connected to the helper's pipe (verified as the installed client): the owner
+    // of the rules its commands build.
+    void recordClientOwner(HANDLE clientPipe);
     // Ends every process whose full image path is exeName in the helper's install directory (a
-    // Windscribe program; never a process of the same name elsewhere). Returns false if one of them
-    // could not be ended or checked.
+    // Windscribe program; never a process of the same name elsewhere). The path is read from the same
+    // handle the process is ended through. Returns false if one of them could not be ended, checked,
+    // or confirmed ended.
     bool terminateInstalledProcesses(const std::wstring &exeName);
 }

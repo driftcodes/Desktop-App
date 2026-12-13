@@ -125,7 +125,7 @@ void SplitTunneling::releaseKeepingPermits()
     splitTunnelServiceManager_.stop();
 }
 
-void SplitTunneling::setSettings(bool isEnabled, bool isExclude, const std::vector<std::wstring>& apps,
+bool SplitTunneling::setSettings(bool isEnabled, bool isExclude, const std::vector<std::wstring>& apps,
                                  const std::vector<std::wstring>& ips, const std::vector<std::string>& hosts,
                                  bool isAllowLanTraffic)
 {
@@ -143,7 +143,7 @@ void SplitTunneling::setSettings(bool isEnabled, bool isExclude, const std::vect
     hostnamesManager_.setSettings(isExclude, ranges, hosts);
     routesManager_.updateState(connectStatus_, isSplitTunnelEnabled_, isExclude_);
 
-    updateState();
+    return updateState();
 }
 
 bool SplitTunneling::setConnectStatus(ConnectStatus &connectStatus)
@@ -190,9 +190,9 @@ bool SplitTunneling::setConnectStatus(ConnectStatus &connectStatus)
     return updateState();
 }
 
-void SplitTunneling::removeAllFilters(FwpmWrapper& fwpmWrapper)
+bool SplitTunneling::removeAllFilters(FwpmWrapper& fwpmWrapper)
 {
-    CalloutFilter::removeAllFilters(fwpmWrapper);
+    return CalloutFilter::removeAllFilters(fwpmWrapper);
 }
 
 void SplitTunneling::detectVpnExecutables()

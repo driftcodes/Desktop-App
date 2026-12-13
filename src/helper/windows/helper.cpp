@@ -215,6 +215,8 @@ void Helper::processClientRequests()
         return;
     }
 #endif
+    // The client whose commands build the rules from now on (see Utils::clientPresence).
+    Utils::recordClientOwner(clientPipe_.getHandle());
 
     // The service runs as SYSTEM, so the advanced parameters file is in the connected user's app data folder.
     // Resolved per connection: a different user may connect next, and the check is cached until then.

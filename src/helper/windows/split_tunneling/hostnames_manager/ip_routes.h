@@ -46,6 +46,8 @@ private:
     // Deletes the route; its ownership record goes once the route is gone.
     static route_set::DeleteResult removeRoute(const MIB_IPFORWARD_ROW2 &row);
     // The routes a previous helper instance created (recorded) and that are still exactly in place:
-    // owned again. Records of routes that are gone are dropped.
+    // owned again. Records of routes that are gone are dropped; one whose lookup failed (or a read of
+    // the records that failed) is tried again on the next route change.
     void adoptRecordedRoutes();
+    bool isLedgerAdoptionPending_ = false;
 };

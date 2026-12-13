@@ -1,11 +1,13 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
-// What a Windows helper has in place, read from its own state (getProtectionReport), for the client
-// to confirm its protection after a helper restart and in its periodic health check rather than
-// assume it from what it asked for. Serialized field by field in this order (process_command.cpp,
-// Helper_win::getProtectionReport).
+// What a Windows helper has in place, read from its own state and checked against what Windows has
+// installed (getProtectionReport), for the client to confirm its protection after a helper restart and
+// in its periodic health check rather than assume it from what it asked for. Serialized field by field
+// in this order (process_command.cpp, Helper_win::getProtectionReport).
 struct ProtectionReport
 {
     std::string instanceId;
@@ -22,9 +24,62 @@ struct ProtectionReport
     bool isSplitTunnelEnabled = false;
     bool areSplitTunnelAppsResolved = false;
     bool areSplitTunnelRoutesApplied = false;
+    // Checked against the filters Windows has installed now (protection_report::Check), not the
+    // helper's own records alone.
+    int firewallRules = 3;                    // the main firewall's filters, one by one
+    int dnsBaselineRules = 3;                 // the DNS baseline's global blocks
+    int sessionDnsRules = 3;                  // the session DNS filter's blocks
+    int ipv6Rules = 3;                        // the IPv6 block
+    // For each restorable command (protection_report::Step order): stepDigest() of the parameters
+    // this instance last applied completely, 0 if none (or the last one did not apply completely).
+    std::vector<uint64_t> appliedDigests;
 };
 
 namespace protection_report {
+
+// A rule set checked against what Windows has installed.
+enum class Check {
+    kVerified = 0,   // in place
+    kMissing = 1,    // (partly) gone
+    kUnreadable = 2, // could not be read: not known to be in place
+    kUnknownSet = 3, // kept from a previous instance: this one has no record of it (or no report field)
+    kAbsent = 4      // not installed, and not expected to be
+};
+
+// A rule set the helper checks by its block filters in its sublayer (the session DNS filter, the IPv6
+// block): expected (this instance installed it), whether the sublayer's filters could be listed, and
+// how many block filters it holds now.
+inline Check checkInstalledBlocks(bool isExpected, bool isReadable, size_t blocks)
+{
+    if (!isExpected) {
+        return Check::kAbsent;
+    }
+    if (!isReadable) {
+        return Check::kUnreadable;
+    }
+    return blocks > 0 ? Check::kVerified : Check::kMissing;
+}
+
+// The commands a restore replays, in this order (scoped_permits::RestoreStep).
+enum Step { kStepAlwaysOn = 0, kStepConnectStatus, kStepSplitTunnel, kStepFirewall, kStepSessionDns, kStepIpv6, kStepCount };
+
+// The identity of a command with its parameters, as both sides see the serialized bytes (FNV-1a);
+// never 0, which stands for "none".
+inline uint64_t stepDigest(int cmdId, const std::string &pars)
+{
+    uint64_t h = 1469598103934665603ULL;
+    const auto mix = [&h](unsigned char c) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    };
+    for (int i = 0; i < 4; ++i) {
+        mix(static_cast<unsigned char>((static_cast<uint32_t>(cmdId) >> (8 * i)) & 0xFF));
+    }
+    for (char c : pars) {
+        mix(static_cast<unsigned char>(c));
+    }
+    return h == 0 ? 1 : h;
+}
 
 // What the client wants in place now.
 struct Wanted
@@ -34,19 +89,20 @@ struct Wanted
     bool isSessionDnsOn = false;      // the session DNS filter (a connection, or a proxied session)
     int sessionDnsOwner = 0;          // whose (DnsLeakFilterOwner)
     bool isIpv6Blocked = false;
+    // stepDigest() of the parameters of each command last sent (Step order), 0 for none.
+    std::vector<uint64_t> digests;
 };
 
 enum class Verdict {
     kHealthy,      // everything wanted is confirmed in place
-    kIncomplete,   // something wanted is missing, incomplete, owned by another or still pending
-    kUnknown,      // the helper could not read its firewall's state, or gave no report
+    kIncomplete,   // something wanted is missing, incomplete, another's, not what was asked for, or pending
+    kUnknown,      // the helper could not read its state, or gave no (or a malformed) report
     kRestoreNeeded // the helper keeps rules for a client to restore (a restart): restore first
 };
 
-// The firewall's state as reported: 0 on, 1 off, 2 unknown (scoped_permits::FirewallStatus).
 inline Verdict classify(bool hasReport, const ProtectionReport &r, const Wanted &w)
 {
-    if (!hasReport) {
+    if (!hasReport || r.instanceId.empty()) {
         return Verdict::kUnknown;
     }
     if (r.isKeepingForClient) {
@@ -55,41 +111,57 @@ inline Verdict classify(bool hasReport, const ProtectionReport &r, const Wanted 
     if (r.firewall == 2) {
         return Verdict::kUnknown;
     }
+    bool isUnreadable = false;
+    bool isMissing = false;
+    const auto need = [&](int check) {
+        if (check == static_cast<int>(Check::kVerified)) {
+            return;
+        }
+        if (check == static_cast<int>(Check::kUnreadable)) {
+            isUnreadable = true;
+        } else {
+            isMissing = true;  // missing, a set this instance did not build, absent, or a value not known
+        }
+    };
     if (w.isFirewallOn) {
         if (r.firewall != 0 || !r.isDnsBaselineInPlace || !r.areSplitTunnelPermitsInSync || r.isFirewallWorkPending) {
-            return Verdict::kIncomplete;
+            isMissing = true;
         }
+        need(r.firewallRules);
+        need(r.dnsBaselineRules);
     }
     if (w.isSplitTunnelEnabled && (!r.isSplitTunnelEnabled || !r.areSplitTunnelAppsResolved || !r.areSplitTunnelRoutesApplied)) {
+        isMissing = true;
+    }
+    if (w.isSessionDnsOn) {
+        if (!r.isSessionDnsOn || !r.isSessionDnsComplete || r.sessionDnsOwner != w.sessionDnsOwner) {
+            isMissing = true;
+        }
+        need(r.sessionDnsRules);
+    }
+    if (w.isIpv6Blocked) {
+        if (!r.isIpv6BlockInstalled || r.isIpv6Pending) {
+            isMissing = true;
+        }
+        need(r.ipv6Rules);
+    }
+    // What is in place must be what this client asked for last, command by command.
+    for (size_t i = 0; i < w.digests.size(); ++i) {
+        if (w.digests[i] == 0) {
+            continue;
+        }
+        if (i >= r.appliedDigests.size() || r.appliedDigests[i] != w.digests[i]) {
+            isMissing = true;
+        }
+    }
+    if (isMissing) {
         return Verdict::kIncomplete;
     }
-    if (w.isSessionDnsOn && (!r.isSessionDnsOn || !r.isSessionDnsComplete || r.sessionDnsOwner != w.sessionDnsOwner)) {
-        return Verdict::kIncomplete;
-    }
-    if (w.isIpv6Blocked && (!r.isIpv6BlockInstalled || r.isIpv6Pending)) {
-        return Verdict::kIncomplete;
-    }
-    return Verdict::kHealthy;
-}
-
-// Whether a report that is not healthy calls for a restore now: a new helper instance, rules kept
-// for the client, or protection the client wants that is missing (also from the same instance: a BFE
-// restart, say, removed the non-persistent permits). An unknown state is retried, not restored over.
-inline bool needsRestore(const std::string &knownInstanceId, bool hasReport, const ProtectionReport &r, Verdict verdict)
-{
-    if (!hasReport) {
-        return false;
-    }
-    if (!knownInstanceId.empty() && r.instanceId != knownInstanceId) {
-        return true;
-    }
-    return verdict == Verdict::kRestoreNeeded || verdict == Verdict::kIncomplete;
+    return isUnreadable ? Verdict::kUnknown : Verdict::kHealthy;
 }
 
 // The client's restore after a helper restart: a first attempt at once, then three more rounds
-// 2, 5 and 10 s apart; after the last one the protection is reported "not confirmed" and no more
-// restores are made for that helper instance until its state changes (a healthy report, or another
-// instance).
+// 2, 5 and 10 s apart.
 class RestoreRounds
 {
 public:
@@ -107,13 +179,27 @@ private:
     int failedAttempts_ = 0;
 };
 
+// What the client shows about the helper's protection (GUI, tray, CLI).
+enum class State {
+    kConfirmed,     // the last report confirmed everything this client wants
+    kRestoring,     // not confirmed: a restore or a re-check is under way
+    kNotConfirmed   // not confirmed within the bound (kUnconfirmedChecksToWarn checks, or the restore rounds)
+};
+
+// Consecutive checks (every 5 s) without a confirmed report before "not confirmed" is shown: 15 s.
+constexpr int kUnconfirmedChecksToWarn = 3;
+// After the restore rounds for an instance are over: a restore again every 12 checks (60 s), so a
+// partial result can still be repaired.
+constexpr int kChecksBetweenLateRestores = 12;
+
 // The client's periodic health check (every 5 s, and at once when the pipe was reconnected): what to
-// do with a report. A restore is due at once for another helper instance than the one this client's
-// state is in, or one that keeps rules for the client; for missing protection in the same instance
-// (a BFE restart, say, removed the non-persistent permits) only when it is still missing at the next
-// check, so a rebuild in progress is not taken for a loss. An unknown state is never restored over.
-// After the restore rounds for an instance are over, no more restores for it until it is healthy
-// again or another instance answers.
+// do with a report. Only a complete, current, verified report confirms the protection; it alone clears
+// the warning and resets the restore budget. A missing, malformed or unknown report is not confirmed:
+// it counts towards the warning, and is never restored over (that could replace rules that cannot be
+// read with an incomplete set). A restore is due at once for another helper instance than the one this
+// client's state is in, or one that keeps rules for the client; for missing protection in the same
+// instance (a BFE restart, say, removed the non-persistent permits) only when it is still missing at
+// the next check, so a rebuild in progress is not taken for a loss.
 class HealthCheck
 {
 public:
@@ -123,55 +209,106 @@ public:
     Decision onReport(const std::string &knownInstanceId, bool hasReport, const ProtectionReport &r, const Wanted &w,
                       bool canRestore)
     {
-        if (!hasReport) {
-            return Decision::kNone;
-        }
-        const Verdict verdict = classify(true, r, w);
-        const bool isOtherInstance = !knownInstanceId.empty() && r.instanceId != knownInstanceId;
+        const Verdict verdict = classify(hasReport, r, w);
+        const bool isOtherInstance = verdict != Verdict::kUnknown && !knownInstanceId.empty() && r.instanceId != knownInstanceId;
         if (verdict == Verdict::kHealthy && !isOtherInstance) {
-            incompleteChecks_ = 0;
-            rounds_.reset();
-            exhaustedInstanceId_.clear();
+            confirm();
             return Decision::kConfirmed;
         }
+        onUnconfirmed();
         if (verdict == Verdict::kUnknown) {
+            incompleteChecks_ = 0;
             return Decision::kNone;
         }
         const bool isUrgent = isOtherInstance || verdict == Verdict::kRestoreNeeded;
         if (!isUrgent && ++incompleteChecks_ < 2) {
             return Decision::kNone;
         }
-        if (!canRestore || r.instanceId == exhaustedInstanceId_) {
+        if (!canRestore) {
             return Decision::kNone;
+        }
+        if (!exhaustedInstanceId_.empty() && r.instanceId == exhaustedInstanceId_) {
+            // The rounds are over for this instance: a late restore now and then.
+            if (++checksSinceExhausted_ < kChecksBetweenLateRestores) {
+                return Decision::kNone;
+            }
+            checksSinceExhausted_ = 0;
         }
         return Decision::kRestore;
     }
     // The delay before the restore now due (ms).
-    int restoreDelayMs() const { return rounds_.nextDelayMs(); }
-    // A restore's result: the delay before the next round, or -1 (succeeded, or the rounds are over:
-    // isNotConfirmed() then).
-    int onRestoreResult(const std::string &instanceId, bool isRestored)
+    int restoreDelayMs() const { return rounds_.nextDelayMs() < 0 ? 0 : rounds_.nextDelayMs(); }
+    // A restore's result: whether the helper committed it, and the report it returned. Confirmed only
+    // if that report is from the same instance and healthy. Returns the delay before the next round,
+    // or -1 (confirmed, or the rounds are over: isNotConfirmed() then).
+    int onRestoreResult(const std::string &instanceId, bool isCommitted, bool hasReport, const ProtectionReport &r,
+                        const Wanted &w)
     {
         incompleteChecks_ = 0;
-        if (isRestored) {
-            rounds_.reset();
-            exhaustedInstanceId_.clear();
+        if (isCommitted && hasReport && r.instanceId == instanceId && classify(true, r, w) == Verdict::kHealthy) {
+            confirm();
             return -1;
+        }
+        if (!isNotConfirmed_) {
+            state_ = State::kRestoring;
         }
         rounds_.onFailed();
         if (rounds_.isExhausted()) {
             exhaustedInstanceId_ = instanceId;
+            checksSinceExhausted_ = 0;
             rounds_.reset();
+            warn();
             return -1;
         }
         return rounds_.nextDelayMs();
     }
-    bool isNotConfirmed() const { return !exhaustedInstanceId_.empty(); }
+    // Another helper instance answered (it restarted again): what was counted for the old one is void;
+    // the warning stays until a report confirms the protection.
+    void onInstanceChanged()
+    {
+        rounds_.reset();
+        incompleteChecks_ = 0;
+        exhaustedInstanceId_.clear();
+        checksSinceExhausted_ = 0;
+        if (state_ == State::kConfirmed) {
+            state_ = State::kRestoring;
+        }
+    }
+    bool isNotConfirmed() const { return isNotConfirmed_; }
+    State state() const { return state_; }
 
 private:
+    void confirm()
+    {
+        incompleteChecks_ = 0;
+        unconfirmedChecks_ = 0;
+        rounds_.reset();
+        exhaustedInstanceId_.clear();
+        checksSinceExhausted_ = 0;
+        isNotConfirmed_ = false;
+        state_ = State::kConfirmed;
+    }
+    void onUnconfirmed()
+    {
+        if (++unconfirmedChecks_ >= kUnconfirmedChecksToWarn) {
+            warn();
+        } else if (!isNotConfirmed_) {
+            state_ = State::kRestoring;
+        }
+    }
+    void warn()
+    {
+        isNotConfirmed_ = true;
+        state_ = State::kNotConfirmed;
+    }
+
     RestoreRounds rounds_;
     int incompleteChecks_ = 0;
+    int unconfirmedChecks_ = 0;
+    int checksSinceExhausted_ = 0;
     std::string exhaustedInstanceId_;
+    bool isNotConfirmed_ = false;
+    State state_ = State::kConfirmed;
 };
 
 // The pipe to the helper is lost (it stopped, or hangs): the client keeps trying to reach it for
@@ -181,6 +318,65 @@ constexpr int kLostConnectionGraceMs = 30000;
 inline bool shouldGiveUpOnHelper(long long msSinceLost)
 {
     return msSinceLost >= kLostConnectionGraceMs;
+}
+
+// The client's commands while a helper instance it has not restored its state into answers the pipe
+// (HelperBackend_win checks the instance on a reopened pipe before it sends anything): a command that
+// would change state there is refused, not sent (the helper may have kept the previous rules, or have
+// none; a command built for the previous instance must not be applied to either). Queries and the
+// restore itself go. The firewall's removal waits as well: an empty history or a cache reset in the
+// client must not turn off rules a new instance kept; the restore carries the latest firewall request
+// (recorded before it was refused), so a removal the user asked for is applied by it.
+enum class CommandClass { kQuery, kRestore, kFirewallOff, kMutating };
+inline bool isSentBeforeRestore(CommandClass c)
+{
+    return c == CommandClass::kQuery || c == CommandClass::kRestore;
+}
+
+// HelperBackend_win's gate, under its lock: a pipe reopened after a broken one is probed for the
+// instance (getHelperInstanceId) before any other command goes through it. Another instance than the
+// one this client's state was restored into (or first found in), or one that keeps rules for a client,
+// needs this client's restore first; until the helper has taken it (onRestored), only the commands
+// isSentBeforeRestore() allows are sent. A probe that got no answer is due again; meanwhile nothing
+// that changes state is sent.
+class InstanceGate
+{
+public:
+    void onReconnected() { isProbeDue_ = true; }
+    bool isProbeDue() const { return isProbeDue_; }
+    void onProbed(bool isAnswered, const std::string &instanceId, bool isKeepingForClient)
+    {
+        if (!isAnswered) {
+            return;  // still due
+        }
+        isProbeDue_ = false;
+        if (isKeepingForClient || (!restoredInstanceId_.empty() && instanceId != restoredInstanceId_)) {
+            isRestoreRequired_ = true;
+        }
+    }
+    // This client's state is in instanceId (its restore was taken, or the instance was first found
+    // without kept rules).
+    void onRestored(const std::string &instanceId)
+    {
+        restoredInstanceId_ = instanceId;
+        isRestoreRequired_ = false;
+    }
+    bool allows(CommandClass c) const { return isSentBeforeRestore(c) || (!isProbeDue_ && !isRestoreRequired_); }
+    bool isRestoreRequired() const { return isRestoreRequired_ || isProbeDue_; }
+
+private:
+    bool isProbeDue_ = false;
+    bool isRestoreRequired_ = false;
+    std::string restoredInstanceId_;
+};
+
+// The connect status a restore replays: the tunnel recorded as connected is checked first. If its
+// adapter is gone (a graceful stop of the helper ended OpenVPN, say), or the index now belongs to
+// another adapter, the status is replayed as not connected (the session still in progress), so no rule
+// is built for a tunnel that no longer exists; the engine reconnects as it does after any tunnel loss.
+inline bool shouldReplayAsDisconnected(bool wasConnected, bool isAdapterPresent, bool isSameAdapter)
+{
+    return wasConnected && (!isAdapterPresent || !isSameAdapter);
 }
 
 } // namespace protection_report

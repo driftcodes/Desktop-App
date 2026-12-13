@@ -66,6 +66,43 @@ bool listFiltersForSublayer(HANDLE engineHandle, const GUID *subLayerGUID, GUID 
 }
 } // namespace
 
+bool countSublayerBlocks(HANDLE engineHandle, const GUID *subLayerGUID, size_t &blocks)
+{
+    blocks = 0;
+    bool isListed = true;
+    const GUID layers[] = {FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                           FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
+    for (const GUID &layer : layers) {
+        FWPM_FILTER_ENUM_TEMPLATE0 enumTemplate;
+        ZeroMemory(&enumTemplate, sizeof(enumTemplate));
+        enumTemplate.layerKey = layer;
+        enumTemplate.actionMask = 0xFFFFFFFF;
+        HANDLE enumHandle = NULL;
+        DWORD ret = FwpmFilterCreateEnumHandle0(engineHandle, &enumTemplate, &enumHandle);
+        if (ret != ERROR_SUCCESS) {
+            spdlog::error("countSublayerBlocks - FwpmFilterCreateEnumHandle0 failed: {}", ret);
+            isListed = false;
+            continue;
+        }
+        FWPM_FILTER0 **filters = nullptr;
+        UINT32 count = 0;
+        while ((ret = FwpmFilterEnum0(engineHandle, enumHandle, INFINITE, &filters, &count)) == ERROR_SUCCESS && count > 0) {
+            for (UINT32 i = 0; i < count; ++i) {
+                if (filters[i]->subLayerKey == *subLayerGUID && filters[i]->action.type == FWP_ACTION_BLOCK) {
+                    ++blocks;
+                }
+            }
+            FwpmFreeMemory0((void **)&filters);
+        }
+        FwpmFilterDestroyEnumHandle0(engineHandle, enumHandle);
+        if (ret != ERROR_SUCCESS) {
+            spdlog::error("countSublayerBlocks - FwpmFilterEnum0 failed: {}", ret);
+            isListed = false;
+        }
+    }
+    return isListed;
+}
+
 bool deleteSublayerAndAllFilters(HANDLE engineHandle, const GUID *subLayerGUID)
 {
     FWPM_SUBLAYER0 *subLayer = nullptr;
@@ -828,7 +865,7 @@ bool addFilterV6(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_
 }
 
 bool addPermitFilterV6IcmpTypeRange(HANDLE engineHandle, uint16_t typeLow, uint16_t typeHigh, UINT8 weight,
-                 GUID subLayerKey, wchar_t *subLayerName, bool persistent)
+                 GUID subLayerKey, wchar_t *subLayerName, bool persistent, std::vector<UINT64> *filterIds)
 {
     bool success = true;
     GUID guids[2] = {FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
@@ -882,6 +919,8 @@ bool addPermitFilterV6IcmpTypeRange(HANDLE engineHandle, uint16_t typeLow, uint1
         if (dwFwApiRetCode != ERROR_SUCCESS) {
             spdlog::error("Error adding ICMPv6 type filter: {}", dwFwApiRetCode);
             success = false;
+        } else if (filterIds != nullptr) {
+            filterIds->push_back(id);
         }
     }
     return success;
@@ -1073,12 +1112,14 @@ bool disableFirewall()
             const bool isOff = FirewallFilter::instance(&fwpmWrapper).off();
             const bool isIpv6Unblocked = Ipv6Firewall::instance(&fwpmWrapper).enableIPv6();
             bool isDnsRemoved = false;
+            bool isBaselineRemoved = false;
             if (isOff) {
                 isDnsRemoved = DnsFirewall::instance(&fwpmWrapper).disable(DnsLeakFilterOwner::kAny);
-                DnsFirewall::instance(&fwpmWrapper).setBaselineEnabled(false);
+                // Removed now, not left to a retry: this process exits right after.
+                isBaselineRemoved = DnsFirewall::instance(&fwpmWrapper).setBaselineEnabled(false);
             }
-            SplitTunneling::removeAllFilters(fwpmWrapper);
-            if (isOff && isIpv6Unblocked && isDnsRemoved) {
+            const bool isCalloutRemoved = SplitTunneling::removeAllFilters(fwpmWrapper);
+            if (scoped_permits::isFirewallOffComplete(isOff, isIpv6Unblocked, isDnsRemoved, isBaselineRemoved, isCalloutRemoved)) {
                 printf(WS_PRODUCT_NAME " firewall deleted.\n");
                 return true;
             }
@@ -1094,21 +1135,28 @@ bool disableFirewall()
 }
 
 namespace {
-// The full image path of a process, or empty if it cannot be read.
+// The full image path of a process through a handle opened with PROCESS_QUERY_LIMITED_INFORMATION (or
+// more), or empty if it cannot be read.
+std::wstring imagePath(HANDLE process)
+{
+    wchar_t path[MAX_PATH * 2];
+    DWORD size = MAX_PATH * 2;
+    if (!::QueryFullProcessImageNameW(process, 0, path, &size)) {
+        return std::wstring();
+    }
+    return std::wstring(path, size);
+}
+
 std::wstring processImagePath(DWORD pid)
 {
     wsl::Win32Handle process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process.isValid()) {
         return std::wstring();
     }
-    wchar_t path[MAX_PATH * 2];
-    DWORD size = MAX_PATH * 2;
-    if (!::QueryFullProcessImageNameW(process.getHandle(), 0, path, &size)) {
-        return std::wstring();
-    }
-    return std::wstring(path, size);
+    return imagePath(process.getHandle());
 }
 
+// false if the list could not be read completely (also an error partway through it).
 template <typename Visit>
 bool forEachProcessNamed(const std::wstring &exeName, Visit visit)
 {
@@ -1128,13 +1176,124 @@ bool forEachProcessNamed(const std::wstring &exeName, Visit visit)
             visit(entry.th32ProcessID);
         }
     } while (::Process32NextW(snapshot.getHandle(), &entry));
+    const DWORD lastError = ::GetLastError();
+    if (!scoped_permits::isProcessWalkComplete(lastError == ERROR_NO_MORE_FILES)) {
+        spdlog::error("Process32NextW failed: {}", lastError);
+        return false;
+    }
+    return true;
+}
+
+std::wstring clientExePath()
+{
+    return getExePath() + L"\\" WS_PRODUCT_NAME_W L".exe";
+}
+
+uint64_t creationTime(HANDLE process, bool &isRead)
+{
+    FILETIME created, exited, kernel, user;
+    isRead = ::GetProcessTimes(process, &created, &exited, &kernel, &user) != 0;
+    return isRead ? (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime : 0;
+}
+
+// The client owner record: a volatile value (gone at reboot) under the helper's HKLM key, written by
+// administrators and SYSTEM only.
+const wchar_t *kOwnerKey = L"SOFTWARE\\" WS_SETTINGS_ORG_W L"\\" WS_SETTINGS_APP_W L"\\HelperClientOwner";
+struct OwnerRecord {
+    uint32_t pid;
+    uint64_t creationTime;
+};
+
+bool readOwner(OwnerRecord &owner, bool &isReadable)
+{
+    isReadable = true;
+    HKEY key = nullptr;
+    LONG ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kOwnerKey, 0, KEY_READ, &key);
+    if (ret == ERROR_FILE_NOT_FOUND) {
+        return false;
+    }
+    if (ret != ERROR_SUCCESS) {
+        isReadable = false;
+        return false;
+    }
+    DWORD type = 0;
+    DWORD size = sizeof(owner);
+    ret = RegQueryValueExW(key, L"Owner", nullptr, &type, reinterpret_cast<BYTE *>(&owner), &size);
+    RegCloseKey(key);
+    if (ret == ERROR_FILE_NOT_FOUND) {
+        return false;
+    }
+    if (ret != ERROR_SUCCESS || type != REG_BINARY || size != sizeof(owner)) {
+        isReadable = false;
+        return false;
+    }
     return true;
 }
 } // namespace
 
+void recordClientOwner(HANDLE clientPipe)
+{
+    DWORD pid = 0;
+    if (!::GetNamedPipeClientProcessId(clientPipe, &pid)) {
+        spdlog::error("recordClientOwner: GetNamedPipeClientProcessId failed: {}", ::GetLastError());
+        return;
+    }
+    wsl::Win32Handle process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!process.isValid()) {
+        spdlog::error("recordClientOwner: OpenProcess failed: {}", ::GetLastError());
+        return;
+    }
+    if (!iequals(imagePath(process.getHandle()), clientExePath())) {
+        return;  // not the installed client (another Windscribe tool): no owner of the rules
+    }
+    bool isRead = false;
+    const OwnerRecord owner{pid, creationTime(process.getHandle(), isRead)};
+    if (!isRead) {
+        spdlog::error("recordClientOwner: GetProcessTimes failed: {}", ::GetLastError());
+        return;
+    }
+    HKEY key = nullptr;
+    LONG ret = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kOwnerKey, 0, nullptr, REG_OPTION_VOLATILE, KEY_WRITE, nullptr, &key, nullptr);
+    if (ret == ERROR_SUCCESS) {
+        ret = RegSetValueExW(key, L"Owner", 0, REG_BINARY, reinterpret_cast<const BYTE *>(&owner), sizeof(owner));
+        RegCloseKey(key);
+    }
+    if (ret != ERROR_SUCCESS) {
+        // The scan of the install directory decides then (as before).
+        spdlog::error("recordClientOwner: the owner could not be recorded: {}", ret);
+    }
+}
+
 scoped_permits::ClientPresence clientPresence()
 {
-    const std::wstring clientPath = getExePath() + L"\\" WS_PRODUCT_NAME_W L".exe";
+    const std::wstring clientPath = clientExePath();
+    OwnerRecord owner{};
+    bool isRecordReadable = true;
+    const bool hasRecord = readOwner(owner, isRecordReadable);
+    if (!isRecordReadable) {
+        spdlog::error("clientPresence: the client owner record could not be read");
+        return scoped_permits::ClientPresence::kUnknown;
+    }
+    if (hasRecord) {
+        scoped_permits::OwnerProcess found{};
+        wsl::Win32Handle process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner.pid));
+        found.isOpened = process.isValid();
+        if (!found.isOpened) {
+            found.isNoSuchProcess = ::GetLastError() == ERROR_INVALID_PARAMETER;
+        } else {
+            found.isCreationTimeEqual = creationTime(process.getHandle(), found.isTimesRead) == owner.creationTime;
+            const DWORD wait = ::WaitForSingleObject(process.getHandle(), 0);
+            found.isRunning = wait == WAIT_TIMEOUT;
+            if (wait == WAIT_FAILED) {
+                found.isTimesRead = false;  // not known whether it runs
+            }
+            const std::wstring path = imagePath(process.getHandle());
+            found.path = path.empty() ? scoped_permits::ImagePathCheck::kUnreadable
+                                      : (iequals(path, clientPath) ? scoped_permits::ImagePathCheck::kMatches
+                                                                   : scoped_permits::ImagePathCheck::kOther);
+        }
+        return scoped_permits::ownerPresence(scoped_permits::classifyOwner(true, found), scoped_permits::ClientPresence::kUnknown);
+    }
     std::vector<scoped_permits::ProcessEntry> entries;
     const bool isRead = forEachProcessNamed(WS_PRODUCT_NAME_W L".exe", [&](DWORD pid) {
         const std::wstring path = processImagePath(pid);
@@ -1152,7 +1311,18 @@ bool terminateInstalledProcesses(const std::wstring &exeName)
     const std::wstring expectedPath = getExePath() + L"\\" + exeName;
     bool isDone = true;
     const bool isRead = forEachProcessNamed(exeName, [&](DWORD pid) {
-        const std::wstring path = processImagePath(pid);
+        // One handle for the check and the termination: the id cannot be reused by another process
+        // between the two while it is open.
+        wsl::Win32Handle process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+        if (!process.isValid()) {
+            if (::GetLastError() == ERROR_INVALID_PARAMETER) {
+                return;  // ended since the list was taken
+            }
+            spdlog::error(L"terminateInstalledProcesses: could not open {} (pid {}): {}; left running", exeName, pid, ::GetLastError());
+            isDone = false;
+            return;
+        }
+        const std::wstring path = imagePath(process.getHandle());
         if (path.empty()) {
             spdlog::error(L"terminateInstalledProcesses: the path of {} (pid {}) could not be read; left running", exeName, pid);
             isDone = false;
@@ -1162,13 +1332,18 @@ bool terminateInstalledProcesses(const std::wstring &exeName)
             spdlog::info(L"terminateInstalledProcesses: {} (pid {}) is not Windscribe's ({}); left running", exeName, pid, path);
             return;
         }
-        wsl::Win32Handle process(::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
-        if (!process.isValid() || !::TerminateProcess(process.getHandle(), 1)) {
+        if (!::TerminateProcess(process.getHandle(), 1)) {
             spdlog::error(L"terminateInstalledProcesses: could not end {} (pid {}): {}", exeName, pid, ::GetLastError());
             isDone = false;
             return;
         }
-        ::WaitForSingleObject(process.getHandle(), 5000);
+        const DWORD wait = ::WaitForSingleObject(process.getHandle(), 5000);
+        if (wait != WAIT_OBJECT_0) {
+            spdlog::error(L"terminateInstalledProcesses: {} (pid {}) was told to end but has not ({}, {})", exeName, pid, wait,
+                          ::GetLastError());
+            isDone = false;
+            return;
+        }
         spdlog::info(L"terminateInstalledProcesses: ended {} (pid {})", exeName, pid);
     });
     return isRead && isDone;

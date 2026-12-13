@@ -280,6 +280,32 @@ inline FirewallApplyPlan planFirewallApply(bool hasBegun, bool isV4BlockAdded, b
     return {true, areOtherRulesComplete};
 }
 
+// The main firewall's rules as installed now, checked filter by filter against those this helper
+// instance's last build added (FirewallFilter::verifyInstalledRules), rather than taken from the
+// sublayer's existence: a sublayer can survive with a default block or a permit gone.
+enum class RuleSetCheck {
+    kVerified,    // every recorded filter is installed, both default blocks among them
+    kMissing,     // at least one is gone (or a default block was never recorded)
+    kUnreadable,  // a filter could not be looked up: not known to be in place
+    kUnknownSet   // rules kept from a previous instance: this one has no record of them
+};
+struct InstalledRules {
+    bool isKnown = false;
+    size_t defaultBlocks = 0;  // recorded default-block filters (one per ALE layer and family)
+    size_t missing = 0;
+    size_t unreadable = 0;
+};
+inline RuleSetCheck classifyInstalledRules(const InstalledRules &r)
+{
+    if (!r.isKnown) {
+        return RuleSetCheck::kUnknownSet;
+    }
+    if (r.missing > 0 || r.defaultBlocks < 2) {
+        return RuleSetCheck::kMissing;
+    }
+    return r.unreadable > 0 ? RuleSetCheck::kUnreadable : RuleSetCheck::kVerified;
+}
+
 // Filter ids the helper records (to remove those filters later, e.g. the split-tunnel permits for an
 // excluded app or IP), changed inside a WFP transaction: if it does not commit, Windows keeps the old
 // filters, so the old ids must be kept too, or a later removal misses the permit still in force.
@@ -593,6 +619,9 @@ public:
     }
     // A rebuild that did not commit leaves Windows (and applied()) as it was: nothing to record.
     void onFailed() {}
+    // Filters recorded as applied were found missing from Windows (FirewallFilter::verifyInstalledRules):
+    // no longer in sync, so the retry rebuilds them from the request.
+    void onFiltersLost() { isDirty_ = true; }
     // The whole firewall was rebuilt from requested() and committed; isComplete false when a
     // split-tunnel permit could not be added (rebuilt again by the retry).
     void onFirewallRebuilt(bool isComplete)
@@ -694,6 +723,105 @@ inline ClientPresence classifyClientPresence(bool isSnapshotRead, const std::vec
     return isUndecided ? ClientPresence::kUnknown : ClientPresence::kAbsent;
 }
 
+// A process list read to its end: Process32Next stopped because the list ended (ERROR_NO_MORE_FILES),
+// not because of an error partway through it, which leaves the rest unread (taken as unknown: a
+// client may be among the processes not read).
+inline bool isProcessWalkComplete(bool isEndOfList)
+{
+    return isEndOfList;
+}
+
+// The SYSTEM recovery command (-firewall_off): it exits right after, so nothing it claims may be left
+// to a retry. Success only with every part removed now: the main firewall, the IPv6 block, the session
+// DNS filter, the DNS baseline (only once the firewall is gone) and the split tunnel callout objects.
+inline bool isFirewallOffComplete(bool isFirewallOff, bool isIpv6Unblocked, bool isSessionDnsRemoved, bool isBaselineRemoved,
+                                  bool isCalloutRemoved)
+{
+    return isFirewallOff && isIpv6Unblocked && isSessionDnsRemoved && isBaselineRemoved && isCalloutRemoved;
+}
+
+// A route recorded as the helper's (IpRoutes' volatile ledger), looked up after a restart. The record
+// goes only when the route is known gone or not the recorded one; a lookup that failed otherwise (a
+// transient error) keeps it, to be tried again, rather than leave a route this helper created unowned
+// (never removed by it).
+enum class RecordedRouteLookup { kSameRoute, kOtherRoute, kGone, kFailed };
+enum class RecordedRouteAction { kAdopt, kForget, kRetry };
+inline RecordedRouteAction planRecordedRoute(RecordedRouteLookup lookup)
+{
+    switch (lookup) {
+    case RecordedRouteLookup::kSameRoute:
+        return RecordedRouteAction::kAdopt;
+    case RecordedRouteLookup::kOtherRoute:
+    case RecordedRouteLookup::kGone:
+        return RecordedRouteAction::kForget;
+    case RecordedRouteLookup::kFailed:
+    default:
+        return RecordedRouteAction::kRetry;
+    }
+}
+// Reading the ledger's values one by one: an error on one value is skipped, but a run of errors ends
+// the read (a persistent failure must not loop forever), and the read is then incomplete (retried).
+constexpr unsigned kMaxConsecutiveLedgerErrors = 8;
+
+// The client that owns the rules: the process that sent this helper (or the previous instance, through
+// the volatile record) its commands, by process id and creation time, so a client started later (a new
+// session, after the old one crashed) is not taken for the owner of the old session's rules. A record
+// whose process is gone, exited, or replaced by another under the same id is "gone"; a check that
+// fails otherwise is unknown, never absent. Without a record (no client has sent commands since boot)
+// the scan of the install directory's client decides, as before.
+enum class OwnerCheck { kNoRecord, kAlive, kGone, kUnreadable };
+inline ClientPresence ownerPresence(OwnerCheck owner, ClientPresence scanned)
+{
+    switch (owner) {
+    case OwnerCheck::kAlive:
+        return ClientPresence::kPresent;
+    case OwnerCheck::kGone:
+        return ClientPresence::kAbsent;
+    case OwnerCheck::kUnreadable:
+        return ClientPresence::kUnknown;
+    case OwnerCheck::kNoRecord:
+    default:
+        return scanned;
+    }
+}
+// A recorded owner against the process now found under its id. isOpened false: no such process
+// (isNoSuchProcess) or the open failed for another reason (unreadable).
+struct OwnerProcess {
+    bool isOpened;
+    bool isNoSuchProcess;
+    bool isTimesRead;
+    bool isCreationTimeEqual;
+    bool isRunning;
+    ImagePathCheck path;
+};
+inline OwnerCheck classifyOwner(bool hasRecord, const OwnerProcess &p)
+{
+    if (!hasRecord) {
+        return OwnerCheck::kNoRecord;
+    }
+    if (!p.isOpened) {
+        return p.isNoSuchProcess ? OwnerCheck::kGone : OwnerCheck::kUnreadable;
+    }
+    if (!p.isTimesRead) {
+        return OwnerCheck::kUnreadable;
+    }
+    if (!p.isCreationTimeEqual || !p.isRunning) {
+        return OwnerCheck::kGone;  // exited, or the id now belongs to another process
+    }
+    if (p.path == ImagePathCheck::kUnreadable) {
+        return OwnerCheck::kUnreadable;
+    }
+    return p.path == ImagePathCheck::kMatches ? OwnerCheck::kAlive : OwnerCheck::kGone;
+}
+
+// The Always On setting a clean-up without a client is decided by: the value read from the registry,
+// unless a write the client asked for is still pending (the client's latest choice is not known to be
+// in force yet; "unresolved", treated like an unreadable setting: nothing is removed).
+inline BootSetting effectiveBootSetting(BootSetting read, bool isWritePending)
+{
+    return isWritePending ? BootSetting::kUnreadable : read;
+}
+
 // Helper::runService's release on a stop. A stop requested through the service manager (a restart,
 // an upgrade's or an uninstall's stop) while a client may still be running keeps every protection in
 // place (the main firewall with its permits, the DNS baseline, the session DNS filter, the IPv6
@@ -746,21 +874,15 @@ public:
             if (presence == ClientPresence::kAbsent) {
                 isKeepingForClient_ = false;
                 isSessionCleanupDue_ = true;
-                return requestTurnOff();
+                return turnOff(true);
             }
             isKeepingForClient_ = true;
             return decide(status);
         }
         return decide(status);
     }
-    // The client's firewallOff (also the end of a keep for a client found absent).
-    Action requestTurnOff()
-    {
-        isDecisionPending_ = false;
-        isTurnOffPending_ = true;
-        isKeepingForClient_ = false;
-        return Action::kTurnOff;
-    }
+    // The client's firewallOff.
+    Action requestTurnOff() { return turnOff(false); }
     // The result of a kTurnOff: the baseline goes only with the main firewall.
     Action onTurnedOff(bool isOff)
     {
@@ -768,6 +890,7 @@ public:
             return Action::kNone;  // retried
         }
         isTurnOffPending_ = false;
+        isAbsenceTurnOff_ = false;
         return Action::kRemoveBaseline;
     }
     // The client's firewallOn: it rebuilds everything.
@@ -775,6 +898,7 @@ public:
     {
         isDecisionPending_ = false;
         isTurnOffPending_ = false;
+        isAbsenceTurnOff_ = false;
         isKeepingForClient_ = false;
     }
     // The client restored its state (restoreClientState): the keep ends; what the client asked for
@@ -783,8 +907,9 @@ public:
     // A restore whose firewall step did not commit (the rules kept from before are still in force):
     // the keep goes on, and the client retries.
     void keepForClient() { isKeepingForClient_ = true; }
-    // The periodic retry, with the setting, the firewall's state and the client's presence read now
-    // (the presence matters only for a decision still pending with Always On disabled).
+    // The periodic retry, with the setting (effectiveBootSetting: a pending write counts as
+    // unreadable), the firewall's state and the client's presence read now (the presence matters only
+    // for a decision still pending with Always On disabled).
     Action retry(BootSetting setting, FirewallStatus status)
     {
         return retry(setting, status, ClientPresence::kAbsent);
@@ -792,6 +917,20 @@ public:
     Action retry(BootSetting setting, FirewallStatus status, ClientPresence presence)
     {
         if (isTurnOffPending_) {
+            if (isAbsenceTurnOff_) {
+                // A removal decided by the helper alone (no client): only while Always On is still
+                // known to be disabled. Enabled since (or not readable, or a write pending): the
+                // rules stay; enabled ends the removal for good.
+                if (setting == BootSetting::kEnabled) {
+                    isTurnOffPending_ = false;
+                    isAbsenceTurnOff_ = false;
+                    isSessionCleanupDue_ = false;
+                    return Action::kAdoptBaseline;
+                }
+                if (setting != BootSetting::kDisabled) {
+                    return Action::kNone;
+                }
+            }
             return Action::kTurnOff;
         }
         if (isDecisionPending_) {
@@ -806,15 +945,27 @@ public:
         }
         return Action::kNone;
     }
-    // While keeping for a client: the presence read now. Present or unknown keeps; only a client
-    // found absent ends the keep, and the firewall and the session's rules go.
-    Action onPresenceChecked(ClientPresence presence)
+    // While keeping for a client: the presence and the Always On setting read now, under the same lock
+    // (effectiveBootSetting: a write still pending counts as unreadable). Present or unknown keeps.
+    // A client found absent ends the keep:
+    //  - Always On disabled: the firewall and the session's rules go (no one owns them any more);
+    //  - Always On enabled: nothing is removed or rebuilt (the firewall stays, with its DNS baseline, as on an
+    //    ordinary exit in that mode); the keep ends so the next client's commands are taken;
+    //  - not readable, or a write pending: nothing changes, and the keep goes on (checked again).
+    Action onPresenceChecked(ClientPresence presence, BootSetting setting)
     {
         if (!isKeepingForClient_ || presence != ClientPresence::kAbsent) {
             return Action::kNone;
         }
+        if (setting == BootSetting::kEnabled) {
+            isKeepingForClient_ = false;
+            return Action::kNone;  // everything in place stays
+        }
+        if (setting != BootSetting::kDisabled) {
+            return Action::kNone;
+        }
         isSessionCleanupDue_ = true;
-        return requestTurnOff();
+        return turnOff(true);
     }
     bool isKeepingForClient() const { return isKeepingForClient_; }
     // The session's DNS filter and IPv6 block are to go (no client owns them), once the main firewall
@@ -829,6 +980,16 @@ public:
     bool isPending() const { return isTurnOffPending_ || isDecisionPending_ || isSessionCleanupDue_; }
 
 private:
+    // fromAbsence: decided by the helper (no client), not asked for by one; see retry().
+    Action turnOff(bool fromAbsence)
+    {
+        isDecisionPending_ = false;
+        isTurnOffPending_ = true;
+        isAbsenceTurnOff_ = fromAbsence;
+        isKeepingForClient_ = false;
+        return Action::kTurnOff;
+    }
+
     Action decide(FirewallStatus status)
     {
         isDecisionPending_ = status == FirewallStatus::kUnknown;
@@ -844,6 +1005,7 @@ private:
 
     bool isDecisionPending_ = false;
     bool isTurnOffPending_ = false;
+    bool isAbsenceTurnOff_ = false;
     bool isKeepingForClient_ = false;
     bool isSessionCleanupDue_ = false;
 };
@@ -860,25 +1022,68 @@ inline bool isAllowedWhileKeeping(CommandKind kind)
 }
 
 // restoreClientState: the client's state as a list of the existing commands, in this order; each is
-// optional except the firewall's (on or off). The split tunneling settings follow the connect status
+// optional. Without a firewall step (the client has not decided its firewall in this session) the
+// firewall in place is kept as it is: an empty history is no reason to remove it. The split tunneling settings follow the connect status
 // (SplitTunneling::setSettings needs the adapter to build the Exclusive-mode permits) and both come
 // before the firewall, which builds its permits from them in one transaction; the session's DNS and
 // IPv6 rules follow the firewall, like a connection's.
 enum class RestoreStep { kAlwaysOn = 0, kConnectStatus, kSplitTunnel, kFirewall, kSessionDns, kIpv6, kInvalid };
 inline bool isValidRestoreSequence(const std::vector<RestoreStep> &steps)
 {
+    // Any subset in order; none at all is valid too (a client that has sent nothing yet: the keep
+    // ends with everything in place as it is, like a restore without a firewall step).
     int last = -1;
-    bool hasFirewall = false;
     for (RestoreStep step : steps) {
         const int ordinal = static_cast<int>(step);
         if (step == RestoreStep::kInvalid || ordinal <= last) {
             return false;  // unknown, repeated or out of order
         }
         last = ordinal;
-        hasFirewall = hasFirewall || step == RestoreStep::kFirewall;
     }
-    return hasFirewall;
+    return true;
 }
+
+// restoreClientState's outcome. The connect status and split tunneling steps set up what the
+// firewall's build takes its split-tunnel permits from: if one of them failed (the split tunnel
+// driver did not start, say, so the exclusions never reached the firewall's request), the firewall is not rebuilt; the rules kept from the previous instance (with their
+// permits) stay. A firewall step that commits ends the keep: the rules in place are this client's now,
+// and the steps after it that failed (the session DNS filter, the IPv6 block) are reported for the
+// client to repair with another restore. Only every step done is a complete restore.
+struct RestoreOutcome {
+    bool shouldRunFirewall;  // only asked before the firewall step
+    bool endsKeep;
+    bool isComplete;
+};
+class RestoreProgress
+{
+public:
+    explicit RestoreProgress(bool hasFirewallStep) : hasFirewallStep_(hasFirewallStep) {}
+    // Whether the firewall step may replace the rules in place: the steps it builds from (connect
+    // status, split tunneling) applied. (Always On is a registry value: its failure does not change
+    // what the firewall is built from; it is reported, and retried by the helper.)
+    bool shouldRunFirewall() const { return arePrerequisitesDone_; }
+    void onStep(RestoreStep step, bool isDone)
+    {
+        areAllDone_ = areAllDone_ && isDone;
+        if (step == RestoreStep::kConnectStatus || step == RestoreStep::kSplitTunnel) {
+            arePrerequisitesDone_ = arePrerequisitesDone_ && isDone;
+        }
+        if (step == RestoreStep::kFirewall) {
+            isFirewallCommitted_ = isDone;
+        }
+    }
+    RestoreOutcome outcome() const
+    {
+        const bool endsKeep = !hasFirewallStep_ || isFirewallCommitted_;
+        return {arePrerequisitesDone_, endsKeep, endsKeep && areAllDone_};
+    }
+
+private:
+    bool hasFirewallStep_;
+    bool areAllDone_ = true;
+    bool arePrerequisitesDone_ = true;
+    bool isFirewallCommitted_ = false;
+};
 
 // Ipv6Firewall: the IPv6 block (outside the tunnel) requested apart from what is installed. A block
 // request rebuilds the rules (tunnel adapter, Allow LAN and split tunneling as they are now); one that
