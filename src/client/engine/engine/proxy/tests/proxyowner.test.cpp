@@ -109,6 +109,22 @@ void testOnceGate()
     VERIFY(!gate.firstTime(L"lookup failed|"));
 }
 
+void testLongPathLookupCandidates()
+{
+    VERIFY(isLongPathLookupCandidate(L"C:\\PROGRA~1\\Throne\\ThroneCore.exe"));
+    VERIFY(isLongPathLookupCandidate(L"c:/progra~1/throne/thronecore.exe"));
+    // no short-name marker: no file system access
+    VERIFY(!isLongPathLookupCandidate(L"C:\\Program Files\\Throne\\ThroneCore.exe"));
+    // network and device paths are never touched, even with '~'
+    VERIFY(!isLongPathLookupCandidate(L"\\\\server\\share\\PROGRA~1\\core.exe"));
+    VERIFY(!isLongPathLookupCandidate(L"\\\\?\\UNC\\server\\share\\CORE~1.EXE"));
+    VERIFY(!isLongPathLookupCandidate(L"\\\\?\\C:\\PROGRA~1\\core.exe"));
+    VERIFY(!isLongPathLookupCandidate(L"\\\\.\\pipe\\x~1"));
+    VERIFY(!isLongPathLookupCandidate(L"relative~1\\core.exe"));
+    VERIFY(!isLongPathLookupCandidate(L"C:CORE~1.EXE"));
+    VERIFY(!isLongPathLookupCandidate(L""));
+}
+
 void testVerdictNames()
 {
     VERIFY(std::string(toString(Verdict::kExcluded)) == "excluded");
@@ -123,6 +139,7 @@ int main()
     testNormalizePath();
     testAssess();
     testOnceGate();
+    testLongPathLookupCandidates();
     testVerdictNames();
     if (g_failures == 0) {
         std::printf("All proxy owner tests passed.\n");

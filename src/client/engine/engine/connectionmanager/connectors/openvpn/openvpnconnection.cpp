@@ -1071,7 +1071,8 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                      isSocksUdpNoResponseLine(serverReply))
             {
                 // OpenVPN UDP through the SOCKS5 relay got no answer from the server: the relay (or the
-                // proxy's upstream) does not carry UDP. ConnectionManager moves on to OpenVPN TCP.
+                // proxy's upstream) does not carry UDP. ConnectionManager moves on to OpenVPN TCP when the
+                // walk or profile has it, else stops with the error.
                 // Only the negotiation timeout counts: "TLS handshake failed" also follows certificate
                 // and other TLS errors, which are not about UDP.
                 qCWarning(LOG_CONNECTION) << "No answer from the server through the SOCKS5 proxy over UDP";

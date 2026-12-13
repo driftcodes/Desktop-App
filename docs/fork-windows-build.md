@@ -290,8 +290,13 @@ with other Throne versions) is in the Apps list, that applies to Throne's UDP so
 - Throne's own UDP hop to its Xray core at `127.0.0.1` fails ("The requested address is not valid in
   its context" in Throne's log), so no UDP leaves Throne at all. This happens with the firewall off too.
 
-The attempt then ends with "did not answer … over UDP" and moves on to OpenVPN TCP after about 30
-seconds. With Windscribe disconnected the same Throne carries UDP normally.
+The attempt then ends with "did not answer … over UDP" after about 30 seconds. In Automatic mode, or
+for an imported profile that also has TCP remotes, Windscribe then goes on with OpenVPN TCP through the
+proxy; a manual OpenVPN UDP choice or a UDP-only profile stops with that error. With Windscribe
+disconnected the same Throne carries UDP normally.
+
+In that case Windscribe shows a notice once (and logs a warning) naming the excluded program that serves
+the proxy. It changes nothing: the connection is attempted as configured.
 
 **The recommended setup stays: Throne's core in the Apps list, and OpenVPN TCP.** Leave the UDP
 option off. The test showed one way to make UDP work, but it has a privacy cost, so only use it in the

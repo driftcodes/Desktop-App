@@ -3888,8 +3888,9 @@ void MainWindow::onSocksUdpProxyOwnerExcluded(const QString &ownerPath)
         "WARNING_YELLOW",
         tr("OpenVPN UDP through the proxy"),
         tr("%1 serves your SOCKS5 proxy and is excluded in Split Tunneling. Windows split tunneling moves an excluded"
-           " program's UDP to your network adapter, so OpenVPN UDP through the proxy is not expected to work: Windscribe"
-           " still tries it and moves on to OpenVPN TCP if it gets no answer. Nothing was changed.").arg(program),
+           " program's UDP to your network adapter, so OpenVPN UDP through the proxy is not expected to work."
+           " Windscribe will still attempt the connection. TCP fallback is available when the connection settings or"
+           " profile permit it. Nothing was changed.").arg(program),
         GeneralMessageController::tr(GeneralMessageController::kOk));
 }
 

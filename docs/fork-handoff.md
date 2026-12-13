@@ -452,7 +452,8 @@ Earlier status (kept for history):
 - Proxy-owner warning (Phase 1, C1, Windows): on an OpenVPN UDP attempt through a loopback IPv4 SOCKS5
   proxy with Exclusive split tunneling active, `Engine::onSocksUdpAttemptStarting` looks up the process
   listening on the proxy port (`proxy/proxyowner_win.cpp`: exact or wildcard listener, table read
-  twice, image path with 8.3 names expanded) and compares it with the enabled excluded programs
+  twice; 8.3 names expanded only for paths with '~' on a local fixed disk, so a stale network share
+  never blocks the engine thread) and compares it with the enabled excluded programs
   (`proxy/proxyowner.h`, pure). Only when every owner is excluded: a log warning and one GUI notice per
   distinct finding (`OnceGate`). Lookup failure, ambiguity, no listener: logged only. The attempt and
   the exclusions never change. A non-loopback relay from a loopback proxy is logged as a clue (the
@@ -822,12 +823,16 @@ race (test-only), C1 proxy-owner warning, engine cleanup deadlock.
   `std::function`) after `init()` started the worker threads, which iterate even when idle: a data race.
   Two hooks also captured stack locals although the harness (and its worker) outlives the test.
   Hooks are now installed before `init()` (`Harness::create(beforeInit)`, `RealDnsRig::beforeCurlInit`)
-  and armed through the `Rendezvous` mutex. Not run (Linux-only suite).
+  and armed through the `Rendezvous` mutex. `SocketLog` (whose callback curl's worker calls on late
+  socket-close notifications, after the test returned) and the completion callback of
+  `DirectRequestFinishedJustBeforeTheProxyKeepsItsResult` now share their state with the callback
+  instead of capturing the stack. Not run (Linux-only suite).
 - **Cleanup deadlock (upstream pattern, fixed):** wsnet's event-loop thread waited in the whitelist
   callback, with no timeout, for work queued to the engine thread while `cleanupImpl()` on the engine
   thread joined that event-loop thread (`WSNet::cleanup` → `~WSNet_impl` → `thread_.join`). Fixed with
   `ShutdownAwareWait` (released in `cleanupImpl()` before `WSNet::cleanup()`); `isCleanup_` is now
-  engine-thread only. Regression test `shutdownawarewait` (bounded waits, cleanup-join order). A
+  engine-thread only. Regression test `shutdownawarewait` (every wait bounded, whole run 30 s,
+  CTest timeout 60 s; in `tools/fork-linux-tests/run_all.sh` with `proxyowner`). A
   scratch model of the old pattern hung in the join (3 s bound), as predicted.
 - **API transition race (follow-up 1): untested.** No isolated machine: the VPS is the session's own
   RDP-only machine, and the CLI's API-generating commands are account actions.
@@ -837,7 +842,10 @@ Checklist for the next Windows round (disruptive items only on a machine with co
    Automatic and manual OpenVPN TCP connect; API by name through Throne; no Windscribe DNS or direct
    sockets on the adapter.
 2. Same with the flag on: UDP attempt, the new proxy-owner notice shown once (not again on retry or
-   reconnect), log warning plus the relay clue, TCP fallback; then the core GUI-only excluded: no notice.
+   reconnect), log warning plus the relay clue; Automatic goes on to TCP, manual OpenVPN UDP and a
+   UDP-only import stop with the UDP error (the notice must not promise a fallback); then the core
+   GUI-only excluded: no notice. Also an excluded program on a disconnected network share: connecting
+   is not delayed.
 3. C2: manual WireGuard / IKEv2 / an imported WireGuard profile with SOCKS5 + flag (message names
    OpenVPN UDP or TCP), with flag off, with an IPv6 SOCKS address and with HTTP (TCP-only message).
 4. Mixed imports (UDP-only, TCP, multi-remote) under SOCKS5 and HTTP.

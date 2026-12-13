@@ -1100,7 +1100,8 @@ void Engine::onSocksUdpAttemptStarting()
     // Diagnostics only: Exclusive split tunneling rebinds every non-TCP socket of an excluded program to
     // the physical adapter, which breaks a local proxy's UDP relay (docs/fork-windows-build.md). Tell the
     // user once if the program serving the proxy is excluded. Nothing about the attempt or the
-    // exclusions changes: the attempt goes ahead, and moves on to OpenVPN TCP if UDP gets no answer.
+    // exclusions changes: the attempt goes ahead as configured (whether a TCP fallback follows depends on
+    // the connection mode or profile; manual UDP and UDP-only profiles stop with the UDP error).
     if (!isSplitTunnelActive_ || !isSplitTunnelExclude_ || splitTunnelFiles_.isEmpty()) {
         return;
     }
@@ -1120,8 +1121,8 @@ void Engine::onSocksUdpAttemptStarting()
         qCWarning(LOG_CONNECTION) << "The SOCKS5 proxy at" << proxy.address() + ":" + QString::number(proxy.getPort())
                                   << "is served by" << owners
                                   << "which is excluded in split tunneling (Exclusive). Its UDP sockets are moved to the physical"
-                                     " adapter, so OpenVPN UDP through this proxy is not expected to work; the attempt goes ahead"
-                                     " and moves on to OpenVPN TCP if UDP gets no answer.";
+                                     " adapter, so OpenVPN UDP through this proxy is not expected to work. The attempt goes ahead"
+                                     " unchanged; TCP fallback follows only where the connection settings or profile permit it.";
         emit socksUdpProxyOwnerExcluded(finding.ownerPaths.value(0));
         break;
     case proxy_owner::Verdict::kNotExcluded:

@@ -46,6 +46,28 @@ bool readListeners(std::vector<Listener> &out, DWORD &error)
     return true;
 }
 
+// Expands short (8.3) components so two spellings of one file compare equal. This runs on the engine
+// thread while a connection is prepared, so the file system is asked only where it answers quickly:
+// a path that can hold a short name, on a local fixed disk (GetDriveTypeW on the drive root reads
+// the mount table, not the volume). Network shares, mapped and removable drives, and paths without
+// '~' are left as written (see isLongPathLookupCandidate).
+std::wstring expanded(std::wstring path)
+{
+    if (!isLongPathLookupCandidate(path)) {
+        return path;
+    }
+    const wchar_t root[] = {path[0], L':', L'\\', L'\0'};
+    if (::GetDriveTypeW(root) != DRIVE_FIXED) {
+        return path;
+    }
+    std::vector<wchar_t> longName(32768);
+    const DWORD length = ::GetLongPathNameW(path.c_str(), longName.data(), static_cast<DWORD>(longName.size()));
+    if (length > 0 && length < longName.size()) {
+        path.assign(longName.data(), length);
+    }
+    return path;
+}
+
 bool imagePath(std::uint32_t pid, std::wstring &path)
 {
     struct HandleCloser {
@@ -61,24 +83,8 @@ bool imagePath(std::uint32_t pid, std::wstring &path)
         return false;
     }
     path.assign(name.data(), length);
-    // Expand short (8.3) components so an exclusion written in long form matches.
-    std::vector<wchar_t> longName(32768);
-    const DWORD longLength = ::GetLongPathNameW(path.c_str(), longName.data(), static_cast<DWORD>(longName.size()));
-    if (longLength > 0 && longLength < longName.size()) {
-        path.assign(longName.data(), longLength);
-    }
+    path = expanded(path);
     return true;
-}
-
-std::wstring expanded(const QString &file)
-{
-    std::wstring path = file.toStdWString();
-    std::vector<wchar_t> longName(32768);
-    const DWORD length = ::GetLongPathNameW(path.c_str(), longName.data(), static_cast<DWORD>(longName.size()));
-    if (length > 0 && length < longName.size()) {
-        path.assign(longName.data(), length);
-    }
-    return path;
 }
 
 } // namespace
@@ -129,7 +135,7 @@ Finding findProxyOwner(const QString &proxyAddress, quint16 port, const QStringL
 
     std::vector<std::wstring> excluded;
     for (const QString &file : excludedFiles) {
-        excluded.push_back(expanded(file));
+        excluded.push_back(expanded(file.toStdWString()));
     }
     finding.verdict = assess(owners, excluded);
     return finding;

@@ -64,6 +64,23 @@ inline std::wstring normalizePath(std::wstring path)
     return path;
 }
 
+// Whether expanding short (8.3) names is worth asking the file system for, which opens each path
+// component and can block for a network timeout on a share that is slow or gone. Only a path that
+// can contain a short name (a component with '~') and that names a drive letter (not a UNC share or
+// device path) qualifies; the caller also checks that the drive is a local fixed disk. Any other path
+// is compared as written: at worst an exclusion spelled differently is missed and no notice shows.
+inline bool isLongPathLookupCandidate(const std::wstring &path)
+{
+    if (path.find(L'~') == std::wstring::npos) {
+        return false;
+    }
+    if (path.size() < 3 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) {
+        return false;   // UNC (\\server\share), \\?\ and \\.\ forms, relative paths
+    }
+    const wchar_t drive = path[0];
+    return (drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z');
+}
+
 enum class Verdict {
     kExcluded,      // every process serving the proxy is an enabled excluded program: warn
     kNotExcluded,   // none is
