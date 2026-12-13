@@ -863,6 +863,24 @@ Checklist for the next Windows round (disruptive items only on a machine with co
     dispatched ones.
 11. App exit while API requests are in flight (exercises the cleanup fix): exit repeatedly; no hang.
 
+### 11.5 VPS results, run #29 build (2026-12-13)
+
+Run #29 (`0c26ef13`) succeeded on CI (job including ctest). Installed on the VPS; Throne SOCKS5 at
+127.0.0.1:2080, flag on, Exclusive split tunneling with only programs and the operator's own addresses
+excluded (no CDN or VLESS-server exclusions). All twelve checks passed:
+- C2: SOCKS5 + flag on refuses WireGuard / IKEv2 / Stealth with the "OpenVPN (UDP or TCP)" text;
+  flag off, HTTP and a SOCKS5 proxy on `::1` give the TCP-only text (CLI and GUI); nothing dialed.
+- C1: with only Throne.exe excluded the owner (ThroneCore.exe) is "not excluded", no notice. With
+  ThroneCore.exe excluded: one notice per app run with the conditional wording, log warning, relay
+  clue (relay offered on the physical address); manual OpenVPN UDP and the UDP-only import stop
+  with the UDP error; Automatic moves on to OpenVPN TCP and connects (49 s); the TCP import connects
+  through the proxy (6 s). Egress is the VPN address; OpenVPN's only socket is to the proxy.
+- Exit 10 times 0.5–8 s after start: clean each time (< 1 s). With a proxy set, wsnet resolves no API
+  names locally, so the deadlock's whitelist path was most likely not exercised there.
+Not run (console access or a LAN needed): invalid saved settings across a restart, Always On and boot,
+LAN DNS, adapter IPv6, network pull, sleep/wake, helper restart, follow-up 1. No multi-remote import.
+Note: `client.log` is overwritten at every app start (one `client.1.log` kept); copy it first.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
