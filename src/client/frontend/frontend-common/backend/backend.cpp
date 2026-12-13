@@ -102,6 +102,7 @@ void Backend::init()
     connect(engine_, &Engine::emergencyConnectError, this, &Backend::onEngineEmergencyConnectError);
     connect(engine_, &Engine::testTunnelResult, this, &Backend::onEngineTestTunnelResult);
     connect(engine_, &Engine::lostConnectionToHelper, this, &Backend::onEngineLostConnectionToHelper);
+    connect(engine_, &Engine::helperProtectionNotConfirmed, this, &Backend::helperProtectionNotConfirmed);
     connect(engine_, &Engine::proxySharingStateChanged, this, &Backend::onEngineProxySharingStateChanged);
     connect(engine_, &Engine::wifiSharingStateChanged, this, &Backend::onEngineWifiSharingStateChanged);
     connect(engine_, &Engine::wifiSharingFailed, this, &Backend::wifiSharingFailed);

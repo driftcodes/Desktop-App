@@ -19,16 +19,27 @@ public:
 
 protected:
 
-    // Serialize all args with boost and send a command
+    // Serialize all args with boost
     template<typename... Args>
-    std::string sendCommand(HelperCommand cmdId, const Args&... args)
+    static std::string serializeCommandPars(const Args&... args)
     {
         std::ostringstream oss(std::ios::binary);
         boost::archive::binary_oarchive archive(oss, boost::archive::no_header);
         if constexpr (sizeof...(Args) > 0) {
             (archive << ... << args);
         }
-        return backend_->sendCmd((int)cmdId, oss.str());
+        return oss.str();
+    }
+
+    // Serialize all args with boost and send a command
+    template<typename... Args>
+    std::string sendCommand(HelperCommand cmdId, const Args&... args)
+    {
+        return sendSerialized(cmdId, serializeCommandPars(args...));
+    }
+    std::string sendSerialized(HelperCommand cmdId, const std::string &pars)
+    {
+        return backend_->sendCmd((int)cmdId, pars);
     }
 
     // Deserialize returned parameters

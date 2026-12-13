@@ -254,6 +254,9 @@ signals:
     void sessionDeleted();
     void testTunnelResult(bool success);
     void lostConnectionToHelper();
+    // Windows: the protection could not be confirmed restored after a helper restart (false: it is
+    // again). Not an exit: the rules the helper kept stay in force.
+    void helperProtectionNotConfirmed(bool isNotConfirmed);
     void highCpuUsage(const QStringList &processesList);
     void userWarning(USER_WARNING_TYPE userWarningType);
     void internetConnectivityChanged(bool connectivity);

@@ -16,12 +16,77 @@
 HelperBackend_win::HelperBackend_win(QObject *parent) : IHelperBackend(parent)
 {
     initVariables();
+    watchdog_ = std::thread([this]() { watchdogLoop(); });
 }
 
 HelperBackend_win::~HelperBackend_win()
 {
     scm_.blockStartStopRequests();
     wait();
+    {
+        std::lock_guard<std::mutex> lock(watchdogMutex_);
+        isWatchdogStopping_ = true;
+    }
+    watchdogCondition_.notify_all();
+    if (watchdog_.joinable()) {
+        watchdog_.join();
+    }
+}
+
+std::chrono::milliseconds HelperBackend_win::commandTimeout(int cmdId)
+{
+    switch (static_cast<HelperCommand>(cmdId)) {
+    case HelperCommand::getHelperInstanceId:
+    case HelperCommand::getProtectionReport:
+        return std::chrono::seconds(5);
+    case HelperCommand::restoreClientState:
+        return std::chrono::seconds(60);
+    default:
+        return std::chrono::seconds(120);
+    }
+}
+
+void HelperBackend_win::beginCall(int cmdId)
+{
+    std::lock_guard<std::mutex> lock(watchdogMutex_);
+    HANDLE thread = nullptr;
+    ::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(), ::GetCurrentProcess(), &thread,
+                      THREAD_TERMINATE, FALSE, 0);
+    callThread_ = thread;
+    callDeadline_ = std::chrono::steady_clock::now() + commandTimeout(cmdId);
+    isCallActive_ = true;
+    watchdogCondition_.notify_all();
+}
+
+void HelperBackend_win::endCall()
+{
+    std::lock_guard<std::mutex> lock(watchdogMutex_);
+    isCallActive_ = false;
+    if (callThread_ != nullptr) {
+        ::CloseHandle(callThread_);
+        callThread_ = nullptr;
+    }
+}
+
+void HelperBackend_win::watchdogLoop()
+{
+    std::unique_lock<std::mutex> lock(watchdogMutex_);
+    while (!isWatchdogStopping_) {
+        if (!isCallActive_) {
+            watchdogCondition_.wait(lock);
+            continue;
+        }
+        if (std::chrono::steady_clock::now() < callDeadline_) {
+            watchdogCondition_.wait_until(lock, callDeadline_);
+            continue;
+        }
+        // Overdue: cancel the call's blocking pipe I/O, again every 500 ms until it has returned
+        // (a cancel that lands between two ReadFile calls cancels nothing).
+        if (callThread_ != nullptr && !::CancelSynchronousIo(callThread_) && ::GetLastError() != ERROR_NOT_FOUND) {
+            qCCritical(LOG_IPC) << "Helper watchdog: CancelSynchronousIo failed:" << ::GetLastError();
+        }
+        watchdogCondition_.wait_for(lock, std::chrono::milliseconds(500));
+    }
 }
 
 void HelperBackend_win::startInstallHelper(bool /*bForceDeleteOld*/)
@@ -84,13 +149,32 @@ void HelperBackend_win::run()
 
 std::string HelperBackend_win::sendCmd(int cmdId, const std::string &data)
 {
-    QMutexLocker locker(&mutex_);
-
-    if (!connectToHelper()) {
+    bool isLost = false;
+    bool isReconnected = false;
+    std::string answer;
+    {
+        QMutexLocker locker(&mutex_);
+        answer = sendCmdLocked(cmdId, data, isLost, isReconnected);
+    }
+    // Outside the lock: a receiver that talks to the helper again must not find it held (the
+    // signals are connected queued as well).
+    if (isReconnected) {
+        emit helperReconnected();
+    }
+    if (isLost) {
         emit lostConnectionToHelper();
+    }
+    return answer;
+}
+
+std::string HelperBackend_win::sendCmdLocked(int cmdId, const std::string &data, bool &isLost, bool &isReconnected)
+{
+    if (!connectToHelper(&isReconnected)) {
+        isLost = true;
         return std::string();
     }
 
+    beginCall(cmdId);
     try {
         // first 4 bytes - cmdId
         if (!writeAllToPipe(helperPipe_.getHandle(), (char *)&cmdId, sizeof(cmdId))) {
@@ -110,14 +194,17 @@ std::string HelperBackend_win::sendCmd(int cmdId, const std::string &data)
             }
         }
     } catch (...) {
+        endCall();
         qCCritical(LOG_BASIC) << "HelperBackend_win::sendCmd, writeAllToPipe() call failed";
         helperPipe_.closeHandle();
+        isConnectionBroken_ = true;
         curState_ = State::kFailedConnect;
-        emit lostConnectionToHelper();
+        isLost = true;
         return std::string();
     }
 
     // read answer
+    std::string answer;
     try {
         unsigned long sizeOfBuf;
         if (!readAllFromPipe(helperPipe_.getHandle(), (char *)&sizeOfBuf, sizeof(sizeOfBuf))) {
@@ -136,17 +223,21 @@ std::string HelperBackend_win::sendCmd(int cmdId, const std::string &data)
             if (!readAllFromPipe(helperPipe_.getHandle(), buf.data(), sizeOfBuf)) {
                 throw 1;
             }
-
-            return std::string(buf.data(), sizeOfBuf);
+            answer = std::string(buf.data(), sizeOfBuf);
         }
     } catch (...) {
+        endCall();
+        // Also a call the watchdog cancelled: the rest of its answer may still come, so the handle is
+        // discarded rather than read from again (a late answer must not be taken for the next one's).
         qCCritical(LOG_BASIC) << "HelperBackend_win::sendCmd, readAllFromPipe() call failed";
         helperPipe_.closeHandle();
+        isConnectionBroken_ = true;
         curState_ = State::kFailedConnect;
-        emit lostConnectionToHelper();
+        isLost = true;
         return std::string();
     }
-    return std::string();
+    endCall();
+    return answer;
 }
 
 void HelperBackend_win::initVariables()
@@ -190,7 +281,7 @@ bool HelperBackend_win::writeAllToPipe(HANDLE hPipe, const char *buf, DWORD len)
     return result;
 }
 
-bool HelperBackend_win::connectToHelper()
+bool HelperBackend_win::connectToHelper(bool *reconnected)
 {
     if (helperPipe_.isValid()) {
         // Check if our IPC connection has become invalid (e.g. the helper is restarted while the app is running).
@@ -199,6 +290,7 @@ bool HelperBackend_win::connectToHelper()
         if (result == FALSE) {
             qCCritical(LOG_IPC) << "Reconnecting helper pipe as existing connection is invalid:" << ::GetLastError();
             helperPipe_.closeHandle();
+            isConnectionBroken_ = true;
         }
     }
 
@@ -218,6 +310,16 @@ bool HelperBackend_win::connectToHelper()
         }
 
         helperPipe_.setHandle(hPipe);
+        if (hadConnection_ && isConnectionBroken_) {
+            // The same helper may also have only dropped this pipe; the engine tells by its instance id.
+            qCWarning(LOG_IPC) << "Reconnected to the helper after a broken connection";
+            if (reconnected != nullptr) {
+                *reconnected = true;
+            }
+        }
+        hadConnection_ = true;
+        isConnectionBroken_ = false;
+        curState_ = State::kConnected;
     }
 
     return true;

@@ -9,6 +9,7 @@
 #include "types/proxysettings.h"
 #include "utils/hardcodedsettings.h"
 #include "../../../../../helper/common/dns_filter_ownership.h"
+#include "../../../../../helper/common/protection_report.h"
 #include "../../../../../windscribe-cli/clidisconnectgate.h"
 
 namespace {
@@ -1544,4 +1545,61 @@ void TestFirewallPolicy::testCliDisconnectIgnoresLoginState()
     QVERIFY(cli_disconnect::decide(true, false) == cli_disconnect::Action::kSendDisconnect);
     QVERIFY(cli_disconnect::decide(false, true) == cli_disconnect::Action::kAlreadyDisconnected);
     QVERIFY(cli_disconnect::decide(true, true) == cli_disconnect::Action::kAlreadyDisconnected);
+}
+
+void TestFirewallPolicy::testHelperRestartIsRestoredOnClient()
+{
+    // The engine's health check (Engine::checkHelperProtection) with the client's wanted state: a
+    // connected session with split tunneling, the session DNS filter and the IPv6 block.
+    protection_report::Wanted wanted;
+    wanted.isFirewallOn = true;
+    wanted.isSplitTunnelEnabled = true;
+    wanted.isSessionDnsOn = true;
+    wanted.sessionDnsOwner = static_cast<int>(DnsLeakFilterOwner::kConnection);
+    wanted.isIpv6Blocked = true;
+
+    ProtectionReport restarted;  // a new instance that kept the rules for the client
+    restarted.instanceId = "new";
+    restarted.isKeepingForClient = true;
+    restarted.firewall = 0;
+    protection_report::HealthCheck health;
+    QVERIFY(health.onReport("old", true, restarted, wanted, true) == protection_report::HealthCheck::Decision::kRestore);
+    // The client is still starting: wait (the helper keeps its rules meanwhile).
+    protection_report::HealthCheck starting;
+    QVERIFY(starting.onReport("", true, restarted, wanted, false) == protection_report::HealthCheck::Decision::kNone);
+
+    // After the restore, the full report is healthy; a DNS filter owned by another is not.
+    ProtectionReport restored;
+    restored.instanceId = "new";
+    restored.firewall = 0;
+    restored.areSplitTunnelPermitsInSync = true;
+    restored.isFirewallWorkPending = false;
+    restored.isDnsBaselineInPlace = true;
+    restored.isSessionDnsOn = true;
+    restored.isSessionDnsComplete = true;
+    restored.sessionDnsOwner = static_cast<int>(DnsLeakFilterOwner::kConnection);
+    restored.isIpv6BlockInstalled = true;
+    restored.isIpv6Pending = false;
+    restored.isSplitTunnelEnabled = true;
+    restored.areSplitTunnelAppsResolved = true;
+    restored.areSplitTunnelRoutesApplied = true;
+    QVERIFY(health.onRestoreResult("new", true) == -1);
+    QVERIFY(health.onReport("new", true, restored, wanted, true) == protection_report::HealthCheck::Decision::kConfirmed);
+    ProtectionReport otherOwner = restored;
+    otherOwner.sessionDnsOwner = static_cast<int>(DnsLeakFilterOwner::kProxiedSession);
+    QVERIFY(protection_report::classify(true, otherOwner, wanted) == protection_report::Verdict::kIncomplete);
+
+    // Three failed rounds after the first attempt: not confirmed (the critical path), no more
+    // restores into that instance.
+    protection_report::HealthCheck failing;
+    QVERIFY(failing.onReport("old", true, restarted, wanted, true) == protection_report::HealthCheck::Decision::kRestore);
+    QCOMPARE(failing.onRestoreResult("new", false), 2000);
+    QCOMPARE(failing.onRestoreResult("new", false), 5000);
+    QCOMPARE(failing.onRestoreResult("new", false), 10000);
+    QCOMPARE(failing.onRestoreResult("new", false), -1);
+    QVERIFY(failing.isNotConfirmed());
+    QVERIFY(failing.onReport("old", true, restarted, wanted, true) == protection_report::HealthCheck::Decision::kNone);
+    // The pipe lost during a service restart is not a lost service before 30 s.
+    QVERIFY(!protection_report::shouldGiveUpOnHelper(10000));
+    QVERIFY(protection_report::shouldGiveUpOnHelper(30000));
 }

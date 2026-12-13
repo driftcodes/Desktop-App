@@ -13,6 +13,11 @@
 
 using namespace convert_utils;
 
+namespace {
+// The helper's restore steps (scoped_permits::RestoreStep), in the order it requires.
+enum RestoreStep { kStepAlwaysOn = 0, kStepConnectStatus, kStepSplitTunnel, kStepFirewall, kStepSessionDns, kStepIpv6 };
+}
+
 Helper_win::Helper_win(std::unique_ptr<IHelperBackend> backend, spdlog::logger *logger) : HelperBase(std::move(backend), logger)
 {
 }
@@ -30,8 +35,14 @@ void Helper_win::setSplitTunnelingSettings(bool isActive, bool isExclude, bool i
                                            const QStringList &files, const QStringList &ips,
                                            const QStringList &hosts)
 {
-    sendCommand(HelperCommand::setSplitTunnelingSettings, isActive, isExclude, isAllowLanTraffic,
-                toStdVector(files), toStdVector(ips), toStdVector(hosts));
+    const std::string pars = serializeCommandPars(isActive, isExclude, isAllowLanTraffic, toStdVector(files),
+                                                  toStdVector(ips), toStdVector(hosts));
+    recordSent(kStepSplitTunnel, HelperCommand::setSplitTunnelingSettings, pars);
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        wanted_.isSplitTunnelEnabled = isActive;
+    }
+    sendSerialized(HelperCommand::setSplitTunnelingSettings, pars);
 }
 
 bool Helper_win::sendConnectStatus(bool isConnected, bool isTerminateSocket, bool isKeepLocalSocket, const AdapterGatewayInfo &defaultAdapter, const AdapterGatewayInfo &vpnAdapter,
@@ -75,11 +86,26 @@ bool Helper_win::sendConnectStatus(bool isConnected, bool isTerminateSocket, boo
     }
 
     fillAdapterInfo(defaultAdapter, defaultAdapterInfo);
-    auto result = sendCommand(HelperCommand::sendConnectStatus, isConnected, isTerminateSocket, isKeepLocalSocket, cmdProtocol, defaultAdapterInfo, vpnAdapterInfo,
-                              types::IpAddress(connectedIp.toStdString()), vpnAdapter.remoteIp(),
-                              isConnected || isVpnSessionActive);
+    const std::string pars = serializeCommandPars(isConnected, isTerminateSocket, isKeepLocalSocket, cmdProtocol,
+                                                  defaultAdapterInfo, vpnAdapterInfo,
+                                                  types::IpAddress(connectedIp.toStdString()), vpnAdapter.remoteIp(),
+                                                  isConnected || isVpnSessionActive);
+    // Restored without closing the TCP connections: that happens on connecting only, and a restore
+    // would otherwise drop every connection open since (RDP included).
+    recordSent(kStepConnectStatus, HelperCommand::sendConnectStatus,
+               serializeCommandPars(isConnected, false, isKeepLocalSocket, cmdProtocol, defaultAdapterInfo, vpnAdapterInfo,
+                                    types::IpAddress(connectedIp.toStdString()), vpnAdapter.remoteIp(),
+                                    isConnected || isVpnSessionActive));
+    auto result = sendSerialized(HelperCommand::sendConnectStatus, pars);
 
     bool success = false;
+    parseConnectStatusAnswer(result, success);
+    return success;
+}
+
+void Helper_win::parseConnectStatusAnswer(const std::string &result, bool &success)
+{
+    success = false;
     bool isEnabled = false;
     bool isExclude = false;
     std::vector<std::wstring> apps;
@@ -102,7 +128,6 @@ bool Helper_win::sendConnectStatus(bool isConnected, bool isTerminateSocket, boo
     for (const auto &host : hosts) {
         lastAppliedSplitTunnel_.hosts << QString::fromStdWString(host);
     }
-    return success;
 }
 
 void Helper_win::changeMtu(const QString &adapter, int mtu)
@@ -216,7 +241,14 @@ bool Helper_win::getWireGuardStatus(types::WireGuardStatus *status)
 
 bool Helper_win::firewallOn(const QString &connectingIp, const QStringList &ips, const QStringList &windscribeOnlyIps, bool bAllowLanTraffic, bool bIsCustomConfig)
 {
-    auto result = sendCommand(HelperCommand::firewallOn, connectingIp.toStdWString(), toStdVector(ips), toStdVector(windscribeOnlyIps), bAllowLanTraffic, bIsCustomConfig);
+    const std::string pars = serializeCommandPars(connectingIp.toStdWString(), toStdVector(ips),
+                                                  toStdVector(windscribeOnlyIps), bAllowLanTraffic, bIsCustomConfig);
+    recordSent(kStepFirewall, HelperCommand::firewallOn, pars);
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        wanted_.isFirewallOn = true;
+    }
+    auto result = sendSerialized(HelperCommand::firewallOn, pars);
     bool isComplete = false;
     deserializeAnswer(result, isComplete);
     return isComplete;
@@ -224,7 +256,13 @@ bool Helper_win::firewallOn(const QString &connectingIp, const QStringList &ips,
 
 void Helper_win::firewallOff()
 {
-    auto result = sendCommand(HelperCommand::firewallOff);
+    const std::string pars = serializeCommandPars();
+    recordSent(kStepFirewall, HelperCommand::firewallOff, pars);
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        wanted_.isFirewallOn = false;
+    }
+    auto result = sendSerialized(HelperCommand::firewallOff, pars);
     bool isOff = true;
     deserializeAnswer(result, isOff);
     if (!isOff) {
@@ -331,7 +369,13 @@ bool Helper_win::enableRAS()
 
 bool Helper_win::setIPv6EnabledInFirewall(bool b, bool bAllowLanTraffic, bool bIsCustomConfig)
 {
-    auto result = sendCommand(HelperCommand::setIPv6EnabledInFirewall, b, bAllowLanTraffic, bIsCustomConfig);
+    const std::string pars = serializeCommandPars(b, bAllowLanTraffic, bIsCustomConfig);
+    recordSent(kStepIpv6, HelperCommand::setIPv6EnabledInFirewall, pars);
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        wanted_.isIpv6Blocked = !b;
+    }
+    auto result = sendSerialized(HelperCommand::setIPv6EnabledInFirewall, pars);
     bool isDone = false;  // no answer: not confirmed
     deserializeAnswer(result, isDone);
     if (!isDone) {
@@ -343,7 +387,9 @@ bool Helper_win::setIPv6EnabledInFirewall(bool b, bool bAllowLanTraffic, bool bI
 
 bool Helper_win::setFirewallOnBoot(bool b)
 {
-    auto result = sendCommand(HelperCommand::setFirewallOnBoot, b);
+    const std::string pars = serializeCommandPars(b);
+    recordSent(kStepAlwaysOn, HelperCommand::setFirewallOnBoot, pars);
+    auto result = sendSerialized(HelperCommand::setFirewallOnBoot, pars);
     bool isSaved = false;
     deserializeAnswer(result, isSaved);
     return isSaved;
@@ -404,18 +450,32 @@ bool Helper_win::deleteWhitelistPorts()
 
 DnsLeakFilterResult Helper_win::enableDnsLeaksProtection(bool permitWindscribeApps, DnsLeakFilterOwner owner)
 {
-    auto result = sendCommand(HelperCommand::enableDnsLeaksProtection, toStdVector(customDnsIp_), permitWindscribeApps,
-                              static_cast<int>(owner));
+    const std::string pars = serializeCommandPars(toStdVector(customDnsIp_), permitWindscribeApps, static_cast<int>(owner));
+    auto result = sendSerialized(HelperCommand::enableDnsLeaksProtection, pars);
     int answer = static_cast<int>(DnsLeakFilterResult::kFailed);
     deserializeAnswer(result, answer);
+    if (static_cast<DnsLeakFilterResult>(answer) != DnsLeakFilterResult::kIgnored) {
+        // Not another owner's: this is what the session DNS filter should be.
+        recordSent(kStepSessionDns, HelperCommand::enableDnsLeaksProtection, pars);
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        wanted_.isSessionDnsOn = true;
+        wanted_.sessionDnsOwner = static_cast<int>(owner);
+    }
     return static_cast<DnsLeakFilterResult>(answer);
 }
 
 DnsLeakFilterResult Helper_win::disableDnsLeaksProtection(DnsLeakFilterOwner owner, bool keepRules)
 {
-    auto result = sendCommand(HelperCommand::disableDnsLeaksProtection, static_cast<int>(owner), keepRules);
+    const std::string pars = serializeCommandPars(static_cast<int>(owner), keepRules);
+    auto result = sendSerialized(HelperCommand::disableDnsLeaksProtection, pars);
     int answer = static_cast<int>(DnsLeakFilterResult::kFailed);
     deserializeAnswer(result, answer);
+    if (static_cast<DnsLeakFilterResult>(answer) != DnsLeakFilterResult::kIgnored) {
+        // A hand-over (keepRules) leaves the rules for the next owner's enable: nothing to restore.
+        recordSent(kStepSessionDns, HelperCommand::disableDnsLeaksProtection, pars);
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        wanted_.isSessionDnsOn = false;
+    }
     return static_cast<DnsLeakFilterResult>(answer);
 }
 
@@ -516,4 +576,98 @@ QString Helper_win::installerStageAndVerify(const QString &srcPath)
 void Helper_win::installerCleanupStaged()
 {
     sendCommand(HelperCommand::installerCleanupStaged);
+}
+
+void Helper_win::recordSent(int step, HelperCommand cmdId, const std::string &pars)
+{
+    std::lock_guard<std::mutex> lock(sentStateMutex_);
+    sentState_[step] = {cmdId, pars};
+}
+
+bool Helper_win::getHelperInstanceId(std::string &id, bool &isKeepingForClient)
+{
+    auto result = sendCommand(HelperCommand::getHelperInstanceId);
+    id.clear();
+    isKeepingForClient = false;
+    deserializeAnswer(result, id, isKeepingForClient);
+    return !id.empty();
+}
+
+namespace {
+template <typename Deserialize>
+bool readReport(const std::string &data, ProtectionReport &r, Deserialize deserialize)
+{
+    r = ProtectionReport();
+    if (data.empty()) {
+        return false;
+    }
+    deserialize(data, r.instanceId, r.isKeepingForClient, r.firewall, r.areSplitTunnelPermitsInSync,
+                r.isFirewallWorkPending, r.isDnsBaselineInPlace, r.isSessionDnsOn, r.isSessionDnsComplete,
+                r.sessionDnsOwner, r.isIpv6BlockInstalled, r.isIpv6Pending, r.isSplitTunnelEnabled,
+                r.areSplitTunnelAppsResolved, r.areSplitTunnelRoutesApplied);
+    return !r.instanceId.empty();
+}
+} // namespace
+
+bool Helper_win::getProtectionReport(ProtectionReport &report)
+{
+    const auto result = sendCommand(HelperCommand::getProtectionReport);
+    return readReport(result, report, [this](const std::string &d, auto &...args) { deserializeAnswer(d, args...); });
+}
+
+protection_report::Wanted Helper_win::wantedProtection()
+{
+    std::lock_guard<std::mutex> lock(sentStateMutex_);
+    return wanted_;
+}
+
+std::string Helper_win::knownInstanceId()
+{
+    std::lock_guard<std::mutex> lock(sentStateMutex_);
+    return knownInstanceId_;
+}
+
+void Helper_win::setKnownInstanceId(const std::string &id)
+{
+    std::lock_guard<std::mutex> lock(sentStateMutex_);
+    knownInstanceId_ = id;
+}
+
+bool Helper_win::restoreClientState(const std::string &instanceId, ProtectionReport &report, bool &hasReport)
+{
+    std::vector<int> commandIds;
+    std::vector<std::string> commandPars;
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        // No firewall command sent in this session: the firewall controller's state is its initial
+        // "off" (it sends nothing while that is what it wants), so that is what is restored. Without
+        // it the helper would keep refusing this client's commands.
+        const auto firewall = sentState_.count(kStepFirewall) != 0
+            ? sentState_.at(kStepFirewall)
+            : std::make_pair(HelperCommand::firewallOff, serializeCommandPars());
+        std::map<int, std::pair<HelperCommand, std::string>> steps = sentState_;
+        steps[kStepFirewall] = firewall;
+        for (const auto &step : steps) {  // ordered by step
+            commandIds.push_back(static_cast<int>(step.second.first));
+            commandPars.push_back(step.second.second);
+        }
+    }
+    const auto result = sendCommand(HelperCommand::restoreClientState, instanceId, commandIds, commandPars);
+    hasReport = false;
+    if (result.empty()) {
+        return false;
+    }
+    bool isRestored = false;
+    std::vector<std::string> answers;
+    std::string reportData;
+    deserializeAnswer(result, isRestored, answers, reportData);
+    // The connect status answer carries what split tunneling applies (lastAppliedSplitTunnel()).
+    for (size_t i = 0; i < answers.size() && i < commandIds.size(); ++i) {
+        if (commandIds[i] == static_cast<int>(HelperCommand::sendConnectStatus) && !answers[i].empty()) {
+            bool success = false;
+            parseConnectStatusAnswer(answers[i], success);
+        }
+    }
+    hasReport = readReport(reportData, report, [this](const std::string &d, auto &...args) { deserializeAnswer(d, args...); });
+    return isRestored;
 }

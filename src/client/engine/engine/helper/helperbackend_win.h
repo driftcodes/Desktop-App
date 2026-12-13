@@ -4,6 +4,11 @@
 #include "utils/servicecontrolmanager.h"
 #include "utils/win32handle.h"
 #include <QMutex>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 // Windows implementation of IHelperBackend, thread safe
 class HelperBackend_win : public IHelperBackend
@@ -19,6 +24,12 @@ public:
 
     std::string sendCmd(int cmdId, const std::string &data) override;
 
+    // How long a command may block on the pipe before the watchdog cancels its I/O (the helper hung,
+    // or holds a lock): the call then fails like a broken pipe, the handle is discarded and the next
+    // command connects anew. A cancel is not taken for the end of the call: the watchdog repeats it
+    // until the call has returned.
+    static std::chrono::milliseconds commandTimeout(int cmdId);
+
 protected:
     void run() override;
 
@@ -30,8 +41,26 @@ private:
     mutable QMutex mutex_;
 
 
+    // Set when a connection breaks; the next one made is to a restarted helper.
+    bool hadConnection_ = false;
+    bool isConnectionBroken_ = false;
+
+    // The command in flight, for the watchdog.
+    std::mutex watchdogMutex_;
+    std::condition_variable watchdogCondition_;
+    HANDLE callThread_ = nullptr;
+    std::chrono::steady_clock::time_point callDeadline_;
+    bool isCallActive_ = false;
+    bool isWatchdogStopping_ = false;
+    std::thread watchdog_;
+
     void initVariables();
     bool readAllFromPipe(HANDLE hPipe, char *buf, DWORD len);
     bool writeAllToPipe(HANDLE hPipe, const char *buf, DWORD len);
-    bool connectToHelper();
+    // reconnected: set when this made a new connection after a broken one.
+    bool connectToHelper(bool *reconnected = nullptr);
+    std::string sendCmdLocked(int cmdId, const std::string &data, bool &isLost, bool &isReconnected);
+    void watchdogLoop();
+    void beginCall(int cmdId);
+    void endCall();
 };

@@ -595,7 +595,12 @@ void Engine::init()
     connect(this, &Engine::initCleanup, this, &Engine::cleanupImpl);
 
     helper_ = CrossPlatformObjectFactory::createHelper(this);
-    connect(helper_->backend(), &IHelperBackend::lostConnectionToHelper, this, &Engine::onLostConnectionToHelper);
+    // Queued: the backend emits them from inside a command, and a handler that talks to the helper
+    // again must not run inside that call.
+    connect(helper_->backend(), &IHelperBackend::lostConnectionToHelper, this, &Engine::onLostConnectionToHelper,
+            Qt::QueuedConnection);
+    connect(helper_->backend(), &IHelperBackend::helperReconnected, this, &Engine::onHelperReconnected,
+            Qt::QueuedConnection);
 
 #if defined(Q_OS_MACOS) && !defined(WINDSCRIBE_DEV_MODE)
     // Before startInstallHelper(): blessing the helper prompts for admin credentials, and a new helper
@@ -857,8 +862,142 @@ void Engine::initPart2()
 
 void Engine::onLostConnectionToHelper()
 {
+#ifdef Q_OS_WIN
+    // A service restart (or a stop and start, an upgrade's helper step) also breaks the pipe: keep
+    // trying to reach it for a while, then restore this client's state into the new instance. Only a
+    // helper that stays unreachable is a lost service (the app exits, as before).
+    if (isCleanup_) {
+        emit lostConnectionToHelper();
+        return;
+    }
+    if (isRecoveringHelperConnection_) {
+        return;
+    }
+    qCWarning(LOG_BASIC) << "Lost connection to the helper; trying to reach it again";
+    isRecoveringHelperConnection_ = true;
+    lostHelperConnectionTimer_.start();
+    QTimer::singleShot(2000, this, &Engine::probeLostHelper);
+#else
     emit lostConnectionToHelper();
+#endif
 }
+
+void Engine::onHelperReconnected()
+{
+#ifdef Q_OS_WIN
+    qCInfo(LOG_BASIC) << "Reconnected to the helper; checking its state";
+    QTimer::singleShot(0, this, &Engine::checkHelperProtection);
+#endif
+}
+
+#ifdef Q_OS_WIN
+void Engine::probeLostHelper()
+{
+    if (!isRecoveringHelperConnection_ || isCleanup_) {
+        isRecoveringHelperConnection_ = false;
+        return;
+    }
+    std::string id;
+    bool isKeeping = false;
+    if (helper_->getHelperInstanceId(id, isKeeping)) {
+        qCInfo(LOG_BASIC) << "The helper answers again after" << lostHelperConnectionTimer_.elapsed() << "ms";
+        isRecoveringHelperConnection_ = false;
+        checkHelperProtection();
+        return;
+    }
+    if (protection_report::shouldGiveUpOnHelper(lostHelperConnectionTimer_.elapsed())) {
+        qCCritical(LOG_BASIC) << "The helper could not be reached for" << lostHelperConnectionTimer_.elapsed() << "ms";
+        isRecoveringHelperConnection_ = false;
+        emit lostConnectionToHelper();
+        return;
+    }
+    QTimer::singleShot(2000, this, &Engine::probeLostHelper);
+}
+
+void Engine::startProtectionCheck()
+{
+    if (protectionCheckTimer_ != nullptr) {
+        return;
+    }
+    protectionCheckTimer_ = new QTimer(this);
+    protectionCheckTimer_->setInterval(5000);
+    connect(protectionCheckTimer_, &QTimer::timeout, this, &Engine::checkHelperProtection);
+    protectionCheckTimer_->start();
+}
+
+void Engine::checkHelperProtection()
+{
+    if (isCleanup_ || !bInitialized_ || isRestoreScheduled_ || isRecoveringHelperConnection_) {
+        return;
+    }
+    ProtectionReport report;
+    const bool hasReport = helper_->getProtectionReport(report);
+    if (hasReport && helper_->knownInstanceId().empty() && !report.isKeepingForClient) {
+        // First contact: the instance this client's state goes to.
+        helper_->setKnownInstanceId(report.instanceId);
+    }
+    // Initialized (checked above): this client's state can be restored.
+    const auto decision = protectionHealth_.onReport(helper_->knownInstanceId(), hasReport, report,
+                                                     helper_->wantedProtection(), true);
+    if (decision == protection_report::HealthCheck::Decision::kConfirmed) {
+        if (isProtectionNotConfirmed_) {
+            qCInfo(LOG_BASIC) << "The helper's protection is confirmed again";
+            isProtectionNotConfirmed_ = false;
+            emit helperProtectionNotConfirmed(false);
+        }
+    } else if (decision == protection_report::HealthCheck::Decision::kRestore) {
+        qCWarning(LOG_BASIC) << "The helper (instance" << QString::fromStdString(report.instanceId) << ", keeping"
+                             << report.isKeepingForClient << ") does not have this client's protection; restoring it";
+        scheduleRestore(report.instanceId, protectionHealth_.restoreDelayMs());
+    }
+}
+
+void Engine::scheduleRestore(const std::string &instanceId, int delayMs)
+{
+    isRestoreScheduled_ = true;
+    QTimer::singleShot(delayMs, this, [this, instanceId]() { restoreHelperState(instanceId); });
+}
+
+void Engine::restoreHelperState(const std::string &instanceId)
+{
+    isRestoreScheduled_ = false;
+    if (isCleanup_) {
+        return;
+    }
+    // The instance may have changed again since: the restore is refused then, and counted as a
+    // failed round; the next check restores into the new one.
+    ProtectionReport report;
+    bool hasReport = false;
+    const bool isRestored = helper_->restoreClientState(instanceId, report, hasReport);
+    const int nextDelayMs = protectionHealth_.onRestoreResult(instanceId, isRestored);
+    if (isRestored) {
+        helper_->setKnownInstanceId(instanceId);
+        qCInfo(LOG_BASIC) << "This client's state is restored into helper instance" << QString::fromStdString(instanceId);
+        const auto verdict = protection_report::classify(hasReport, report, helper_->wantedProtection());
+        if (verdict != protection_report::Verdict::kHealthy) {
+            // Committed, but something is still being applied (routes, an app's permits): the next
+            // checks confirm it, or restore again.
+            qCWarning(LOG_BASIC) << "Restored; not every protection is confirmed yet (verdict" << static_cast<int>(verdict) << ")";
+        } else if (isProtectionNotConfirmed_) {
+            isProtectionNotConfirmed_ = false;
+            emit helperProtectionNotConfirmed(false);
+        }
+        return;
+    }
+    if (nextDelayMs >= 0) {
+        qCWarning(LOG_BASIC) << "Restoring this client's state into the helper failed; retrying in" << nextDelayMs << "ms";
+        scheduleRestore(instanceId, nextDelayMs);
+        return;
+    }
+    // The rules the helper keeps stay in force (a restore that fails changes nothing); what this
+    // client asked for is not confirmed.
+    qCCritical(LOG_BASIC) << "This client's state could not be restored into the helper; protection not confirmed";
+    if (!isProtectionNotConfirmed_) {
+        isProtectionNotConfirmed_ = true;
+        emit helperProtectionNotConfirmed(true);
+    }
+}
+#endif
 
 void Engine::onInitializeHelper(INIT_HELPER_RET ret)
 {
@@ -902,6 +1041,7 @@ void Engine::onInitializeHelper(INIT_HELPER_RET ret)
         helper_->setSplitTunnelingSettings(false, false, false, QStringList(), QStringList(), QStringList());
 
     #ifdef Q_OS_WIN
+        startProtectionCheck();
         // check BFE service status
         if (!BFEService::isRunning(helper_))
         {
@@ -942,6 +1082,11 @@ void Engine::cleanupImpl(bool isUpdating)
     qCDebug(LOG_BASIC) << "Cleanup started";
 
     isCleanup_ = true;
+#ifdef Q_OS_WIN
+    if (protectionCheckTimer_ != nullptr) {
+        protectionCheckTimer_->stop();
+    }
+#endif
     // Before WSNet::cleanup() joins wsnet's thread: a whitelist callback waiting for the engine thread
     // (busy here) must return first.
     hostIpsHandOff_.shutdown();

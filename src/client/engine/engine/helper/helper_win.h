@@ -3,8 +3,12 @@
 #include <Windows.h>
 #include <ws2def.h>
 
+#include <map>
+#include <mutex>
+
 #include "helper_base.h"
 #include "../firewall/firewallpolicy.h"
+#include "../../../../helper/common/protection_report.h"
 #include "types/protocol.h"
 
 class AdapterGatewayInfo;
@@ -126,7 +130,32 @@ public:
     QString installerStageAndVerify(const QString &srcPath);
     void installerCleanupStaged();
 
+    // After a helper restart (see ProtectionReport): the new instance's id, and whether it keeps
+    // the rules from before for this client to restore. false: no answer.
+    bool getHelperInstanceId(std::string &id, bool &isKeepingForClient);
+    // false: no answer (not confirmed either way).
+    bool getProtectionReport(ProtectionReport &report);
+    // What this client asked for last, as the report's terms.
+    protection_report::Wanted wantedProtection();
+    // Sends again, as one restoreClientState for instance instanceId, the last state this client
+    // sent of each restorable command (the Always On setting, the connect status, the split
+    // tunneling settings, the firewall, the session DNS filter, the IPv6 block), in the order the
+    // helper requires. true once the helper confirmed the firewall restored completely; report
+    // receives its state afterwards (hasReport whether it came).
+    bool restoreClientState(const std::string &instanceId, ProtectionReport &report, bool &hasReport);
+    // The helper instance this client's state is known to be in (empty: not known yet).
+    std::string knownInstanceId();
+    void setKnownInstanceId(const std::string &id);
+
 private:
+    // The last parameters sent of each restorable command (by its restore step), and what they mean.
+    std::mutex sentStateMutex_;
+    std::map<int, std::pair<HelperCommand, std::string>> sentState_;
+    protection_report::Wanted wanted_;
+    std::string knownInstanceId_;
+    void recordSent(int step, HelperCommand cmdId, const std::string &pars);
+    void parseConnectStatusAnswer(const std::string &result, bool &success);
+
     firewall_policy::SplitTunnelState lastAppliedSplitTunnel_;
     QStringList customDnsIp_;
 };

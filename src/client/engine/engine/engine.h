@@ -7,6 +7,7 @@
 
 #include <QElapsedTimer>
 #include <QObject>
+#include <QTimer>
 #include <QSet>
 #include <QWaitCondition>
 #include "firewall/firewallexceptions.h"
@@ -188,6 +189,9 @@ signals:
     void firewallStateChanged(bool isEnabled);
     void testTunnelResult(bool bSuccess);
     void lostConnectionToHelper();
+    // Windows: after a helper restart, whether the protection this client asked for could not be
+    // confirmed restored (true: the restore rounds are over; false: confirmed again).
+    void helperProtectionNotConfirmed(bool isNotConfirmed);
     void proxySharingStateChanged(bool bEnabled, PROXY_SHARING_TYPE proxySharingType, const QString &address, int usersCount);
     void wifiSharingStateChanged(bool bEnabled, const QString &ssid, int usersCount);
     void wifiSharingFailed(WIFI_SHARING_ERROR error);
@@ -231,6 +235,7 @@ signals:
 
 private slots:
     void onLostConnectionToHelper();
+    void onHelperReconnected();
     void onInitializeHelper(INIT_HELPER_RET ret);
 
     void cleanupImpl(bool isUpdating);
@@ -384,6 +389,20 @@ private:
     ConnectError pendingDisconnectError_ = ConnectError::kNoError;
 
 #ifdef Q_OS_WIN
+    // A helper restart (see ProtectionReport): the periodic check of what the helper has in place,
+    // the restore of this client's state into a new instance, and the grace period for a lost pipe.
+    QTimer *protectionCheckTimer_ = nullptr;
+    protection_report::HealthCheck protectionHealth_;
+    bool isRestoreScheduled_ = false;
+    bool isProtectionNotConfirmed_ = false;
+    bool isRecoveringHelperConnection_ = false;
+    QElapsedTimer lostHelperConnectionTimer_;
+    void startProtectionCheck();
+    void checkHelperProtection();
+    void scheduleRestore(const std::string &instanceId, int delayMs);
+    void restoreHelperState(const std::string &instanceId);
+    void probeLostHelper();
+
     void enableDohSettings();
     void sendVpnSessionStatusToHelper(const AdapterGatewayInfo &defaultAdapter);
     // With a proxy set, the DNS leak filter (port 53 to the physical adapters' DNS servers) stays on

@@ -144,6 +144,7 @@ MainWindow::MainWindow() :
     connect(backend_, &Backend::sessionDeleted, this, &MainWindow::onBackendSessionDeleted);
     connect(backend_, &Backend::testTunnelResult, this, &MainWindow::onBackendTestTunnelResult);
     connect(backend_, &Backend::lostConnectionToHelper, this, &MainWindow::onBackendLostConnectionToHelper);
+    connect(backend_, &Backend::helperProtectionNotConfirmed, this, &MainWindow::onBackendHelperProtectionNotConfirmed);
     connect(backend_, &Backend::highCpuUsage, this, &MainWindow::onBackendHighCpuUsage);
     connect(backend_, &Backend::userWarning, this, &MainWindow::onBackendUserWarning);
     connect(backend_, &Backend::internetConnectivityChanged, this, &MainWindow::onBackendInternetConnectivityChanged);
@@ -2618,6 +2619,20 @@ void MainWindow::onBackendTestTunnelResult(bool success)
     }
 
     mainWindowController_->getConnectWindow()->setTestTunnelResult(success);
+}
+
+void MainWindow::onBackendHelperProtectionNotConfirmed(bool isNotConfirmed)
+{
+    if (!isNotConfirmed) {
+        return;
+    }
+    qCWarning(LOG_BASIC) << "The protection could not be confirmed after the service restarted";
+    GeneralMessageController::instance().showMessage(
+        "WARNING_YELLOW",
+        tr("Protection Not Confirmed"),
+        tr("The Windscribe service restarted and your firewall and connection settings could not be confirmed. "
+           "The firewall rules already in place stay active. Reconnect, or turn the firewall off and on again."),
+        GeneralMessageController::tr(GeneralMessageController::kOk));
 }
 
 void MainWindow::onBackendLostConnectionToHelper()

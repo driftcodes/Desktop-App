@@ -217,6 +217,7 @@ private slots:
     void onBackendSessionDeleted();
     void onBackendTestTunnelResult(bool success);
     void onBackendLostConnectionToHelper();
+    void onBackendHelperProtectionNotConfirmed(bool isNotConfirmed);
     void onBackendHighCpuUsage(const QStringList &processesList);
     void onBackendUserWarning(USER_WARNING_TYPE userWarningType);
     void onBackendInternetConnectivityChanged(bool connectivity);

@@ -21,4 +21,7 @@ public:
 
 signals:
     void lostConnectionToHelper();
+    // Windows: the pipe to the helper broke and a new connection was made (the helper restarted).
+    // Its state may be another instance's: the engine checks it and restores its own. Queued.
+    void helperReconnected();
 };

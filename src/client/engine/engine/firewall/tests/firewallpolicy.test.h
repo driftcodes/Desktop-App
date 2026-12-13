@@ -47,4 +47,5 @@ private slots:
     void testSocksProxyExceptions();
     // Phase 2.1
     void testCliDisconnectIgnoresLoginState();
+    void testHelperRestartIsRestoredOnClient();
 };
