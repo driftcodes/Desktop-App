@@ -761,35 +761,47 @@ namespace {
 // Records when curl creates each socket. wsnet's socket-whitelist callback gets the set of open
 // sockets right after a socket is created (before connect()) and again after one is closed; a new
 // member of the set is a creation.
-struct SocketLog {
-    std::mutex mutex;
-    std::set<int> open;
-    std::vector<std::chrono::steady_clock::time_point> created;
-    std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback>> callback()
+//
+// curl's worker calls the callback on its own thread, and the harness (so the worker, and the callback
+// installed on it) outlives the test: sockets still close after the test body has returned (a held
+// connection closed by a FakeServer going out of scope, an early ASSERT exit, a cancellation's late
+// close notification). The state is therefore shared with the callback, never owned by the stack.
+class SocketLog {
+public:
+    std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback>> callback() const
     {
+        auto state = state_;
         return std::make_shared<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback>>(
-            [this](const std::set<int> &sockets) {
-                std::lock_guard<std::mutex> lock(mutex);
+            [state](const std::set<int> &sockets) {
+                std::lock_guard<std::mutex> lock(state->mutex);
                 for (int s : sockets) {
-                    if (!open.count(s))
-                        created.push_back(std::chrono::steady_clock::now());
+                    if (!state->open.count(s))
+                        state->created.push_back(std::chrono::steady_clock::now());
                 }
-                open = sockets;
+                state->open = sockets;
             });
     }
-    size_t count()
+    size_t count() const
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        return created.size();
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->created.size();
     }
-    size_t createdAfter(std::chrono::steady_clock::time_point t)
+    size_t createdAfter(std::chrono::steady_clock::time_point t) const
     {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<std::mutex> lock(state_->mutex);
         size_t n = 0;
-        for (auto c : created)
+        for (auto c : state_->created)
             n += c > t ? 1 : 0;
         return n;
     }
+
+private:
+    struct State {
+        std::mutex mutex;
+        std::set<int> open;
+        std::vector<std::chrono::steady_clock::time_point> created;
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 // One-shot rendezvous between the curl worker (in a test hook) and the test thread.
@@ -911,12 +923,16 @@ TEST_F(ProxiedRequests, DirectRequestFinishedJustBeforeTheProxyKeepsItsResult)
     FakeServer direct(FakeServer::Kind::kDirect);   // accepts and closes: curl fails at once
     FakeServer proxy(FakeServer::Kind::kHttpProxy);
     Harness &h = Harness::create();
-    int completions = 0;
-    std::shared_ptr<WSNetRequestError> error;
+    // Shared with the callback, not on the stack: the harness and its event loop outlive the test body.
+    struct Completions {
+        int count = 0;
+        std::shared_ptr<WSNetRequestError> error;
+    };
+    auto done = std::make_shared<Completions>();
     auto callbacks = std::make_shared<HttpNetworkManagerCallbacks>(
-        [&](std::uint64_t, std::uint32_t, std::shared_ptr<WSNetRequestError> e, const std::string &) {
-            ++completions;
-            error = e;
+        [done](std::uint64_t, std::uint32_t, std::shared_ptr<WSNetRequestError> e, const std::string &) {
+            ++done->count;
+            done->error = e;
         },
         nullptr, nullptr);
     // a pinned IP is handed to curl inside executeRequest(), so the event loop never has to run before
@@ -928,11 +944,11 @@ TEST_F(ProxiedRequests, DirectRequestFinishedJustBeforeTheProxyKeepsItsResult)
     ASSERT_EQ(direct.records().size(), 1u);
 
     h.impl().setProxySettings(proxy.url("http"), "", "");
-    EXPECT_EQ(completions, 0);
+    EXPECT_EQ(done->count, 0);
     h.pumpWithoutDns(300ms);
-    EXPECT_EQ(completions, 1);
-    ASSERT_TRUE(error);
-    EXPECT_NE(error->toString(), RequestError::createProxyChanged()->toString());
+    EXPECT_EQ(done->count, 1);
+    ASSERT_TRUE(done->error);
+    EXPECT_NE(done->error->toString(), RequestError::createProxyChanged()->toString());
     EXPECT_TRUE(proxy.records().empty());
 }
 

@@ -1,24 +1,32 @@
-// Tests for shutdownawarewait.h (standard library only). Every wait in these tests is bounded, so a
-// regression shows up as a failure, not as a hung test run.
+// Tests for shutdownawarewait.h (standard library only). Every wait is bounded: a step that does not
+// finish in time is reported and the process exits at once (std::_Exit), so a regression shows up as a
+// failure, never as a hung run, and no thread is left running against objects that have gone away.
+// A watchdog bounds the whole run as well, and CTest has a timeout as the last backstop.
 //
 // The deadlock it prevents (Engine, before the fix): wsnet's event-loop thread, inside the whitelist
 // callback, queued work to the engine thread and waited for it with no timeout; the engine thread was
 // in cleanupImpl(), joining that event-loop thread (WSNet::cleanup -> ~WSNet_impl -> thread_.join), so
-// the queued work never ran. modelOwnerThread() below reproduces that order: the owner starts its
-// shutdown before it would run the queued work, and then joins the foreign thread.
+// the queued work never ran. testCleanupJoinWhileCallbackWaits() reproduces that order.
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
-#include <future>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 #include "engine/shutdownawarewait.h"
 
 namespace {
+
+using namespace std::chrono_literals;
+
+constexpr auto kStepTimeout = 2000ms;
+constexpr auto kWholeRunTimeout = std::chrono::seconds(30);
 
 int g_failures = 0;
 
@@ -32,26 +40,73 @@ void check(bool ok, const char *expr, int line)
 
 #define VERIFY(expr) check(!!(expr), #expr, __LINE__)
 
-using namespace std::chrono_literals;
-
-// Runs fn on a thread and reports whether it returned within the timeout. A thread that did not
-// return is detached (the test has already failed; the process exits at the end).
-bool returnsWithin(std::chrono::milliseconds timeout, std::function<void()> fn)
+[[noreturn]] void abortRun(const char *what, int line)
 {
-    auto done = std::make_shared<std::promise<void>>();
-    std::future<void> f = done->get_future();
-    std::thread t([fn, done] {
-        fn();
-        done->set_value();
-    });
-    const bool ok = f.wait_for(timeout) == std::future_status::ready;
-    if (ok) {
-        t.join();
-    } else {
-        t.detach();
-    }
-    return ok;
+    std::printf("FAILED line %d: %s did not finish within its time limit\n", line, what);
+    std::fflush(stdout);
+    std::_Exit(EXIT_FAILURE);   // ends every thread with the process: none outlives the objects it uses
 }
+
+// A one-shot flag another thread sets; waiting on it is bounded.
+class Signal
+{
+public:
+    void set()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            isSet_ = true;
+        }
+        cv_.notify_all();
+    }
+    bool waitFor(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, timeout, [this] { return isSet_; });
+    }
+    bool isSet()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return isSet_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool isSet_ = false;
+};
+
+// A thread whose join is bounded: the body signals when it returns; if it has not within the timeout,
+// the run is aborted (abortRun) instead of joining forever or detaching.
+class BoundedThread
+{
+public:
+    explicit BoundedThread(std::function<void()> body)
+        : thread_([this, body] {
+              body();
+              finished_.set();
+          })
+    {
+    }
+    ~BoundedThread()
+    {
+        if (thread_.joinable()) {
+            joinWithin(kStepTimeout, __LINE__);
+        }
+    }
+    void joinWithin(std::chrono::milliseconds timeout, int line)
+    {
+        if (!finished_.waitFor(timeout)) {
+            abortRun("a thread", line);
+        }
+        thread_.join();
+    }
+    bool hasFinished() { return finished_.isSet(); }
+
+private:
+    Signal finished_;
+    std::thread thread_;
+};
 
 void testFinishReleasesTheWaiter()
 {
@@ -59,10 +114,10 @@ void testFinishReleasesTheWaiter()
     auto ticket = gate.begin();
     VERIFY(ticket != nullptr);
     std::atomic<bool> result{false};
-    std::thread waiter([&] { result = gate.wait(ticket); });
+    BoundedThread waiter([&] { result = gate.wait(ticket); });
     std::this_thread::sleep_for(50ms);
     gate.finish(ticket);
-    waiter.join();
+    waiter.joinWithin(kStepTimeout, __LINE__);
     VERIFY(result);   // the work finished
 }
 
@@ -71,7 +126,10 @@ void testFinishBeforeWaitDoesNotBlock()
     ShutdownAwareWait gate;
     auto ticket = gate.begin();
     gate.finish(ticket);   // the owner was quicker than the foreign thread
-    VERIFY(returnsWithin(1000ms, [&] { VERIFY(gate.wait(ticket)); }));
+    std::atomic<bool> result{false};
+    BoundedThread waiter([&] { result = gate.wait(ticket); });
+    waiter.joinWithin(kStepTimeout, __LINE__);
+    VERIFY(result);
 }
 
 void testShutdownReleasesAWaiter()
@@ -79,10 +137,10 @@ void testShutdownReleasesAWaiter()
     ShutdownAwareWait gate;
     auto ticket = gate.begin();
     std::atomic<bool> result{true};
-    std::thread waiter([&] { result = gate.wait(ticket); });
+    BoundedThread waiter([&] { result = gate.wait(ticket); });
     std::this_thread::sleep_for(50ms);
     gate.shutdown();
-    VERIFY(returnsWithin(1000ms, [&] { waiter.join(); }));
+    waiter.joinWithin(kStepTimeout, __LINE__);
     VERIFY(!result);   // released, not finished
 }
 
@@ -100,7 +158,10 @@ void testTicketTakenThenShutdownBeforeWait()
     ShutdownAwareWait gate;
     auto ticket = gate.begin();
     gate.shutdown();
-    VERIFY(returnsWithin(1000ms, [&] { VERIFY(!gate.wait(ticket)); }));
+    std::atomic<bool> result{true};
+    BoundedThread waiter([&] { result = gate.wait(ticket); });
+    waiter.joinWithin(kStepTimeout, __LINE__);
+    VERIFY(!result);
 }
 
 void testTicketsAreIndependent()
@@ -110,29 +171,24 @@ void testTicketsAreIndependent()
     auto first = gate.begin();
     auto second = gate.begin();
     gate.finish(first);
-    std::atomic<bool> released{false};
-    std::thread waiter([&] {
-        gate.wait(second);
-        released = true;
-    });
+    BoundedThread waiter([&] { gate.wait(second); });
     std::this_thread::sleep_for(100ms);
-    VERIFY(!released);
+    VERIFY(!waiter.hasFinished());
     gate.finish(second);
-    waiter.join();
-    VERIFY(released);
+    waiter.joinWithin(kStepTimeout, __LINE__);
 }
 
-// The engine's order, modelled: an owner thread with a work queue. The foreign thread (wsnet's event
-// loop) queues work and waits; the owner begins its cleanup before it reaches that work and joins the
-// foreign thread. With shutdown() first, the join returns.
+// The engine's order, modelled: the foreign thread (wsnet's event loop) queues work for the owner and
+// waits; the owner begins its cleanup before it reaches that work and joins the foreign thread. With
+// shutdown() first, the join returns.
 void testCleanupJoinWhileCallbackWaits()
 {
     ShutdownAwareWait gate;
     std::mutex queueMutex;
     std::deque<std::function<void()>> ownerQueue;
-    std::atomic<bool> callbackWaiting{false};
+    Signal callbackWaiting;
 
-    std::thread eventLoop([&] {   // wsnet's thread, inside the whitelist callback
+    BoundedThread eventLoop([&] {   // wsnet's thread, inside the whitelist callback
         auto ticket = gate.begin();
         if (!ticket) {
             return;
@@ -141,27 +197,29 @@ void testCleanupJoinWhileCallbackWaits()
             std::lock_guard<std::mutex> lock(queueMutex);
             ownerQueue.push_back([&gate, ticket] { gate.finish(ticket); });
         }
-        callbackWaiting = true;
+        callbackWaiting.set();
         gate.wait(ticket);
     });
-    while (!callbackWaiting) {
-        std::this_thread::sleep_for(1ms);
+    if (!callbackWaiting.waitFor(kStepTimeout)) {
+        abortRun("the callback's hand-off", __LINE__);
     }
 
     // Owner thread: cleanupImpl() runs before the queued work is reached.
-    const bool joined = returnsWithin(2000ms, [&] {
-        gate.shutdown();   // Engine::cleanupImpl(), before WSNet::cleanup()
-        eventLoop.join();  // ~WSNet_impl: thread_.join()
-    });
-    VERIFY(joined);
+    gate.shutdown();                                // Engine::cleanupImpl(), before WSNet::cleanup()
+    eventLoop.joinWithin(kStepTimeout, __LINE__);   // ~WSNet_impl: thread_.join()
+
     // The queued work runs later (or never); it must be harmless after shutdown.
     std::function<void()> work;
     {
         std::lock_guard<std::mutex> lock(queueMutex);
         VERIFY(ownerQueue.size() == 1);
-        work = ownerQueue.front();
+        if (!ownerQueue.empty()) {
+            work = ownerQueue.front();
+        }
     }
-    work();
+    if (work) {
+        work();
+    }
 }
 
 void testCleanupJoinBeforeAnyCallback()
@@ -170,12 +228,12 @@ void testCleanupJoinBeforeAnyCallback()
     ShutdownAwareWait gate;
     gate.shutdown();
     std::atomic<bool> handedOver{false};
-    std::thread eventLoop([&] {
+    BoundedThread eventLoop([&] {
         if (gate.begin()) {
             handedOver = true;
         }
     });
-    VERIFY(returnsWithin(1000ms, [&] { eventLoop.join(); }));
+    eventLoop.joinWithin(kStepTimeout, __LINE__);
     VERIFY(!handedOver);
 }
 
@@ -183,6 +241,15 @@ void testCleanupJoinBeforeAnyCallback()
 
 int main()
 {
+    // Bounds the whole run, whatever a step does. Detached on purpose: it only reads its own copy of
+    // the shared flag and ends the process.
+    auto runDone = std::make_shared<Signal>();
+    std::thread([runDone] {
+        if (!runDone->waitFor(std::chrono::duration_cast<std::chrono::milliseconds>(kWholeRunTimeout))) {
+            abortRun("the whole test run", __LINE__);
+        }
+    }).detach();
+
     testFinishReleasesTheWaiter();
     testFinishBeforeWaitDoesNotBlock();
     testShutdownReleasesAWaiter();
@@ -191,11 +258,12 @@ int main()
     testTicketsAreIndependent();
     testCleanupJoinWhileCallbackWaits();
     testCleanupJoinBeforeAnyCallback();
+    runDone->set();
+
     if (g_failures == 0) {
         std::printf("All shutdown-aware wait tests passed.\n");
         return EXIT_SUCCESS;
     }
     std::printf("%d shutdown-aware wait test(s) failed.\n", g_failures);
-    std::fflush(stdout);
-    std::_Exit(EXIT_FAILURE);   // a detached, still-blocked thread must not keep the process alive
+    return EXIT_FAILURE;
 }

@@ -139,11 +139,17 @@ run_suite() {
 ENGINE_INC="-I$here/stubs/qt -I$G -Isrc/client/engine -Isrc/client/engine/utils -I$E -I$CT -I$C -I$W/include $QTI"
 
 # 1. Portable helper tests (rebuilt every time; a failed build leaves no binary to run)
-rm -f "$work/scopedpermits" "$work/openvpnproxyargs" "$work/proxyprotocols"
+rm -f "$work/scopedpermits" "$work/openvpnproxyargs" "$work/proxyowner" "$work/shutdownawarewait" "$work/proxyprotocols"
 out=$(g++ -std=c++17 -Wall -Wextra -Isrc/helper/windows -I$C src/helper/windows/tests/scopedpermits.test.cpp $C/types/ipaddress.cpp -o "$work/scopedpermits" 2>&1 && "$work/scopedpermits" 2>&1)
 record scopedpermits $? "$out"
 out=$(g++ -std=c++17 -Wall -Wextra src/helper/windows/tests/openvpnproxyargs.test.cpp -o "$work/openvpnproxyargs" 2>&1 && "$work/openvpnproxyargs" 2>&1)
 record openvpnproxyargs $? "$out"
+# Engine portable tests (standard library only): proxy-owner matching, and the cleanup hand-off
+# (bounded itself; timeout is a backstop).
+out=$(g++ -std=c++17 -Wall -Wextra -Werror -Isrc/client/engine $E/proxy/tests/proxyowner.test.cpp -o "$work/proxyowner" 2>&1 && "$work/proxyowner" 2>&1)
+record proxyowner $? "$out"
+out=$(g++ -std=c++17 -Wall -Wextra -Werror -pthread -Isrc/client/engine $E/tests/shutdownawarewait.test.cpp -o "$work/shutdownawarewait" 2>&1 && timeout 60 "$work/shutdownawarewait" 2>&1)
+record shutdownawarewait $? "$out"
 
 # 2. Engine proxy protocols (header-only, QtCore/QtNetwork)
 out=$(g++ -std=c++17 -fPIC -Wall -Wextra -Isrc/client/engine -I$C $QTI $E/proxy/tests/proxyprotocols.test.cpp -lQt6Network -lQt6Core -o "$work/proxyprotocols" 2>&1 && "$work/proxyprotocols" 2>&1)

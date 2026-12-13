@@ -60,4 +60,6 @@ if(IS_BUILD_TESTS)
     target_link_libraries(shutdownawarewait.test PRIVATE Threads::Threads)
     set_target_properties(shutdownawarewait.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(shutdownawarewait)
+    # Backstop: the test bounds every wait itself (and the whole run at 30 s).
+    set_tests_properties(shutdownawarewait PROPERTIES TIMEOUT 60)
 endif(IS_BUILD_TESTS)
