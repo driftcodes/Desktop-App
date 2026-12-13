@@ -1583,7 +1583,16 @@ void TestFirewallPolicy::testHelperRestartIsRestoredOnClient()
     restored.isSplitTunnelEnabled = true;
     restored.areSplitTunnelAppsResolved = true;
     restored.areSplitTunnelRoutesApplied = true;
-    QVERIFY(health.onRestoreResult("new", true) == -1);
+    // Checked against what Windows has installed (protection_report::Check::kVerified).
+    restored.firewallRules = restored.dnsBaselineRules = restored.sessionDnsRules = restored.ipv6Rules = 0;
+    // Taken, but with an incomplete report: not confirmed (a commit alone confirms nothing).
+    ProtectionReport partial = restored;
+    partial.isSessionDnsComplete = false;
+    QVERIFY(health.onRestoreResult("new", true, true, partial, wanted) == 2000);
+    QVERIFY(health.state() != protection_report::State::kConfirmed);
+    // Taken with a healthy report of that instance: confirmed.
+    QVERIFY(health.onRestoreResult("new", true, true, restored, wanted) == -1);
+    QVERIFY(health.state() == protection_report::State::kConfirmed);
     QVERIFY(health.onReport("new", true, restored, wanted, true) == protection_report::HealthCheck::Decision::kConfirmed);
     ProtectionReport otherOwner = restored;
     otherOwner.sessionDnsOwner = static_cast<int>(DnsLeakFilterOwner::kProxiedSession);
@@ -1593,12 +1602,22 @@ void TestFirewallPolicy::testHelperRestartIsRestoredOnClient()
     // restores into that instance.
     protection_report::HealthCheck failing;
     QVERIFY(failing.onReport("old", true, restarted, wanted, true) == protection_report::HealthCheck::Decision::kRestore);
-    QCOMPARE(failing.onRestoreResult("new", false), 2000);
-    QCOMPARE(failing.onRestoreResult("new", false), 5000);
-    QCOMPARE(failing.onRestoreResult("new", false), 10000);
-    QCOMPARE(failing.onRestoreResult("new", false), -1);
+    QCOMPARE(failing.onRestoreResult("new", false, true, restarted, wanted), 2000);
+    QCOMPARE(failing.onRestoreResult("new", false, true, restarted, wanted), 5000);
+    QCOMPARE(failing.onRestoreResult("new", false, true, restarted, wanted), 10000);
+    QCOMPARE(failing.onRestoreResult("new", false, false, ProtectionReport(), wanted), -1);
     QVERIFY(failing.isNotConfirmed());
-    QVERIFY(failing.onReport("old", true, restarted, wanted, true) == protection_report::HealthCheck::Decision::kNone);
+    QVERIFY(failing.state() == protection_report::State::kNotConfirmed);
+    // Then a late restore every kChecksBetweenLateRestores checks, not none (a partial result can
+    // still be repaired), and the warning stays meanwhile.
+    int lateRestores = 0;
+    for (int i = 0; i < 2 * protection_report::kChecksBetweenLateRestores; ++i) {
+        if (failing.onReport("old", true, restarted, wanted, true) == protection_report::HealthCheck::Decision::kRestore) {
+            ++lateRestores;
+        }
+        QVERIFY(failing.isNotConfirmed());
+    }
+    QCOMPARE(lateRestores, 2);
     // The pipe lost during a service restart is not a lost service before 30 s.
     QVERIFY(!protection_report::shouldGiveUpOnHelper(10000));
     QVERIFY(protection_report::shouldGiveUpOnHelper(30000));

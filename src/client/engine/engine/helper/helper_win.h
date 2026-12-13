@@ -140,9 +140,19 @@ public:
     // Sends again, as one restoreClientState for instance instanceId, the last state this client
     // sent of each restorable command (the Always On setting, the connect status, the split
     // tunneling settings, the firewall, the session DNS filter, the IPv6 block), in the order the
-    // helper requires. true once the helper confirmed the firewall restored completely; report
-    // receives its state afterwards (hasReport whether it came).
-    bool restoreClientState(const std::string &instanceId, ProtectionReport &report, bool &hasReport);
+    // helper requires. A firewall step only if this client sent one (none: the firewall in place
+    // stays). Every step reports whether it applied; the helper builds the firewall only after the
+    // steps it builds from applied, and keeps the rules in place otherwise.
+    struct RestoreResult
+    {
+        bool isAnswered = false;   // an answer came (false: not sent, refused by the gate, or lost)
+        bool isComplete = false;   // every step applied
+        bool isTaken = false;      // the helper took it (its keep for this client ended)
+        bool hasReport = false;
+        ProtectionReport report;   // the helper's state after every step
+        bool isTunnelGone = false; // the tunnel recorded as connected is gone: replayed as not connected
+    };
+    RestoreResult restoreClientState(const std::string &instanceId);
     // The helper instance this client's state is known to be in (empty: not known yet).
     std::string knownInstanceId();
     void setKnownInstanceId(const std::string &id);
@@ -153,7 +163,19 @@ private:
     std::map<int, std::pair<HelperCommand, std::string>> sentState_;
     protection_report::Wanted wanted_;
     std::string knownInstanceId_;
-    void recordSent(int step, HelperCommand cmdId, const std::string &pars);
+    // restorePars: what a restore replays; livePars: what was sent now (the helper's applied digest is
+    // of these until a restore replays restorePars). Empty livePars: the same.
+    void recordSent(int step, HelperCommand cmdId, const std::string &restorePars, const std::string &livePars = std::string());
+    // The connect status recorded as connected: its VPN adapter, and the same status replayed as not
+    // connected (for a tunnel that is gone by the time of a restore).
+    struct RecordedTunnel
+    {
+        bool isConnected = false;
+        unsigned long ifIndex = 0;
+        std::string description;
+        std::string disconnectedPars;
+    };
+    RecordedTunnel recordedTunnel_;
     void parseConnectStatusAnswer(const std::string &result, bool &success);
 
     firewall_policy::SplitTunnelState lastAppliedSplitTunnel_;

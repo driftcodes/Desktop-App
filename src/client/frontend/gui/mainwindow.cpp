@@ -144,7 +144,7 @@ MainWindow::MainWindow() :
     connect(backend_, &Backend::sessionDeleted, this, &MainWindow::onBackendSessionDeleted);
     connect(backend_, &Backend::testTunnelResult, this, &MainWindow::onBackendTestTunnelResult);
     connect(backend_, &Backend::lostConnectionToHelper, this, &MainWindow::onBackendLostConnectionToHelper);
-    connect(backend_, &Backend::helperProtectionNotConfirmed, this, &MainWindow::onBackendHelperProtectionNotConfirmed);
+    connect(backend_, &Backend::helperProtectionStateChanged, this, &MainWindow::onBackendHelperProtectionStateChanged);
     connect(backend_, &Backend::highCpuUsage, this, &MainWindow::onBackendHighCpuUsage);
     connect(backend_, &Backend::userWarning, this, &MainWindow::onBackendUserWarning);
     connect(backend_, &Backend::internetConnectivityChanged, this, &MainWindow::onBackendInternetConnectivityChanged);
@@ -2621,17 +2621,31 @@ void MainWindow::onBackendTestTunnelResult(bool success)
     mainWindowController_->getConnectWindow()->setTestTunnelResult(success);
 }
 
-void MainWindow::onBackendHelperProtectionNotConfirmed(bool isNotConfirmed)
+void MainWindow::onBackendHelperProtectionStateChanged(int state)
 {
-    if (!isNotConfirmed) {
+    trayIcon_->setProtectionState(state);
+    if (state == 0 && isProtectionWarningShown_) {
+        isProtectionWarningShown_ = false;
+        qCInfo(LOG_BASIC) << "The protection is confirmed again";
+        GeneralMessageController::instance().showMessage(
+            "CHECKMARK_IN_CIRCLE",
+            tr("Protection Confirmed"),
+            tr("The Windscribe service has your firewall and connection settings in place again."),
+            GeneralMessageController::tr(GeneralMessageController::kOk));
         return;
     }
+    if (state != 2 || isProtectionWarningShown_) {
+        return;
+    }
+    // Nothing is promised about what is in place: it could not be confirmed. Windscribe keeps trying.
+    isProtectionWarningShown_ = true;
     qCWarning(LOG_BASIC) << "The protection could not be confirmed after the service restarted";
     GeneralMessageController::instance().showMessage(
         "WARNING_YELLOW",
         tr("Protection Not Confirmed"),
-        tr("The Windscribe service restarted and your firewall and connection settings could not be confirmed. "
-           "The firewall rules already in place stay active. Reconnect, or turn the firewall off and on again."),
+        tr("The Windscribe service restarted and Windscribe cannot confirm that your firewall and connection "
+           "settings are in place. Your traffic may not be protected. Windscribe keeps trying to restore them "
+           "and will tell you when they are confirmed."),
         GeneralMessageController::tr(GeneralMessageController::kOk));
 }
 

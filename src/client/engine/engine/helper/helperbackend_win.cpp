@@ -167,13 +167,98 @@ std::string HelperBackend_win::sendCmd(int cmdId, const std::string &data)
     return answer;
 }
 
+protection_report::CommandClass HelperBackend_win::commandClass(int cmdId)
+{
+    switch (static_cast<HelperCommand>(cmdId)) {
+    case HelperCommand::getHelperVersion:
+    case HelperCommand::firewallActualState:
+    case HelperCommand::getWireGuardStatus:
+    case HelperCommand::isWanIkev2AdapterDisabled:
+    case HelperCommand::isIcsSupported:
+    case HelperCommand::queryBFEStatus:
+    case HelperCommand::queryRASStatus:
+    case HelperCommand::getProcessesList:
+    case HelperCommand::ssidFromInterfaceGUID:
+    case HelperCommand::getHelperInstanceId:
+    case HelperCommand::getProtectionReport:
+        return protection_report::CommandClass::kQuery;
+    case HelperCommand::restoreClientState:
+        return protection_report::CommandClass::kRestore;
+    case HelperCommand::firewallOff:
+        return protection_report::CommandClass::kFirewallOff;
+    default:
+        return protection_report::CommandClass::kMutating;
+    }
+}
+
+void HelperBackend_win::onInstanceRestored(const std::string &instanceId)
+{
+    QMutexLocker locker(&mutex_);
+    gate_.onRestored(instanceId);
+}
+
+bool HelperBackend_win::isRestoreRequired() const
+{
+    QMutexLocker locker(&mutex_);
+    return gate_.isRestoreRequired();
+}
+
+void HelperBackend_win::onProbeAnswer(const std::string &answer, bool isLost)
+{
+    std::string id;
+    bool isKeeping = false;
+    bool isAnswered = false;
+    if (!isLost && !answer.empty()) {
+        try {
+            deserializePars(answer, id, isKeeping);
+            isAnswered = !id.empty();
+        } catch (const std::exception &ex) {
+            qCCritical(LOG_IPC) << "HelperBackend_win: malformed instance answer:" << ex.what();
+        }
+    }
+    gate_.onProbed(isAnswered, id, isKeeping);
+    if (isAnswered && gate_.isRestoreRequired()) {
+        qCWarning(LOG_IPC) << "HelperBackend_win: the helper restarted (instance" << QString::fromStdString(id)
+                           << ", keeping" << isKeeping << "); commands that change state wait for this client's restore";
+    }
+}
+
 std::string HelperBackend_win::sendCmdLocked(int cmdId, const std::string &data, bool &isLost, bool &isReconnected)
 {
     if (!connectToHelper(&isReconnected)) {
         isLost = true;
         return std::string();
     }
+    if (isReconnected) {
+        gate_.onReconnected();
+    }
+    if (gate_.isProbeDue()) {
+        // A reopened pipe: which instance answers it is asked first, under this same lock, so no command
+        // built for the previous instance reaches another one.
+        if (cmdId == static_cast<int>(HelperCommand::getHelperInstanceId)) {
+            const std::string answer = exchangeLocked(cmdId, data, isLost);
+            onProbeAnswer(answer, isLost);
+            return answer;
+        }
+        const std::string probe = exchangeLocked(static_cast<int>(HelperCommand::getHelperInstanceId), std::string(), isLost);
+        onProbeAnswer(probe, isLost);
+        if (isLost) {
+            return std::string();
+        }
+    }
+    if (!gate_.allows(commandClass(cmdId))) {
+        // An explicit refusal (logged; the caller gets no answer, as for a refusal by the helper): the
+        // engine restores its state first, which carries this command's latest parameters if it is one
+        // a restore replays.
+        qCWarning(LOG_IPC) << "HelperBackend_win: command" << cmdId << "not sent: the helper restarted and this client's state "
+                              "is not restored into it yet";
+        return std::string();
+    }
+    return exchangeLocked(cmdId, data, isLost);
+}
 
+std::string HelperBackend_win::exchangeLocked(int cmdId, const std::string &data, bool &isLost)
+{
     beginCall(cmdId);
     try {
         // first 4 bytes - cmdId

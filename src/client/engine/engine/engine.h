@@ -192,7 +192,9 @@ signals:
     void lostConnectionToHelper();
     // Windows: after a helper restart, whether the protection this client asked for could not be
     // confirmed restored (true: the restore rounds are over; false: confirmed again).
-    void helperProtectionNotConfirmed(bool isNotConfirmed);
+    // What the client shows about the helper's protection (protection_report::State, as int):
+    // confirmed, restoring, or not confirmed.
+    void helperProtectionStateChanged(int state);
     void proxySharingStateChanged(bool bEnabled, PROXY_SHARING_TYPE proxySharingType, const QString &address, int usersCount);
     void wifiSharingStateChanged(bool bEnabled, const QString &ssid, int usersCount);
     void wifiSharingFailed(WIFI_SHARING_ERROR error);
@@ -395,7 +397,13 @@ private:
     QTimer *protectionCheckTimer_ = nullptr;
     protection_report::HealthCheck protectionHealth_;
     bool isRestoreScheduled_ = false;
-    bool isProtectionNotConfirmed_ = false;
+    // Bumped when another instance answers and with every restore scheduled: a timer of an older
+    // generation does nothing when it fires.
+    quint64 restoreGeneration_ = 0;
+    std::string lastSeenInstanceId_;
+    int shownProtectionState_ = 0;  // protection_report::State::kConfirmed
+    void updateProtectionState();
+    void onInstanceSeen(const std::string &instanceId);
     bool isRecoveringHelperConnection_ = false;
     QElapsedTimer lostHelperConnectionTimer_;
     void startProtectionCheck();

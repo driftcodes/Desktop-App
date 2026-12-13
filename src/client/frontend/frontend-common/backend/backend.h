@@ -63,6 +63,8 @@ public:
     void firewallOff(bool updateHelperFirst = true);
     bool isFirewallEnabled();
     bool isFirewallAlwaysOn();
+    // See helperProtectionStateChanged.
+    int helperProtectionState() const { return helperProtectionState_; }
 
     void emergencyConnectClick();
     void emergencyDisconnectClick();
@@ -254,9 +256,9 @@ signals:
     void sessionDeleted();
     void testTunnelResult(bool success);
     void lostConnectionToHelper();
-    // Windows: the protection could not be confirmed restored after a helper restart (false: it is
-    // again). Not an exit: the rules the helper kept stay in force.
-    void helperProtectionNotConfirmed(bool isNotConfirmed);
+    // Windows: what is shown about the helper's protection after a restart (protection_report::State:
+    // 0 confirmed, 1 restoring, 2 not confirmed). Not an exit.
+    void helperProtectionStateChanged(int state);
     void highCpuUsage(const QStringList &processesList);
     void userWarning(USER_WARNING_TYPE userWarningType);
     void internetConnectivityChanged(bool connectivity);
@@ -308,6 +310,7 @@ private:
 
     bool isCanLoginWithAuthHash_;
     bool isFirewallEnabled_;
+    int helperProtectionState_ = 0;
 
     PreferencesHelper preferencesHelper_;
     Preferences preferences_;

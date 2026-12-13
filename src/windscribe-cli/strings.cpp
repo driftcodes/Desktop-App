@@ -186,6 +186,17 @@ QString firewallStateString(bool isFirewallOn, bool isFirewallAlwaysOn)
     }
 }
 
+QString protectionStateString(int state)
+{
+    if (state == 1) {
+        return QString("Restoring after a service restart (not confirmed)");
+    }
+    if (state == 2) {
+        return QString("Not confirmed after a service restart");
+    }
+    return QString();
+}
+
 QString dataString(qint64 data)
 {
     return QLocale::c().formattedDataSize(data, 2, QLocale::DataSizeTraditionalFormat);

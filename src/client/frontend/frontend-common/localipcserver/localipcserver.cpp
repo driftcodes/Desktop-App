@@ -432,6 +432,7 @@ void LocalIPCServer::sendState(IPC::Connection *connection)
     // show the VPN IP as public, the public IP as VPN, or the previous server's IP.
     cmd.myIp_ = isMyIpCurrent() ? myIp_ : QString();
     cmd.connectRequestCount_ = backend_->connectRequestCount();
+    cmd.helperProtectionState_ = backend_->helperProtectionState();
     reply(connection, cmd);
 }
 

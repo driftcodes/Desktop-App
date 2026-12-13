@@ -412,14 +412,21 @@ void BackendCommander::onStateResponse(IPC::Command *command)
     QList<QPair<QString, QString>> items;
     items << qMakePair(QString("Login"), loginStateString(cmd->loginState_, cmd->loginError_, cmd->loginErrorMessage_));
 
+    // After a service restart, until the helper's protection is confirmed, neither "Connected" nor
+    // "Firewall On" is claimed as it stood: what the client last asked for may not be in place.
+    const QString protection = protectionStateString(cmd->helperProtectionState_);
+    if (!protection.isEmpty()) {
+        items << qMakePair(QString("Protection"), protection);
+    }
     if (cmd->loginState_ != LOGIN_STATE_LOGGED_OUT) {
-        items << qMakePair(QString("Connection"), connectStateString(cmd->connectState_, cmd->location_, cmd->tunnelTestState_));
+        const QString connection = connectStateString(cmd->connectState_, cmd->location_, cmd->tunnelTestState_);
+        items << qMakePair(QString("Connection"), protection.isEmpty() ? connection : connection + " (not confirmed)");
     }
 
     // While connecting or disconnecting, the reported address still belongs to the previous state.
     // Once connected, show it only after a successful connection check. A later check that fails
     // leaves the previous VPN address in place; labeling that address public is wrong, so omit it.
-    const bool showIp = !cmd->myIp_.isEmpty() &&
+    const bool showIp = !cmd->myIp_.isEmpty() && protection.isEmpty() &&
                         (cmd->connectState_.connectState == CONNECT_STATE_DISCONNECTED ||
                          (cmd->connectState_.connectState == CONNECT_STATE_CONNECTED &&
                           cmd->tunnelTestState_ == TUNNEL_TEST_STATE_SUCCESS));
@@ -433,7 +440,8 @@ void BackendCommander::onStateResponse(IPC::Command *command)
         items << qMakePair(QString("IP"), ipString(cmd->myIp_, isVpnIp));
     }
 
-    items << qMakePair(QString("Firewall"), firewallStateString(cmd->isFirewallOn_, cmd->isFirewallAlwaysOn_));
+    const QString firewall = firewallStateString(cmd->isFirewallOn_, cmd->isFirewallAlwaysOn_);
+    items << qMakePair(QString("Firewall"), protection.isEmpty() ? firewall : firewall + " (not confirmed)");
 
     if (cmd->loginState_ == LOGIN_STATE_LOGGED_IN) {
         items << qMakePair(QString("Data usage"), QString("%1 / %2")

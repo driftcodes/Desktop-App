@@ -371,7 +371,7 @@ public:
             >> connectState_ >> isCaptchaRequired_ >> asciiArt_ >> connectId_ >> protocol_ >> port_ >> tunnelTestState_ >> location_
            >> isFirewallOn_ >> isFirewallAlwaysOn_
            >> updateState_ >> updateError_ >> updateProgress_ >> updatePath_ >> updateAvailable_
-           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_;
+           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_ >> helperProtectionState_;
     }
 
     std::vector<char> getData() const override
@@ -382,7 +382,7 @@ public:
            << connectState_ << isCaptchaRequired_ << asciiArt_ << connectId_ << protocol_ << port_ << tunnelTestState_ << location_
            << isFirewallOn_ << isFirewallAlwaysOn_
            << updateState_ << updateError_ << updateProgress_ << updatePath_ << updateAvailable_
-           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_;
+           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_ << helperProtectionState_;
         return std::vector<char>(arr.begin(), arr.end());
     }
 
@@ -418,6 +418,9 @@ public:
     QString myIp_;
     // Changes whenever anything starts a connection, so a connect command can tell it was replaced by another.
     uint connectRequestCount_ = 0;
+    // Windows: the helper's protection after a service restart (0 confirmed, 1 restoring, 2 not
+    // confirmed). Other than 0: the connection and firewall states are not claimed as they were.
+    int helperProtectionState_ = 0;
 };
 
 class Update : public Command

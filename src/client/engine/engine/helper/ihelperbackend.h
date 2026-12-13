@@ -19,6 +19,13 @@ public:
 
     virtual std::string sendCmd(int cmdId, const std::string &data) = 0;
 
+    // Windows: this client's state was restored into (or first found in) helper instance id; commands
+    // that change state go to it again (see protection_report::InstanceGate).
+    virtual void onInstanceRestored(const std::string &instanceId) { (void)instanceId; }
+    // Windows: a helper instance this client has not restored its state into answers: commands that
+    // change state are refused (not sent) until it has.
+    virtual bool isRestoreRequired() const { return false; }
+
 signals:
     void lostConnectionToHelper();
     // Windows: the pipe to the helper broke and a new connection was made (the helper restarted).

@@ -33,6 +33,10 @@ public:
     // one: a complete connecting-state firewall does not count for reporting connected.
     bool isConnectedStateCommitted() const { return bInitialized_ && latestEnabledState_ && latestIsVpnConnected_; }
 
+    // Another helper instance answers (a restart): what was committed to the previous one says nothing
+    // about this one, so the next firewallOn/firewallOff is sent whatever it is.
+    void invalidateCommittedState() { bInitialized_ = false; }
+
     virtual bool whitelistPorts(const api_responses::StaticIpPortsVector &ports);
     virtual bool deleteWhitelistPorts();
 

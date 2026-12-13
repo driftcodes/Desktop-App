@@ -103,6 +103,24 @@ void TrayIcon::hide()
 
 void TrayIcon::updateTooltip(const QString &tooltip)
 {
+    tooltip_ = tooltip;
+    applyTooltip();
+}
+
+void TrayIcon::setProtectionState(int state)
+{
+    protectionState_ = state;
+    applyTooltip();
+}
+
+void TrayIcon::applyTooltip()
+{
+    QString tooltip = tooltip_;
+    if (protectionState_ == 1) {
+        tooltip = tr("Restoring protection after a service restart") + "\n" + tooltip;
+    } else if (protectionState_ == 2) {
+        tooltip = tr("Protection not confirmed") + "\n" + tooltip;
+    }
 #if defined(Q_OS_WIN)
     WidgetUtils_win::updateSystemTrayIcon(QPixmap(), tooltip);
 #else

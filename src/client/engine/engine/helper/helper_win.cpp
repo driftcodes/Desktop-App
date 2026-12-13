@@ -1,6 +1,7 @@
 #include "helper_win.h"
 
 #include <basetsd.h>
+#include <iphlpapi.h>
 
 #include "../../../../helper/common/helper_commands.h"
 #include "convert_utils.h"
@@ -95,7 +96,21 @@ bool Helper_win::sendConnectStatus(bool isConnected, bool isTerminateSocket, boo
     recordSent(kStepConnectStatus, HelperCommand::sendConnectStatus,
                serializeCommandPars(isConnected, false, isKeepLocalSocket, cmdProtocol, defaultAdapterInfo, vpnAdapterInfo,
                                     types::IpAddress(connectedIp.toStdString()), vpnAdapter.remoteIp(),
-                                    isConnected || isVpnSessionActive));
+                                    isConnected || isVpnSessionActive),
+               pars);
+    {
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        recordedTunnel_ = RecordedTunnel();
+        recordedTunnel_.isConnected = isConnected;
+        if (isConnected) {
+            recordedTunnel_.ifIndex = vpnAdapter.ifIndex();
+            recordedTunnel_.description = vpnAdapter.adapterName().toStdString();
+            // The session stays in progress (its DNS filter and firewall stay); no tunnel rule.
+            recordedTunnel_.disconnectedPars =
+                serializeCommandPars(false, false, isKeepLocalSocket, cmdProtocol, defaultAdapterInfo, ADAPTER_GATEWAY_INFO(),
+                                     types::IpAddress(std::string()), types::IpAddress(std::string()), true);
+        }
+    }
     auto result = sendSerialized(HelperCommand::sendConnectStatus, pars);
 
     bool success = false;
@@ -578,11 +593,31 @@ void Helper_win::installerCleanupStaged()
     sendCommand(HelperCommand::installerCleanupStaged);
 }
 
-void Helper_win::recordSent(int step, HelperCommand cmdId, const std::string &pars)
+void Helper_win::recordSent(int step, HelperCommand cmdId, const std::string &restorePars, const std::string &livePars)
 {
     std::lock_guard<std::mutex> lock(sentStateMutex_);
-    sentState_[step] = {cmdId, pars};
+    sentState_[step] = {cmdId, restorePars};
+    if (wanted_.digests.size() != protection_report::kStepCount) {
+        wanted_.digests.assign(protection_report::kStepCount, 0);
+    }
+    wanted_.digests[step] = protection_report::stepDigest(static_cast<int>(cmdId), livePars.empty() ? restorePars : livePars);
 }
+
+namespace {
+// Whether the adapter at ifIndex is up, and still the one recorded (by its description).
+void checkTunnelAdapter(unsigned long ifIndex, const std::string &description, bool &isPresent, bool &isSame)
+{
+    isPresent = false;
+    isSame = false;
+    MIB_IF_ROW2 row{};
+    row.InterfaceIndex = ifIndex;
+    if (ifIndex == 0 || ::GetIfEntry2(&row) != NO_ERROR) {
+        return;
+    }
+    isPresent = row.OperStatus == IfOperStatusUp;
+    isSame = description.empty() || QString::fromWCharArray(row.Description).toStdString() == description;
+}
+} // namespace
 
 bool Helper_win::getHelperInstanceId(std::string &id, bool &isKeepingForClient)
 {
@@ -601,10 +636,15 @@ bool readReport(const std::string &data, ProtectionReport &r, Deserialize deseri
     if (data.empty()) {
         return false;
     }
-    deserialize(data, r.instanceId, r.isKeepingForClient, r.firewall, r.areSplitTunnelPermitsInSync,
-                r.isFirewallWorkPending, r.isDnsBaselineInPlace, r.isSessionDnsOn, r.isSessionDnsComplete,
-                r.sessionDnsOwner, r.isIpv6BlockInstalled, r.isIpv6Pending, r.isSplitTunnelEnabled,
-                r.areSplitTunnelAppsResolved, r.areSplitTunnelRoutesApplied);
+    // A report that does not deserialize whole is no report (it confirms nothing).
+    if (!deserialize(data, r.instanceId, r.isKeepingForClient, r.firewall, r.areSplitTunnelPermitsInSync,
+                     r.isFirewallWorkPending, r.isDnsBaselineInPlace, r.isSessionDnsOn, r.isSessionDnsComplete,
+                     r.sessionDnsOwner, r.isIpv6BlockInstalled, r.isIpv6Pending, r.isSplitTunnelEnabled,
+                     r.areSplitTunnelAppsResolved, r.areSplitTunnelRoutesApplied, r.firewallRules, r.dnsBaselineRules,
+                     r.sessionDnsRules, r.ipv6Rules, r.appliedDigests)) {
+        r = ProtectionReport();
+        return false;
+    }
     return !r.instanceId.empty();
 }
 } // namespace
@@ -612,7 +652,7 @@ bool readReport(const std::string &data, ProtectionReport &r, Deserialize deseri
 bool Helper_win::getProtectionReport(ProtectionReport &report)
 {
     const auto result = sendCommand(HelperCommand::getProtectionReport);
-    return readReport(result, report, [this](const std::string &d, auto &...args) { deserializeAnswer(d, args...); });
+    return readReport(result, report, [this](const std::string &d, auto &...args) { return deserializeAnswer(d, args...); });
 }
 
 protection_report::Wanted Helper_win::wantedProtection()
@@ -633,41 +673,71 @@ void Helper_win::setKnownInstanceId(const std::string &id)
     knownInstanceId_ = id;
 }
 
-bool Helper_win::restoreClientState(const std::string &instanceId, ProtectionReport &report, bool &hasReport)
+Helper_win::RestoreResult Helper_win::restoreClientState(const std::string &instanceId)
 {
+    RestoreResult out;
     std::vector<int> commandIds;
     std::vector<std::string> commandPars;
+    std::map<int, std::pair<HelperCommand, std::string>> steps;
     {
         std::lock_guard<std::mutex> lock(sentStateMutex_);
-        // No firewall command sent in this session: the firewall controller's state is its initial
-        // "off" (it sends nothing while that is what it wants), so that is what is restored. Without
-        // it the helper would keep refusing this client's commands.
-        const auto firewall = sentState_.count(kStepFirewall) != 0
-            ? sentState_.at(kStepFirewall)
-            : std::make_pair(HelperCommand::firewallOff, serializeCommandPars());
-        std::map<int, std::pair<HelperCommand, std::string>> steps = sentState_;
-        steps[kStepFirewall] = firewall;
+        // No firewall command sent in this session: none is restored, so the firewall in place (kept
+        // by the helper, or Always On's) stays as it is.
+        steps = sentState_;
+        if (recordedTunnel_.isConnected && steps.count(kStepConnectStatus) != 0) {
+            bool isPresent = false;
+            bool isSame = false;
+            checkTunnelAdapter(recordedTunnel_.ifIndex, recordedTunnel_.description, isPresent, isSame);
+            if (protection_report::shouldReplayAsDisconnected(true, isPresent, isSame)) {
+                // The helper's restart ended this tunnel (OpenVPN is its child process), or its index is
+                // another adapter's now: no rule is built for it; the engine reconnects.
+                steps[kStepConnectStatus].second = recordedTunnel_.disconnectedPars;
+                out.isTunnelGone = true;
+            }
+        }
         for (const auto &step : steps) {  // ordered by step
             commandIds.push_back(static_cast<int>(step.second.first));
             commandPars.push_back(step.second.second);
         }
     }
     const auto result = sendCommand(HelperCommand::restoreClientState, instanceId, commandIds, commandPars);
-    hasReport = false;
     if (result.empty()) {
-        return false;
+        return out;
     }
-    bool isRestored = false;
     std::vector<std::string> answers;
     std::string reportData;
-    deserializeAnswer(result, isRestored, answers, reportData);
-    // The connect status answer carries what split tunneling applies (lastAppliedSplitTunnel()).
-    for (size_t i = 0; i < answers.size() && i < commandIds.size(); ++i) {
-        if (commandIds[i] == static_cast<int>(HelperCommand::sendConnectStatus) && !answers[i].empty()) {
-            bool success = false;
-            parseConnectStatusAnswer(answers[i], success);
+    std::string confirmation;
+    if (!deserializeAnswer(result, out.isComplete, answers, reportData, out.isTaken, confirmation)) {
+        out.isComplete = false;
+        out.isTaken = false;
+        return out;
+    }
+    out.isAnswered = true;
+    // What split tunneling applies after every step (not the connect status answer, which came before
+    // the split tunneling step): lastAppliedSplitTunnel().
+    if (!confirmation.empty()) {
+        bool success = false;
+        parseConnectStatusAnswer(confirmation, success);
+    }
+    out.hasReport = readReport(reportData, out.report,
+                               [this](const std::string &d, auto &...args) { return deserializeAnswer(d, args...); });
+    if (out.isTaken) {
+        // What is in place now is what the restore replayed, where nothing newer was sent meanwhile.
+        std::lock_guard<std::mutex> lock(sentStateMutex_);
+        for (const auto &step : steps) {
+            const auto now = sentState_.find(step.first);
+            if (now != sentState_.end() && now->second == step.second) {
+                wanted_.digests[step.first] = protection_report::stepDigest(static_cast<int>(step.second.first), step.second.second);
+            }
+        }
+        if (out.isTunnelGone) {
+            // The tunnel is gone; until the engine reconnects, the connect status in place is "not
+            // connected" (replayed above).
+            recordedTunnel_.isConnected = false;
+            sentState_[kStepConnectStatus].second = recordedTunnel_.disconnectedPars;
+            wanted_.digests[kStepConnectStatus] =
+                protection_report::stepDigest(static_cast<int>(HelperCommand::sendConnectStatus), recordedTunnel_.disconnectedPars);
         }
     }
-    hasReport = readReport(reportData, report, [this](const std::string &d, auto &...args) { deserializeAnswer(d, args...); });
-    return isRestored;
+    return out;
 }

@@ -42,13 +42,13 @@ protected:
         return backend_->sendCmd((int)cmdId, pars);
     }
 
-    // Deserialize returned parameters
+    // Deserialize returned parameters. false: empty or malformed (args may be partly set).
     template<typename... Args>
-    void deserializeAnswer(const std::string &data, Args&... args)
+    bool deserializeAnswer(const std::string &data, Args&... args)
     {
         if (data.empty()) {
             logger_->error("HelperBase::deserializeAnswer error: data is empty");
-            return;
+            return false;
         }
         try {
             std::istringstream iss(data, std::ios::binary);
@@ -56,9 +56,11 @@ protected:
             if constexpr (sizeof...(Args) > 0) {
                 (archive >> ... >> args);
             }
+            return true;
         } catch(const std::exception & ex) {
 
             logger_->error("HelperBase::deserializeAnswer exception: {}", ex.what());
+            return false;
         }
     }
 

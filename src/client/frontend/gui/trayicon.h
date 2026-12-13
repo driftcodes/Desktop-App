@@ -35,6 +35,9 @@ public:
     void show();
     void hide();
     void updateTooltip(const QString &tooltip);
+    // While the helper's protection is not confirmed (after a service restart), the tooltip says so
+    // instead of claiming "Connected" with no qualification.
+    void setProtectionState(int state);
     void updateIconType(AppIconType type);
     void updateIconColor(bool isWhite);
     void showMessage(const QString &title, const QString &message);
@@ -61,6 +64,9 @@ private slots:
     void onDockedModeChanged(bool isDocked);
 
 private:
+    QString tooltip_;
+    int protectionState_ = 0;
+    void applyTooltip();
     void createMenuItems();
     void clearMenu();
     void clearMenuTree(QMenu *menu);

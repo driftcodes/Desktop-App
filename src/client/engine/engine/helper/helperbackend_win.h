@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ihelperbackend.h"
+#include "../../../../helper/common/protection_report.h"
 #include "utils/servicecontrolmanager.h"
 #include "utils/win32handle.h"
 #include <QMutex>
@@ -23,6 +24,10 @@ public:
     bool reinstallHelper() override;
 
     std::string sendCmd(int cmdId, const std::string &data) override;
+    void onInstanceRestored(const std::string &instanceId) override;
+    bool isRestoreRequired() const override;
+    // What a command is to the instance gate (protection_report::isSentBeforeRestore).
+    static protection_report::CommandClass commandClass(int cmdId);
 
     // How long a command may block on the pipe before the watchdog cancels its I/O (the helper hung,
     // or holds a lock): the call then fails like a broken pipe, the handle is discarded and the next
@@ -60,6 +65,11 @@ private:
     // reconnected: set when this made a new connection after a broken one.
     bool connectToHelper(bool *reconnected = nullptr);
     std::string sendCmdLocked(int cmdId, const std::string &data, bool &isLost, bool &isReconnected);
+    // One command and its answer over the connected pipe.
+    std::string exchangeLocked(int cmdId, const std::string &data, bool &isLost);
+    // The instance probe's answer (getHelperInstanceId) into the gate.
+    void onProbeAnswer(const std::string &answer, bool isLost);
+    protection_report::InstanceGate gate_;
     void watchdogLoop();
     void beginCall(int cmdId);
     void endCall();

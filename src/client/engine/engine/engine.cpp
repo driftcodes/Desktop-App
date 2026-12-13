@@ -925,6 +925,37 @@ void Engine::startProtectionCheck()
     protectionCheckTimer_->start();
 }
 
+void Engine::updateProtectionState()
+{
+    const int state = static_cast<int>(protectionHealth_.state());
+    if (state != shownProtectionState_) {
+        shownProtectionState_ = state;
+        qCInfo(LOG_BASIC) << "The helper's protection state:" << state << "(0 confirmed, 1 restoring, 2 not confirmed)";
+        emit helperProtectionStateChanged(state);
+    }
+}
+
+void Engine::onInstanceSeen(const std::string &instanceId)
+{
+    if (instanceId.empty() || instanceId == lastSeenInstanceId_) {
+        return;
+    }
+    const bool isRestart = !lastSeenInstanceId_.empty();
+    lastSeenInstanceId_ = instanceId;
+    if (!isRestart) {
+        return;
+    }
+    // Another instance: the rounds counted, the restore timers and the firewall committed are the old one's.
+    qCWarning(LOG_BASIC) << "Another helper instance answers:" << QString::fromStdString(instanceId);
+    protectionHealth_.onInstanceChanged();
+    ++restoreGeneration_;
+    isRestoreScheduled_ = false;
+    if (firewallController_) {
+        firewallController_->invalidateCommittedState();
+    }
+    updateProtectionState();
+}
+
 void Engine::checkHelperProtection()
 {
     if (isCleanup_ || !bInitialized_ || isRestoreScheduled_ || isRecoveringHelperConnection_) {
@@ -932,30 +963,37 @@ void Engine::checkHelperProtection()
     }
     ProtectionReport report;
     const bool hasReport = helper_->getProtectionReport(report);
+    if (hasReport) {
+        onInstanceSeen(report.instanceId);
+    }
     if (hasReport && helper_->knownInstanceId().empty() && !report.isKeepingForClient) {
         // First contact: the instance this client's state goes to.
         helper_->setKnownInstanceId(report.instanceId);
+        helper_->backend()->onInstanceRestored(report.instanceId);
     }
     // Initialized (checked above): this client's state can be restored.
     const auto decision = protectionHealth_.onReport(helper_->knownInstanceId(), hasReport, report,
                                                      helper_->wantedProtection(), true);
-    if (decision == protection_report::HealthCheck::Decision::kConfirmed) {
-        if (isProtectionNotConfirmed_) {
-            qCInfo(LOG_BASIC) << "The helper's protection is confirmed again";
-            isProtectionNotConfirmed_ = false;
-            emit helperProtectionNotConfirmed(false);
-        }
-    } else if (decision == protection_report::HealthCheck::Decision::kRestore) {
+    if (decision == protection_report::HealthCheck::Decision::kRestore) {
         qCWarning(LOG_BASIC) << "The helper (instance" << QString::fromStdString(report.instanceId) << ", keeping"
                              << report.isKeepingForClient << ") does not have this client's protection; restoring it";
         scheduleRestore(report.instanceId, protectionHealth_.restoreDelayMs());
+    } else if (decision == protection_report::HealthCheck::Decision::kNone && !hasReport) {
+        qCWarning(LOG_BASIC) << "No (or a malformed) protection report from the helper: not confirmed";
     }
+    updateProtectionState();
 }
 
 void Engine::scheduleRestore(const std::string &instanceId, int delayMs)
 {
     isRestoreScheduled_ = true;
-    QTimer::singleShot(delayMs, this, [this, instanceId]() { restoreHelperState(instanceId); });
+    const quint64 generation = ++restoreGeneration_;
+    QTimer::singleShot(delayMs, this, [this, instanceId, generation]() {
+        if (generation != restoreGeneration_) {
+            return;  // another instance answered, or another restore was scheduled since
+        }
+        restoreHelperState(instanceId);
+    });
 }
 
 void Engine::restoreHelperState(const std::string &instanceId)
@@ -966,36 +1004,34 @@ void Engine::restoreHelperState(const std::string &instanceId)
     }
     // The instance may have changed again since: the restore is refused then, and counted as a
     // failed round; the next check restores into the new one.
-    ProtectionReport report;
-    bool hasReport = false;
-    const bool isRestored = helper_->restoreClientState(instanceId, report, hasReport);
-    const int nextDelayMs = protectionHealth_.onRestoreResult(instanceId, isRestored);
-    if (isRestored) {
+    const auto result = helper_->restoreClientState(instanceId);
+    if (result.hasReport) {
+        onInstanceSeen(result.report.instanceId);
+    }
+    if (result.isTaken) {
+        // The helper's keep for this client ended; commands go to this instance again.
         helper_->setKnownInstanceId(instanceId);
-        qCInfo(LOG_BASIC) << "This client's state is restored into helper instance" << QString::fromStdString(instanceId);
-        const auto verdict = protection_report::classify(hasReport, report, helper_->wantedProtection());
-        if (verdict != protection_report::Verdict::kHealthy) {
-            // Committed, but something is still being applied (routes, an app's permits): the next
-            // checks confirm it, or restore again.
-            qCWarning(LOG_BASIC) << "Restored; not every protection is confirmed yet (verdict" << static_cast<int>(verdict) << ")";
-        } else if (isProtectionNotConfirmed_) {
-            isProtectionNotConfirmed_ = false;
-            emit helperProtectionNotConfirmed(false);
+        helper_->backend()->onInstanceRestored(instanceId);
+        if (result.isTunnelGone && connectionManager_) {
+            qCWarning(LOG_BASIC) << "The tunnel did not survive the helper's restart; reconnecting";
+            connectionManager_->reconnect();
         }
-        return;
     }
-    if (nextDelayMs >= 0) {
-        qCWarning(LOG_BASIC) << "Restoring this client's state into the helper failed; retrying in" << nextDelayMs << "ms";
+    const int nextDelayMs = protectionHealth_.onRestoreResult(instanceId, result.isTaken, result.hasReport, result.report,
+                                                              helper_->wantedProtection());
+    if (protectionHealth_.state() == protection_report::State::kConfirmed) {
+        qCInfo(LOG_BASIC) << "This client's state is restored into helper instance" << QString::fromStdString(instanceId)
+                          << "and confirmed";
+    } else if (nextDelayMs >= 0) {
+        qCWarning(LOG_BASIC) << "Restore into the helper not confirmed (answered" << result.isAnswered << ", complete"
+                             << result.isComplete << ", taken" << result.isTaken << "); retrying in" << nextDelayMs << "ms";
         scheduleRestore(instanceId, nextDelayMs);
-        return;
+    } else {
+        // The rules in place stay (a restore that fails changes nothing); what this client asked for is
+        // not confirmed. Late restores follow from the periodic check.
+        qCCritical(LOG_BASIC) << "This client's state could not be confirmed in the helper; protection not confirmed";
     }
-    // The rules the helper keeps stay in force (a restore that fails changes nothing); what this
-    // client asked for is not confirmed.
-    qCCritical(LOG_BASIC) << "This client's state could not be restored into the helper; protection not confirmed";
-    if (!isProtectionNotConfirmed_) {
-        isProtectionNotConfirmed_ = true;
-        emit helperProtectionNotConfirmed(true);
-    }
+    updateProtectionState();
 }
 #endif
 
