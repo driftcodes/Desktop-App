@@ -535,6 +535,7 @@ void TestConnectionManager::testClassifyConnectErrorMatrix()
     // Proxy refusals arrive through prepareFailed/failWithError; a route failure is fatal in every mode.
     QCOMPARE(classifyConnectError(ConnectError::kProxyUnreachable, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxyRequiresTcp, true, false, false), C::Unknown);
+    QCOMPARE(classifyConnectError(ConnectError::kProxyRequiresOpenVpn, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxySettingsInvalid, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxyHandshakeFailed, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kSocksUdpUnavailable, true, false, false), C::Unknown);
@@ -3011,6 +3012,78 @@ void TestConnectionManager::testProxyWithNonTcpProtocolRefusesDirectConnection()
     QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
     FakeConnection *conn = connectionFactory_->lastCreated();
     QVERIFY(conn == nullptr || conn->startConnectCount() == 0);
+}
+
+void TestConnectionManager::testProxyRefusalWordingFollowsCarriage_data()
+{
+    QTest::addColumn<int>("option");
+    QTest::addColumn<QString>("address");
+    QTest::addColumn<bool>("flag");
+    QTest::addColumn<int>("protocol");
+    QTest::addColumn<int>("nodeType");
+    QTest::addColumn<int>("expected");
+
+    const int wg = types::Protocol::WIREGUARD, ikev2 = types::Protocol::IKEV2, udp = types::Protocol::OPENVPN_UDP;
+    const int node = CONNECTION_NODE_DEFAULT, custom = CONNECTION_NODE_CUSTOM_CONFIG;
+    const int tcpOnly = (int)ConnectError::kProxyRequiresTcp, openVpn = (int)ConnectError::kProxyRequiresOpenVpn;
+    QTest::newRow("SOCKS, flag on, WireGuard") << (int)PROXY_OPTION_SOCKS << "127.0.0.1" << true << wg << node << openVpn;
+    QTest::newRow("SOCKS, flag on, IKEv2") << (int)PROXY_OPTION_SOCKS << "127.0.0.1" << true << ikev2 << node << openVpn;
+    QTest::newRow("SOCKS, flag on, imported WireGuard") << (int)PROXY_OPTION_SOCKS << "127.0.0.1" << true << wg << custom << openVpn;
+    QTest::newRow("SOCKS, flag off, WireGuard") << (int)PROXY_OPTION_SOCKS << "127.0.0.1" << false << wg << node << tcpOnly;
+    QTest::newRow("SOCKS, flag off, OpenVPN UDP") << (int)PROXY_OPTION_SOCKS << "127.0.0.1" << false << udp << node << tcpOnly;
+    QTest::newRow("SOCKS IPv6, flag on, WireGuard") << (int)PROXY_OPTION_SOCKS << "::1" << true << wg << node << tcpOnly;
+    QTest::newRow("SOCKS IPv6, flag on, OpenVPN UDP") << (int)PROXY_OPTION_SOCKS << "::1" << true << udp << node << tcpOnly;
+    QTest::newRow("HTTP, flag on, WireGuard") << (int)PROXY_OPTION_HTTP << "127.0.0.1" << true << wg << node << tcpOnly;
+    QTest::newRow("HTTP, flag on, imported OpenVPN UDP") << (int)PROXY_OPTION_HTTP << "127.0.0.1" << true << udp << custom << tcpOnly;
+}
+
+void TestConnectionManager::testProxyRefusalWordingFollowsCarriage()
+{
+    // The refusal names what the proxy carries (OpenVPN UDP and TCP, or TCP only); whether an attempt
+    // is refused is unchanged, and nothing of a refused attempt is dialed.
+    QFETCH(int, option);
+    QFETCH(QString, address);
+    QFETCH(bool, flag);
+    QFETCH(int, protocol);
+    QFETCH(int, nodeType);
+    QFETCH(int, expected);
+
+    CurrentConnectionDescr descr = makeWireGuardDescr();
+    descr.protocol = types::Protocol(protocol);
+    descr.connectionNodeType = (CONNECTION_NODE_TYPE)nodeType;
+    attemptStrategyFactory_->setCurrentConnectionSettings(descr);
+
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    ConnectRequest req;
+    req.bli = QSharedPointer<FakeLocationInfo>::create();
+    req.proxySettings = types::ProxySettings((PROXY_OPTION)option, address, 2080, "", "");
+    req.openVpn.proxySettings = req.proxySettings;
+    req.openVpn.isSocksUdpEnabled = flag;
+    cm_->clickConnect(req);
+
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE((int)qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), expected);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    FakeConnection *conn = connectionFactory_->lastCreated();
+    QVERIFY(conn == nullptr || conn->startConnectCount() == 0);
+}
+
+void TestConnectionManager::testEmptyWalkUnderUdpCapableSocksSaysOpenVpn()
+{
+    // A walk with nothing the proxy carries, under a SOCKS5 proxy that carries OpenVPN UDP too.
+    attemptStrategyFactory_->setCurrentConnectionSettings(CurrentConnectionDescr());
+
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    ConnectRequest req;
+    req.bli = QSharedPointer<FakeLocationInfo>::create();
+    req.proxySettings = types::ProxySettings(PROXY_OPTION_SOCKS, "127.0.0.1", 2080, "", "");
+    req.openVpn.proxySettings = req.proxySettings;
+    req.openVpn.isSocksUdpEnabled = true;
+    cm_->clickConnect(req);
+
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyRequiresOpenVpn);
+    QCOMPARE(connectionFactory_->createdCount(), 0);
 }
 
 void TestConnectionManager::testProxyWithEmergencyConnectIsExempt()

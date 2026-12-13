@@ -735,9 +735,10 @@ void ConnectionManager::startAttempt()
     // An automatic walk can be empty when every protocol was filtered out (proxy, lockdown, Always
     // On+ without a cached config); the factory cannot build a connector for it.
     if (protocol == types::Protocol::UNINITIALIZED) {
-        // With a proxy configured the walk keeps only OpenVPN TCP; say so rather than blaming the location.
+        // With a proxy configured the walk keeps only what the proxy carries; say so rather than blaming
+        // the location.
         const bool proxyFilteredWalk = lastRequest_.proxySettings.isProxyEnabled() && !lastRequest_.openVpn.isEmergencyConnect;
-        failWithError(proxyFilteredWalk ? ConnectError::kProxyRequiresTcp : ConnectError::kLocationUnavailable);
+        failWithError(proxyFilteredWalk ? proxyRefusal() : ConnectError::kLocationUnavailable);
         return;
     }
 
@@ -820,7 +821,7 @@ void ConnectionManager::onHostnamesResolved()
         qCWarning(LOG_CONNECTION) << "A proxy is configured but the connection protocol is"
                                   << currentConnectionDescr_.protocol.toLongString()
                                   << "- refusing to connect directly; the proxy cannot carry it.";
-        failWithError(ConnectError::kProxyRequiresTcp);
+        failWithError(proxyRefusal());
         return;
     }
 
@@ -948,6 +949,12 @@ bool ConnectionManager::isSocksUdpAttempt() const
 {
     return lastRequest_.proxySettings.option() == PROXY_OPTION_SOCKS && !lastRequest_.openVpn.isEmergencyConnect &&
            currentConnectionDescr_.protocol == types::Protocol::OPENVPN_UDP;
+}
+
+ConnectError ConnectionManager::proxyRefusal() const
+{
+    return proxy_carriage::refusalFor(lastRequest_.proxySettings.option(), lastRequest_.openVpn.isSocksUdpEnabled,
+                                      proxy_carriage::isIpv4Address(lastRequest_.proxySettings.address()));
 }
 
 bool ConnectionManager::handleSocksUdpFailure(ConnectError err, bool isRuntime)

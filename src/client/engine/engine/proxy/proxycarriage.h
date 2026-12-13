@@ -54,6 +54,16 @@ inline bool carriesUdp(PROXY_OPTION option, const QString &address, bool isSocks
     return canCarry(option, types::Protocol::OPENVPN_UDP, isSocksUdpEnabled, isIpv4Address(address));
 }
 
+// The refusal for an attempt these proxy settings cannot carry: kProxyRequiresOpenVpn when they carry
+// OpenVPN UDP as well as TCP (so the message can offer both), else kProxyRequiresTcp. Only the wording
+// differs; both refuse the same attempts.
+inline ConnectError refusalFor(PROXY_OPTION option, bool isSocksUdpEnabled, bool isIpv4Proxy)
+{
+    return canCarry(option, types::Protocol::OPENVPN_UDP, isSocksUdpEnabled, isIpv4Proxy)
+               ? ConnectError::kProxyRequiresOpenVpn
+               : ConnectError::kProxyRequiresTcp;
+}
+
 // An attempt walk (the protocols of the attempts, in order) positioned at `current`, which is an
 // OpenVPN UDP attempt that found the SOCKS5 proxy unable to carry UDP: whether an OpenVPN TCP
 // attempt follows.

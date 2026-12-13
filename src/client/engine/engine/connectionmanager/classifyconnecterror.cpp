@@ -54,6 +54,7 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
         case ConnectError::kLocalDnsServerNotAvailable:
         case ConnectError::kProxyUnreachable:
         case ConnectError::kProxyRequiresTcp:
+        case ConnectError::kProxyRequiresOpenVpn:
         case ConnectError::kProxySettingsInvalid:
         case ConnectError::kProxyHandshakeFailed:
         // OpenVPN UDP through SOCKS5: ConnectionManager routes these itself (classifyPrepareError with

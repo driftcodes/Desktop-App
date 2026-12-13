@@ -262,6 +262,8 @@ private:
     void clearCachedConfigIfExhausted(bool isCachedConfigFailure);
     void startFailoverReconnect();
     void failWithError(ConnectError err);
+    // The refusal for an attempt the request's proxy cannot carry (proxy_carriage::refusalFor).
+    ConnectError proxyRefusal() const;
     // OpenVPN UDP through a SOCKS5 proxy failed (kSocksUdpUnavailable before dialing, kSocksUdpNoResponse
     // after): move on to OpenVPN TCP through the same proxy when the walk has it, else stop with the
     // error. Returns false for any other error.

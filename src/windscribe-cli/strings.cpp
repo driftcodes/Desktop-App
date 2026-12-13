@@ -133,6 +133,8 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
             return QString("Error: The configured proxy is not reachable. Make sure the proxy application is running, or turn off the proxy");
         case ConnectError::kProxyRequiresTcp:
             return QString("Error: A proxy is configured and only OpenVPN TCP can use it. Choose OpenVPN TCP (or a custom config with a TCP remote), or turn off the proxy");
+        case ConnectError::kProxyRequiresOpenVpn:
+            return QString("Error: A proxy is configured and only OpenVPN (UDP or TCP) can use it. Choose OpenVPN UDP or TCP (or an OpenVPN custom config), or turn off the proxy");
         case ConnectError::kRouteSetupFailure:
             return QString("Error: The VPN connected but its routes could not be added");
         case ConnectError::kDnsLeakProtectionFailed:

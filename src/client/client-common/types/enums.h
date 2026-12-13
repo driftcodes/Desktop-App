@@ -85,6 +85,8 @@ enum class ConnectError {
                                         // unusable relay; the walk moves on to OpenVPN TCP, else terminal
     kSocksUdpNoResponse = 28,           // OpenVPN UDP through SOCKS5: associated, but no answer from the VPN server
                                         // through the relay; the walk moves on to OpenVPN TCP, else terminal
+    kProxyRequiresOpenVpn = 29,         // as kProxyRequiresTcp, but the proxy carries OpenVPN UDP too (SOCKS5, IPv4
+                                        // address, UDP through SOCKS5 enabled); terminal
 };
 
 enum PROXY_SHARING_TYPE {

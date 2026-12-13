@@ -316,6 +316,18 @@ void testCarriesUdpAndWalk()
     VERIFY(!keepsInWalk(true, true, P(P::STUNNEL)));
 }
 
+void testRefusalFor()
+{
+    // The refusal's wording follows what the proxy carries; the refused attempts are the same.
+    using proxy_carriage::refusalFor;
+    VERIFY(refusalFor(PROXY_OPTION_SOCKS, true, true) == ConnectError::kProxyRequiresOpenVpn);
+    VERIFY(refusalFor(PROXY_OPTION_SOCKS, false, true) == ConnectError::kProxyRequiresTcp);   // flag off
+    VERIFY(refusalFor(PROXY_OPTION_SOCKS, true, false) == ConnectError::kProxyRequiresTcp);   // IPv6 proxy
+    VERIFY(refusalFor(PROXY_OPTION_HTTP, true, true) == ConnectError::kProxyRequiresTcp);
+    VERIFY(refusalFor(PROXY_OPTION_HTTP, false, true) == ConnectError::kProxyRequiresTcp);
+    VERIFY(!proxy_carriage::isSocksUdpFailure(ConnectError::kProxyRequiresOpenVpn));
+}
+
 void testUdpToTcpPositions()
 {
     using proxy_carriage::hasTcpAfter;
@@ -394,6 +406,7 @@ int main()
     testSilentEnd();
     testCanCarry();
     testCarriesUdpAndWalk();
+    testRefusalFor();
     testUdpToTcpPositions();
 
     if (g_failures == 0) {

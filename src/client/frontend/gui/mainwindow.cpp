@@ -3662,6 +3662,9 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
     } else if (connectState.connectError == ConnectError::kProxyRequiresTcp) {
         msg = tr("A proxy is configured, and only OpenVPN TCP connections can use it. Windscribe did not connect, to avoid bypassing the proxy."
                  " Choose OpenVPN TCP (for a custom config, one with a TCP remote), or turn off the proxy in Preferences > Connection > Proxy Settings.");
+    } else if (connectState.connectError == ConnectError::kProxyRequiresOpenVpn) {
+        msg = tr("A proxy is configured, and only OpenVPN connections (UDP or TCP) can use it. Windscribe did not connect, to avoid bypassing the proxy."
+                 " Choose OpenVPN UDP or TCP (for a custom config, an OpenVPN one), or turn off the proxy in Preferences > Connection > Proxy Settings.");
     } else if (connectState.connectError == ConnectError::kRouteSetupFailure) {
         msg = tr("The VPN connected, but its routes could not be added, so Windscribe disconnected. If you use a proxy on this computer,"
                  " make sure your Advanced Parameters do not add redirect-gateway or conflicting route lines.");
