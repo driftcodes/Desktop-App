@@ -33,6 +33,7 @@
 #include "ikev2route.h"
 #include "network_validation.h"
 #include "../common/protection_report.h"
+#include "../common/protection_report_io.h"
 #include "../common/openvpn_proxy_args.h"
 #include "ipv6_firewall.h"
 #include "macaddressspoof.h"
@@ -792,25 +793,25 @@ scoped_permits::RestoreStep restoreStep(HelperCommand cmdId)
     }
 }
 
+static_assert(static_cast<int>(scoped_permits::FirewallStatus::kOff) == protection_report::kFirewallStatusOff &&
+                  static_cast<int>(scoped_permits::FirewallStatus::kUnknown) == protection_report::kFirewallStatusUnknown,
+              "the report's firewall status is FirewallStatus");
+
 protection_report::Check firewallRulesCheck(scoped_permits::FirewallStatus status)
 {
-    if (status == scoped_permits::FirewallStatus::kOff) {
-        return protection_report::Check::kAbsent;
-    }
-    if (status == scoped_permits::FirewallStatus::kUnknown) {
-        return protection_report::Check::kUnreadable;
-    }
-    switch (FirewallFilter::instance().verifyInstalledRules()) {
-    case scoped_permits::RuleSetCheck::kVerified:
-        return protection_report::Check::kVerified;
-    case scoped_permits::RuleSetCheck::kMissing:
-        return protection_report::Check::kMissing;
-    case scoped_permits::RuleSetCheck::kUnreadable:
-        return protection_report::Check::kUnreadable;
-    case scoped_permits::RuleSetCheck::kUnknownSet:
-    default:
-        return protection_report::Check::kUnknownSet;
-    }
+    return protection_report::firewallRulesCheckForStatus(static_cast<int>(status), []() {
+        switch (FirewallFilter::instance().verifyInstalledRules()) {
+        case scoped_permits::RuleSetCheck::kVerified:
+            return protection_report::Check::kVerified;
+        case scoped_permits::RuleSetCheck::kMissing:
+            return protection_report::Check::kMissing;
+        case scoped_permits::RuleSetCheck::kUnreadable:
+            return protection_report::Check::kUnreadable;
+        case scoped_permits::RuleSetCheck::kUnknownSet:
+        default:
+            return protection_report::Check::kUnknownSet;
+        }
+    });
 }
 
 ProtectionReport protectionReport()
@@ -844,11 +845,7 @@ ProtectionReport protectionReport()
 
 std::string serializeReport(const ProtectionReport &r)
 {
-    return serializeResult(r.instanceId, r.isKeepingForClient, r.firewall, r.areSplitTunnelPermitsInSync,
-                           r.isFirewallWorkPending, r.isDnsBaselineInPlace, r.isSessionDnsOn, r.isSessionDnsComplete,
-                           r.sessionDnsOwner, r.isIpv6BlockInstalled, r.isIpv6Pending, r.isSplitTunnelEnabled,
-                           r.areSplitTunnelAppsResolved, r.areSplitTunnelRoutesApplied, r.firewallRules,
-                           r.dnsBaselineRules, r.sessionDnsRules, r.ipv6Rules, r.appliedDigests);
+    return protection_report::writeReport(r, [](const auto &...fields) { return serializeResult(fields...); });
 }
 } // namespace
 

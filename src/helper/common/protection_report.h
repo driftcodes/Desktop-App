@@ -267,6 +267,14 @@ public:
         if (!canRestore) {
             return Decision::kNone;
         }
+        if (isRemovalDue_) {
+            // A user's firewall off the instance refused before this client's restore: the restore
+            // that carries it goes now, once per request, whatever the rounds and spacing say.
+            isRemovalDue_ = false;
+            isImmediate_ = true;
+            checksSinceExhausted_ = 0;
+            return Decision::kRestore;
+        }
         if (!exhaustedInstanceId_.empty() && r.instanceId == exhaustedInstanceId_) {
             // The rounds are over for this instance: a late restore now and then.
             if (++checksSinceExhausted_ < kChecksBetweenLateRestores) {
@@ -277,7 +285,12 @@ public:
         return Decision::kRestore;
     }
     // The delay before the restore now due (ms).
-    int restoreDelayMs() const { return rounds_.nextDelayMs() < 0 ? 0 : rounds_.nextDelayMs(); }
+    int restoreDelayMs() const { return isImmediate_ || rounds_.nextDelayMs() < 0 ? 0 : rounds_.nextDelayMs(); }
+    // Review round 4, A2: a fresh user firewall off was not sent (refused before the restore). The next
+    // check that finds a restore needed restores at once. Bounded: one per request, and only while
+    // the helper answers (a lost helper has its own bounded recovery).
+    void onRemovalRequested() { isRemovalDue_ = true; }
+    bool isRemovalDue() const { return isRemovalDue_; }
     // A restore's result: whether the helper committed it, and the report it returned. Confirmed only
     // if that report is from the same instance and healthy. Returns the delay before the next round,
     // or -1 (confirmed, or the rounds are over: isNotConfirmed() then).
@@ -285,6 +298,7 @@ public:
                         const Wanted &w)
     {
         incompleteChecks_ = 0;
+        isImmediate_ = false;
         if (isCommitted && hasReport && r.instanceId == instanceId && classify(true, r, w) == Verdict::kHealthy) {
             confirm();
             return -1;
@@ -357,6 +371,8 @@ private:
     int checksSinceExhausted_ = 0;
     std::string exhaustedInstanceId_;
     bool isNotConfirmed_ = false;
+    bool isRemovalDue_ = false;
+    bool isImmediate_ = false;
     State state_ = State::kConfirmed;
 };
 
@@ -523,27 +539,85 @@ public:
         isAwaiting_ = result != FirewallOffResult::kRemoved;
         return !isAwaiting_;
     }
-    // Every health check / restore result while waiting. true: claim "off" now (once).
-    bool onReport(bool isConfirmed, bool isFirewallAbsent, bool isOffWanted)
+    // Every health check / restore result while waiting: isRemovalVerified from
+    // isFirewallRemovalVerified (the report itself, not the overall protection health, which keeps its
+    // own warning for, say, an excluded program it cannot identify). true: claim "off" now (once).
+    bool onReport(bool isRemovalVerified, bool isOffWanted)
     {
         if (!isAwaiting_) {
             return false;
         }
         if (!isOffWanted) {
-            isAwaiting_ = false;  // turned on again meanwhile
+            isAwaiting_ = false;  // turned on again meanwhile: superseded
             return false;
         }
-        if (!isConfirmed || !isFirewallAbsent) {
+        if (!isRemovalVerified) {
             return false;  // checked again at the next poll
         }
         isAwaiting_ = false;
         return true;
     }
+    // An on request supersedes the off waiting for confirmation.
+    void onFirewallOnRequested() { isAwaiting_ = false; }
     bool isAwaiting() const { return isAwaiting_; }
 
 private:
     bool isAwaiting_ = false;
 };
+
+// Review round 4, A1: the firewall status the report gives for a firewall that is off (FirewallStatus::kOff
+// in the helper: its sublayer read back from Windows as not found).
+constexpr int kFirewallStatusOff = 1;
+constexpr int kFirewallStatusUnknown = 2;
+
+// The report's firewallRules for a firewall status (the helper's firewallRulesCheck): a firewall that
+// is off has no rules (absent, not expected); one whose status could not be read, rules unreadable;
+// one that is on, checked filter by filter (verify()).
+template <typename Verify>
+Check firewallRulesCheckForStatus(int status, Verify verify)
+{
+    if (status == kFirewallStatusOff) {
+        return Check::kAbsent;
+    }
+    if (status == kFirewallStatusUnknown) {
+        return Check::kUnreadable;
+    }
+    return verify();
+}
+
+// Review round 4, A1: the current helper instance removed this client's firewall. Checked field by
+// field on a report, not on the overall protection verdict: the firewall's own status off (read from
+// Windows) with its rules absent, the DNS baseline gone with it, no removal or hold pending, the keep
+// for this client ended, and the firewall command this instance last applied completely being the off
+// this client last asked for (the same digest). Not for a report of any other instance (a stale one, or
+// one that restarted since), nor a missing or malformed report, nor while the client wants it on.
+inline bool isFirewallRemovalVerified(const std::string &currentInstanceId, bool hasReport, const ProtectionReport &r,
+                                      const Wanted &w)
+{
+    if (!hasReport || currentInstanceId.empty() || r.instanceId != currentInstanceId || r.isKeepingForClient) {
+        return false;
+    }
+    if (w.isFirewallOn || r.firewall != kFirewallStatusOff || r.firewallRules != static_cast<int>(Check::kAbsent) ||
+        r.isFirewallWorkPending) {
+        return false;
+    }
+    if (r.isDnsBaselineInPlace || r.dnsBaselineRules != static_cast<int>(Check::kAbsent)) {
+        return false;
+    }
+    const size_t step = static_cast<size_t>(kStepFirewall);
+    if (w.digests.size() <= step || w.digests[step] == 0) {
+        return false;
+    }
+    return r.appliedDigests.size() > step && r.appliedDigests[step] == w.digests[step];
+}
+
+// What the engine does with each report it reads (a health check, or a restore's answer) while a
+// firewall off waits (Engine::confirmFirewallOffIfDone): true claims "off" now, once.
+inline bool onFirewallOffReport(FirewallOffConfirmation &confirmation, const std::string &currentInstanceId,
+                                bool hasReport, const ProtectionReport &r, const Wanted &w)
+{
+    return confirmation.onReport(isFirewallRemovalVerified(currentInstanceId, hasReport, r, w), !w.isFirewallOn);
+}
 
 // Review round 3, C: a restore's answer from another instance than the one it was built for (that one
 // was replaced since; the helper refused it and sent its own report). Not a failed round of the old

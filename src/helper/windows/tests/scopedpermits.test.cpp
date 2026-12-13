@@ -4,11 +4,13 @@
 #include <cstdio>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "scoped_permit_plan.h"
 #include "../common/protection_report.h"
+#include "../common/protection_report_io.h"
 #include "split_tunneling/hostnames_manager/route_set.h"
 
 namespace
@@ -2773,18 +2775,18 @@ void testUserFirewallOffIsNotTrappedByUnresolvedExclusion()
     VERIFY(progress.outcome().endsKeep);
     VERIFY(gate.onRestored("B") && gate.allows(CommandClass::kMutating));
     // Claimed off only from a confirmed report that finds it absent, while off is still wanted.
-    VERIFY(!offClaim.onReport(false, true, true));  // not confirmed yet: next poll
-    VERIFY(!offClaim.onReport(true, false, true));  // confirmed, but the firewall is still there
-    VERIFY(offClaim.onReport(true, true, true));
-    VERIFY(!offClaim.onReport(true, true, true));  // once
+    // (Review round 4: from the report's own firewall fields, testFreshOffReportConfirmsRemovalOnce.)
+    VERIFY(!offClaim.onReport(false, true));  // not verified yet: next poll
+    VERIFY(offClaim.onReport(true, true));
+    VERIFY(!offClaim.onReport(true, true));  // once
     // A removal the helper could not complete (pending, it retries): not claimed either.
     VERIFY(protection_report::firewallOffResult(true, false) == FirewallOffResult::kPending);
     FirewallOffConfirmation pending;
     VERIFY(!pending.onRequested(FirewallOffResult::kPending));
-    VERIFY(!pending.onReport(true, false, true));
+    VERIFY(!pending.onReport(false, true));
     // Turned on again meanwhile: nothing is claimed later.
-    VERIFY(!pending.onReport(true, true, false));
-    VERIFY(!pending.isAwaiting() && !pending.onReport(true, true, true));
+    VERIFY(!pending.onReport(true, false));
+    VERIFY(!pending.isAwaiting() && !pending.onReport(true, true));
     // Removed: claimed at once.
     FirewallOffConfirmation removed;
     VERIFY(protection_report::firewallOffResult(true, true) == FirewallOffResult::kRemoved);
@@ -2865,6 +2867,225 @@ void testSecondRestartRetargetsTheNewInstance()
     VERIFY(!asking.onRestored("A"));
     // C's own restore.
     VERIFY(gate.onRestored("C") && gate.allows(CommandClass::kMutating));
+}
+
+
+// The IPC's binary archive stands in for here by a tagged stream with the same contract: fields in
+// call order, a read that fails on a type mismatch or short data (protection_report_io.h does the order).
+struct TaggedWriter
+{
+    std::ostringstream out;
+    void put(const std::string &v) { out << 's' << v.size() << ':' << v; }
+    void put(bool v) { out << 'b' << (v ? 1 : 0) << ';'; }
+    void put(int v) { out << 'i' << v << ';'; }
+    void put(const std::vector<uint64_t> &v)
+    {
+        out << 'v' << v.size() << ';';
+        for (uint64_t d : v) {
+            out << d << ';';
+        }
+    }
+};
+struct TaggedReader
+{
+    std::istringstream in;
+    bool ok = true;
+    bool tag(char t)
+    {
+        char c = 0;
+        ok = ok && (in >> c) && c == t;
+        return ok;
+    }
+    void get(std::string &v)
+    {
+        size_t n = 0;
+        char colon = 0;
+        if (!tag('s') || !(in >> n >> colon) || colon != ':') {
+            ok = false;
+            return;
+        }
+        v.resize(n);
+        ok = ok && static_cast<bool>(in.read(&v[0], static_cast<std::streamsize>(n)));
+    }
+    void get(bool &v)
+    {
+        int x = 0;
+        char semi = 0;
+        ok = tag('b') && (in >> x >> semi) && semi == ';';
+        v = x != 0;
+    }
+    void get(int &v)
+    {
+        char semi = 0;
+        ok = tag('i') && (in >> v >> semi) && semi == ';';
+    }
+    void get(std::vector<uint64_t> &v)
+    {
+        size_t n = 0;
+        char semi = 0;
+        if (!tag('v') || !(in >> n >> semi)) {
+            ok = false;
+            return;
+        }
+        v.assign(n, 0);
+        for (auto &d : v) {
+            ok = ok && (in >> d >> semi) && semi == ';';
+        }
+    }
+};
+std::string serializeTagged(const ProtectionReport &r)
+{
+    return protection_report::writeReport(r, [](const auto &...fields) {
+        TaggedWriter w;
+        (w.put(fields), ...);
+        return w.out.str();
+    });
+}
+bool deserializeTagged(const std::string &data, ProtectionReport &r)
+{
+    return protection_report::readReport(data, r, [](const std::string &d, auto &...fields) {
+        TaggedReader rd;
+        rd.in.str(d);
+        (rd.get(fields), ...);
+        return rd.ok;
+    });
+}
+
+// Review round 4, A1: a report the helper builds after removing the firewall, serialized and read back
+// as the client does, then given to the engine's decision (onFirewallOffReport). The firewall's status
+// is "off" (1) and its rules "absent" (4): two fields, neither compared with the other's value. Off is
+// claimed once while an excluded program still cannot be identified (that keeps its own warning), and
+// not again when it is resolved; never for a stale instance, a pending removal, an unreadable status,
+// a baseline still in place, another command, a superseded off or a lost or malformed reply.
+void testFreshOffReportConfirmsRemovalOnce()
+{
+    using namespace protection_report;
+    const int kFirewallOffCmd = 7;  // any command id: the digest is compared, not interpreted
+    Wanted w;                       // what Helper_win recorded: the off it sent, split tunnelling on
+    w.isFirewallOn = false;
+    w.isSplitTunnelEnabled = true;
+    w.digests.assign(kStepCount, 0);
+    w.digests[kStepFirewall] = stepDigest(kFirewallOffCmd, "");
+    const auto helperReport = [&](const std::string &instance, bool isAppResolved) {
+        // As protectionReport() builds it once the removal is done (recordApplied for the off).
+        ProtectionReport r;
+        r.instanceId = instance;
+        r.isKeepingForClient = false;
+        r.firewall = kFirewallStatusOff;
+        r.firewallRules = static_cast<int>(firewallRulesCheckForStatus(r.firewall, []() { return Check::kVerified; }));
+        r.isFirewallWorkPending = false;
+        r.isDnsBaselineInPlace = false;
+        r.dnsBaselineRules = static_cast<int>(Check::kAbsent);  // DnsFirewall::verifyBaseline when disabled
+        r.isSplitTunnelEnabled = r.areSplitTunnelRoutesApplied = true;
+        r.areSplitTunnelAppsResolved = isAppResolved;
+        r.appliedDigests.assign(kStepCount, 0);
+        r.appliedDigests[kStepFirewall] = stepDigest(kFirewallOffCmd, "");
+        return r;
+    };
+    const auto received = [&](const ProtectionReport &sent, ProtectionReport &r) { return deserializeTagged(serializeTagged(sent), r); };
+    VERIFY(helperReport("B", false).firewall == 1 && helperReport("B", false).firewallRules == 4);
+
+    FirewallOffConfirmation claim;
+    VERIFY(!claim.onRequested(FirewallOffResult::kNotSent));
+    ProtectionReport r;
+    // Before the restore: the instance keeps this client's firewall.
+    ProtectionReport kept = helperReport("B", false);
+    kept.isKeepingForClient = true;
+    kept.firewall = 0;
+    kept.firewallRules = static_cast<int>(Check::kUnknownSet);
+    VERIFY(received(kept, r) && !onFirewallOffReport(claim, "B", true, r, w));
+    // Removed by the restore, the excluded program still unidentified.
+    int offEvents = 0;
+    VERIFY(received(helperReport("B", false), r));
+    VERIFY(r.firewall == kFirewallStatusOff && r.firewallRules == static_cast<int>(Check::kAbsent));
+    offEvents += onFirewallOffReport(claim, "B", true, r, w) ? 1 : 0;
+    VERIFY(classify(true, r, w) == Verdict::kIncomplete);  // the overall warning stays
+    // Resolved later: no second transition.
+    VERIFY(received(helperReport("B", true), r));
+    offEvents += onFirewallOffReport(claim, "B", true, r, w) ? 1 : 0;
+    VERIFY(classify(true, r, w) == Verdict::kHealthy);
+    VERIFY(offEvents == 1 && !claim.isAwaiting());
+
+    const auto rejected = [&](const ProtectionReport &sent, const std::string &current, const Wanted &wanted, bool isLost) {
+        FirewallOffConfirmation c;
+        c.onRequested(FirewallOffResult::kPending);
+        ProtectionReport got;
+        const bool hasReport = !isLost && received(sent, got);
+        return !onFirewallOffReport(c, current, hasReport, got, wanted);
+    };
+    VERIFY(rejected(helperReport("C", true), "B", w, false));  // another (newer or stale) instance
+    VERIFY(rejected(helperReport("B", true), "", w, false));   // no current instance known yet
+    ProtectionReport pendingRemoval = helperReport("B", true);
+    pendingRemoval.firewall = 0;
+    pendingRemoval.isFirewallWorkPending = true;               // a removal the helper retries
+    pendingRemoval.firewallRules = static_cast<int>(firewallRulesCheckForStatus(0, []() { return Check::kVerified; }));
+    VERIFY(rejected(pendingRemoval, "B", w, false));
+    ProtectionReport unreadable = helperReport("B", true);
+    unreadable.firewall = kFirewallStatusUnknown;
+    unreadable.firewallRules = static_cast<int>(firewallRulesCheckForStatus(kFirewallStatusUnknown, []() { return Check::kVerified; }));
+    VERIFY(unreadable.firewallRules == static_cast<int>(Check::kUnreadable));
+    VERIFY(rejected(unreadable, "B", w, false));
+    ProtectionReport baseline = helperReport("B", true);
+    baseline.isDnsBaselineInPlace = true;
+    baseline.dnsBaselineRules = static_cast<int>(Check::kVerified);
+    VERIFY(rejected(baseline, "B", w, false));
+    ProtectionReport otherCommand = helperReport("B", true);
+    otherCommand.appliedDigests[kStepFirewall] = stepDigest(kFirewallOffCmd + 1, "on");  // an older firewallOn
+    VERIFY(rejected(otherCommand, "B", w, false));
+    Wanted turnedOn = w;
+    turnedOn.isFirewallOn = true;
+    VERIFY(rejected(helperReport("B", true), "B", turnedOn, false));  // superseded by an on request
+    VERIFY(rejected(helperReport("B", true), "B", w, true));          // lost reply
+    // A malformed reply (cut short) is no report.
+    std::string cut = serializeTagged(helperReport("B", true));
+    cut.resize(cut.size() / 2);
+    VERIFY(!deserializeTagged(cut, r) && r.instanceId.empty());
+}
+
+// Review round 4, A2: a fresh user firewall off that was not sent goes ahead of the restore rounds'
+// delays and of the late-restore spacing, once per request; otherwise the spacing is unchanged.
+void testFreshRemovalRestoresAheadOfBackoff()
+{
+    using namespace protection_report;
+    Wanted w;
+    w.isFirewallOn = true;
+    ProtectionReport kept;
+    kept.instanceId = "B";
+    kept.isKeepingForClient = true;
+    kept.firewall = 0;
+    // The rounds for B run out (an excluded program that cannot be identified).
+    HealthCheck exhausted;
+    for (int i = 0; i < 4; ++i) {
+        exhausted.onRestoreResult("B", false, true, kept, w);
+    }
+    const auto checksUntilRestore = [&](HealthCheck &h) {
+        int checks = 1;
+        while (checks < 20 && h.onReport("A", true, kept, w, true) != HealthCheck::Decision::kRestore) {
+            ++checks;
+        }
+        return checks;
+    };
+    VERIFY(checksUntilRestore(exhausted) == kChecksBetweenLateRestores);  // as before: 12
+    // The user turns the firewall off (refused before the restore): the next check restores, at once.
+    w.isFirewallOn = false;
+    exhausted.onRemovalRequested();
+    VERIFY(exhausted.onReport("A", true, kept, w, true) == HealthCheck::Decision::kRestore);
+    VERIFY(exhausted.restoreDelayMs() == 0);
+    VERIFY(!exhausted.isRemovalDue());
+    exhausted.onRestoreResult("B", false, true, kept, w);  // still refused: back to the spacing
+    VERIFY(checksUntilRestore(exhausted) > 1);
+    // Within the rounds: no round delay for it either.
+    HealthCheck rounds;
+    rounds.onRestoreResult("B", false, true, kept, w);
+    VERIFY(rounds.restoreDelayMs() == 2000);
+    rounds.onRemovalRequested();
+    VERIFY(rounds.onReport("A", true, kept, w, true) == HealthCheck::Decision::kRestore);
+    VERIFY(rounds.restoreDelayMs() == 0);
+    // Not when no report could be read (a lost or unreadable helper is not restored over).
+    HealthCheck lost;
+    lost.onRemovalRequested();
+    VERIFY(lost.onReport("A", false, ProtectionReport(), w, true) == HealthCheck::Decision::kNone);
+    VERIFY(lost.isRemovalDue());
 }
 
 int main()
@@ -2951,6 +3172,8 @@ int main()
     testUserFirewallOffIsNotTrappedByUnresolvedExclusion();
     testOrdinaryRedialWaitsForRecovery();
     testSecondRestartRetargetsTheNewInstance();
+    testFreshOffReportConfirmsRemovalOnce();
+    testFreshRemovalRestoresAheadOfBackoff();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }
