@@ -162,6 +162,14 @@ qt_suite "$d" "$E/firewall/firewallcontroller.h $E/firewall/tests/firewallpolicy
     "-I$here/stubs/fw -I$E -Isrc/client/engine -I$C $QTI" ""
 run_suite firewallpolicy "$d" $?
 
+# 3b. The real Windows firewall controller (FirewallController_win) against a scripted helper
+# (stubs/fwwin/engine/helper/helper.h, found before the real one): what it sends, and when.
+d="$work/firewallcontrollerwin"
+qt_suite "$d" "$E/firewall/firewallcontroller.h $E/firewall/firewallcontroller_win.h $E/firewall/tests/firewallcontrollerwin.test.h" \
+    "$E/firewall/tests/firewallcontrollerwin.test.cpp $here/stubs/fw_stubs.cpp $here/stubs/fwwin_stubs.cpp $E/firewall/firewallcontroller.cpp $E/firewall/firewallcontroller_win.cpp $E/firewall/firewallexceptions.cpp $E/firewall/firewallpolicy.cpp $E/firewall/uniqueiplist.cpp $C/utils/hardcodedsettings.cpp $C/types/proxysettings.cpp $C/utils/networkingvalidation.cpp" \
+    "-I$here/stubs/fwwin -I$here/stubs/fw -I$E -Isrc/client/engine -I$C $QTI" ""
+run_suite firewallcontrollerwin "$d" $?
+
 # 4. Proxy settings (Qt Test), also with the Linux CLI's INI code (CLI_ONLY)
 for variant in default cli; do
     d="$work/proxysettings-$variant"; extra=""; [ $variant = cli ] && extra="-DCLI_ONLY"

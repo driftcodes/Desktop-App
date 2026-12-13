@@ -61,9 +61,11 @@ bool FirewallController::isOnForRefresh()
 
 bool FirewallController::whitelistPorts(const api_responses::StaticIpPortsVector &ports)
 {
-    if (!bInitialized_) {
+    // The ports' own cache: marking the firewall's committed state initialized here would revalidate a
+    // state invalidated since (review round 6), and an off after it would be taken for "already off".
+    if (!isPortsInitialized_) {
         bStateChanged_ = true;
-        bInitialized_ = true;
+        isPortsInitialized_ = true;
     } else {
         bStateChanged_ = (latestStaticIpPorts_.getAsStringWithDelimiters() != ports.getAsStringWithDelimiters());
     }

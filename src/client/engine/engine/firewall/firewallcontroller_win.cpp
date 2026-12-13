@@ -27,6 +27,11 @@ void FirewallController_win::firewallOn(const QString &connectingIp, const QSet<
                                         QStringList(windscribeOnlyIps.begin(), windscribeOnlyIps.end()), bAllowLanTraffic, bIsCustomConfig);
         isLastApplyComplete_ = isApplied;
         if (!isApplied) {
+            // Review round 6: not known what is installed now (an absent, partial or applied firewall
+            // with a lost reply), and the helper recorded this on for its replay. What was committed
+            // before (say, a confirmed off) no longer describes it: the next firewallOn or firewallOff
+            // is sent whatever it is, so an off after this is never skipped as "already off".
+            invalidateCommittedState();
             // The firewall is on (blocking more, not less), but e.g. the DNS servers Windscribe needs
             // to reconnect through the proxy may not be permitted. Not committing makes the next
             // firewall update send it again; the helper re-detects Windscribe's programs then.
