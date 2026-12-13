@@ -104,7 +104,8 @@ during an outage test. They were asked to report whether the returned IP was the
 implemented and pushed (section 5.6a; plan revision 3 in `udp-socks-test/PHASE2.1-PLAN.md`), **not
 built**. The first independent review of it (seven findings, `2678cc6`) is answered by the
 corrections listed in section 9, item 16; the second (R1-R7, of `576f525`) by item 17 (5.6a,
-"Corrections after the second review"). **Next: another independent review** of those corrections;
+"Corrections after the second review"); the third (A-D, of `4fbc1fb`) by item 18 (5.6a,
+"Corrections after the third review"). **Next: another independent review** of those corrections;
 no Windows build ("start the build"), PR, VPS test or Phase 3 before it.
 
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
@@ -405,6 +406,48 @@ What the tests guarantee (portable, run without Windows) and what still needs Wi
   `sessionDnsRules`/`ipv6Rules` missing); a real unresolvable excluded program; the reconnect after a
   service restart waiting for confirmation (and not stalling: the replayed "not connected" status must
   still confirm); the badge, tray and CLI texts; `-firewall_off` with a client running.
+
+Corrections after the third review (section 9, item 18; A-D):
+- **A, a user's firewall off is never trapped.** The direct off is still refused before the restore
+  (a stale off or a reset cache must not remove what a new instance kept), but it is recorded and the
+  engine starts the restore at once; in `restoreClientState` a `firewallOff` step runs whatever the
+  connect-status and split steps returned (`RestoreProgress::shouldRunFirewall(isRemoval)`; a
+  `firewallOn` still needs them), and its removal ends the keep. The restore carries only the client's
+  latest firewall request to the instance it was built for. `Helper_win::firewallOff` returns removed /
+  pending / not sent (an empty or malformed answer is "not sent", no longer success);
+  `FirewallController_win` commits "off" only when removed, otherwise invalidates its committed state so
+  the next on/off is sent. The engine (`turnFirewallOff`, every user and Automatic path) reports the
+  firewall **on** until removed, and claims off only from a confirmed report of the current instance
+  that finds the firewall absent while off is still wanted (`FirewallOffConfirmation`, checked at every
+  5 s poll and restore result).
+- **B, automatic attempts wait for the recovery.** `ConnectionManager::startAttempt` holds an attempt
+  it starts on its own (state Reconnecting: a redial after the connector exited, a retry, a failover)
+  while the helper is unreachable, a restore is required or the protection is not confirmed
+  (`shouldDeferAutomaticAttempt`), before the attempt gate and before anything reaches the network
+  (no DNS error is raised for it). The engine resumes it once on a confirmed check
+  (`resumeDeferredAttempt`); otherwise the explicit reconnect runs (`reconnect()` now says whether a
+  dialed connector existed). A disconnect, a new connect request or the end of the session cancels it.
+  A user's connect request is not held.
+- **C, a second restart retargets at once.** A restore answered by another instance
+  (`isRestoreAnsweredByAnotherInstance`) is not counted as a failed round of the old one: the next check
+  runs at once against the instance that answers. `InstanceGate::onRestored` (under the backend lock)
+  refuses an acknowledgement for any instance but the one the pipe was last probed on, or while a probe
+  is due; the engine publishes success (known instance, gate, reconnect) only when it is accepted.
+- **D, logout ends login work.** `Engine::cancelLoginWork` (logout): `LoginWork::cancel` (a new
+  generation, the session retry and attempts in flight forgotten), both credential objects dropped, the
+  connectivity wait retired. Its completion checks the generation; a captcha answer or token result
+  with no credentials held is ignored (no assert). wsnet drops results of requests made before a logout
+  (its session epoch). The once-only session retry is unchanged.
+- Also: `helper_win.cpp` includes `netioapi.h` (`MIB_IF_ROW2`/`GetIfEntry2`, used since round 1, did
+  not compile with this build's flags; found by a syntax-only check against the configured build).
+- Tested: `scopedpermits.test.cpp` (A: refused off, replay with unresolved app, removal ends the keep,
+  empty reply and pending removal not claimed, claim only from a confirmed absent report; B: connector
+  loss before and after a partial restore, resume once, disconnect cancels, user request not held;
+  C: A -> B -> C retarget and a late B acknowledgement), `proxysettings.test.cpp` (D: logout through
+  `LoginWork::cancel`, stale connectivity/token/captcha, a new attempt before the old completion, the
+  retry still once). Not on Windows yet: the off path through a real refused pipe and restore, the
+  held redial through a real service restart, the reconnection time cap while held (it can end the
+  session with "reconnection timeout", which stays fail-closed).
 
 ### 5.7 IPv6 block (`Ipv6Firewall`, blocks IPv6 outside the tunnel while connected)
 - `scoped_permits::Ipv6BlockSync`: requested block/unblock apart from installed. A lift always goes to
@@ -795,6 +838,11 @@ Roughly in order, each review's findings were verified and fixed with tests:
     the GUI/tray kept "Connected"; an early proxy fix missed the login retry and a late token could hit
     null credentials; legacy-baseline and sublayer-delete failures were only logged. All fixed (5.6a,
     "Corrections after the second review"); the gate is still released when the restore is taken (10).
+18. Phase 2.1 third review (of `4fbc1fb`, A-D; A-C reproduced with the reviewer's diagnostic): a user's
+    firewall off could be trapped by an unresolvable exclusion and was claimed without an answer;
+    automatic redials ignored the recovery state; a second restart charged the old instance and a late
+    acknowledgement reopened commands; logout kept credentials and the connectivity wait. All fixed
+    (5.6a, "Corrections after the third review"); the direct off stays gated (10).
 
 ---
 
@@ -880,8 +928,16 @@ Proxy plan (this session):
   leaves its attempt in flight until logout (later results are then ambiguous).
 - **The gate opens when the restore is taken, not when it is confirmed** (second review, R4): the
   instance then holds this client's state, and disconnect and other commands must reach it; what waits
-  for confirmation is the reconnect and every "protected" claim. Holding the gate to confirmation would
-  make disconnect impossible while a restore cannot be confirmed (an unresolvable excluded program).
+  for confirmation is every automatic dial (third review, B) and every "protected" claim. The third
+  review showed that with an unresolvable excluded program the restore was never taken, so the firewall
+  off could not get through either: a removal now runs in the restore whatever the split step returned
+  (A), which ends the keep and opens the gate.
+- **A direct firewall off is refused before the restore** (third review, A): it goes to the new
+  instance only inside the restore, built for that instance and carrying the latest firewall request.
+  A direct one could be a stale off, or follow a cache reset, and remove rules the new instance kept.
+  Until removal is confirmed the client reports the firewall on.
+- **Automatic attempts wait for the recovery; a user's connect does not** (third review, B). While
+  held, the reconnection time cap still runs and may end the session (fail-closed).
 - **Rules kept from a previous helper instance are "unknown"** (R3) until this instance rebuilds them:
   only their filter ids recorded at commit can verify them. The restore rebuilds them.
 - **GUI "not confirmed":** a dialog, the connection badge (instead of ON and the protocol, while
