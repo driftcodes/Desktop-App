@@ -2992,6 +2992,9 @@ void Engine::onApiResourceManagerCallback(ApiResourcesManagerNotification notifi
     if (notification == ApiResourcesManagerNotification::kAuthTokenFinished) {
         onApiResourcesManagerAuthTokenFinished(loginResult);
     } else if (notification == ApiResourcesManagerNotification::kLoginOk) {
+        login_proxy::LoginAttempt attempt;
+        bool isUnambiguous = false;
+        takeLoginResult(attempt, isUnambiguous);
         onApiResourcesManagerReadyForLogin(false);
     } else if (notification == ApiResourcesManagerNotification::kLoginFailed) {
         onApiResourcesManagerLoginFailed(loginResult, QString::fromStdString(errorMessage));
@@ -3060,12 +3063,15 @@ void Engine::onApiResourcesManagerReadyForLogin(bool isLoginFromSavedSettings)
 void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QString &errorMessage)
 {
     qCInfo(LOG_BASIC) << "onApiResourcesManagerLoginFailed, retCode =" << (int)loginResult << ";errorMessage =" << errorMessage;
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    const bool isResultTaken = takeLoginResult(attempt, isUnambiguous);
 
     if (loginResult == LoginResult::kNoConnectivity) {
         emit loginError(LoginResult::kNoConnectivity, QString());
         tryLoginNextConnectOrDisconnect_ = true;
     } else if (loginResult == LoginResult::kNoApiConnectivity) {
-        if (handleLoginBlockedByProxy()) {
+        if (handleLoginBlockedByProxy(isResultTaken, attempt, isUnambiguous)) {
             return;
         }
         // The connectivity diagnostic fires only on this kNoApiConnectivity branch
@@ -3093,22 +3099,43 @@ void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QSt
     }
 }
 
-bool Engine::handleLoginBlockedByProxy()
+void Engine::onLoginRequestSent(login_proxy::LoginKind kind)
 {
     const types::ProxySettings proxy = requestProxySettings();
-    if (login_proxy::mapNoApiConnectivity(proxy.isProxyEnabled(), proxy.isValid(), ignoreSslErrors_) !=
+    const bool isRetry = isNextLoginRetry_ && kind == login_proxy::LoginKind::kSession;
+    isNextLoginRetry_ = false;
+    sessionLoginRecovery_.onLoginStarted(kind, proxy.isProxyEnabled() && !proxy.isValid(), isRetry);
+}
+
+bool Engine::takeLoginResult(login_proxy::LoginAttempt &attempt, bool &isUnambiguous)
+{
+    isUnambiguous = false;
+    return sessionLoginRecovery_.onResult(attempt, isUnambiguous);
+}
+
+bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::LoginAttempt &attempt, bool isUnambiguous)
+{
+    if (!isResultTaken) {
+        // No login in flight: one from before a logout (wsnet normally drops those).
+        const types::ProxySettings proxy = requestProxySettings();
+        if (login_proxy::mapNoApiConnectivity(proxy.isProxyEnabled(), proxy.isValid(), ignoreSslErrors_) ==
+            login_proxy::NoApiConnectivityError::kBlockedByProxy) {
+            qCInfo(LOG_BASIC) << "A login started before the logout was blocked by the proxy settings; ignored";
+            return true;
+        }
+        return false;
+    }
+    // Judged by the proxy the attempt started with, not the one set now.
+    if (login_proxy::mapNoApiConnectivity(attempt.isProxyBlocked, !attempt.isProxyBlocked, ignoreSslErrors_) !=
         login_proxy::NoApiConnectivityError::kBlockedByProxy) {
         return false;
     }
     // Not an SSL problem: ignoring SSL errors would not help, and no request goes out with this
     // proxy (none is retried until it is fixed).
-    if (!sessionLoginRecovery_.isCurrent(loginGeneration_)) {
-        qCInfo(LOG_BASIC) << "A login started before the logout was blocked by the proxy settings; ignored";
-        return true;
-    }
-    qCWarning(LOG_BASIC) << "Login blocked: the proxy settings are invalid";
-    sessionLoginRecovery_.onBlocked(loginKind_, loginGeneration_);
-    if (loginKind_ == login_proxy::LoginKind::kCredentials) {
+    qCWarning(LOG_BASIC) << "Login blocked: the proxy settings are invalid (attempt" << attempt.id << ", kind"
+                         << static_cast<int>(attempt.kind) << ", unambiguous" << isUnambiguous << ")";
+    sessionLoginRecovery_.onBlocked(attempt, isUnambiguous);
+    if (attempt.kind == login_proxy::LoginKind::kCredentials || !isUnambiguous) {
         // Not kept for a retry: the user sends them again once the proxy is fixed.
         loginCredentials_.reset();
         signupCredentials_.reset();
@@ -3140,10 +3167,18 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
 {
     WS_ASSERT(loginCredentials_ != nullptr || signupCredentials_ != nullptr);
 
+    // The attempt stays in flight while its login or signup follows (with the token, or after a
+    // captcha); every other outcome here is its final result.
+    const bool isFinal = loginResult == LoginResult::kNoConnectivity || loginResult == LoginResult::kNoApiConnectivity ||
+                         loginResult == LoginResult::kIncorrectJson;
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    const bool isResultTaken = isFinal && takeLoginResult(attempt, isUnambiguous);
+
     if (loginResult == LoginResult::kNoConnectivity) {
         emit loginError(LoginResult::kNoConnectivity, QString());
     } else if (loginResult == LoginResult::kNoApiConnectivity) {
-        if (handleLoginBlockedByProxy()) {
+        if (handleLoginBlockedByProxy(isResultTaken, attempt, isUnambiguous)) {
             return;
         }
         // See onApiResourcesManagerLoginFailed: the diagnostic only ever fires on
@@ -3159,6 +3194,9 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
         emit loginError(LoginResult::kIncorrectJson, QString());
     } else {
         api_responses::AuthToken authToken(WSNet::instance()->apiResourcersManager()->authTokenResult());
+        if (!authToken.isValid() || authToken.isRateLimitError()) {
+            takeLoginResult(attempt, isUnambiguous);  // final: no login follows
+        }
         if (!authToken.isValid()) {
             qCInfo(LOG_BASIC) << "onApiResourcesManagerAuthTokenLoginFinished failed: invalid auth token response";
             emit loginError(LoginResult::kIncorrectJson, QString());
@@ -3619,7 +3657,9 @@ void Engine::updateProxySettings()
     if (sessionLoginRecovery_.takeRetry(!proxy.isProxyEnabled() || proxy.isValid(),
                                         !WSNet::instance()->apiResourcersManager()->authHash().empty(), isLoggedIn_)) {
         qCInfo(LOG_BASIC) << "The proxy settings are usable again; logging in with the saved session";
+        isNextLoginRetry_ = true;  // once: if this one is blocked as well, it is not made again
         loginImpl(true, QString(), QString(), QString());
+        isNextLoginRetry_ = false;
     }
 }
 
@@ -3741,9 +3781,6 @@ void Engine::doCheckUpdate()
 void Engine::loginImpl(bool isUseAuthHash, const QString &username, const QString &password, const QString &code2fa)
 {
     bool isOnline = networkDetectionManager_->isOnline();
-    loginKind_ = isUseAuthHash ? login_proxy::LoginKind::kSession : login_proxy::LoginKind::kCredentials;
-    loginGeneration_ = sessionLoginRecovery_.onLoginStarted();
-
     if (isUseAuthHash) {
         if (WSNet::instance()->apiResourcersManager()->isExist()) {
             // Check that portmap is valid. There was a case when invalid data was saved there.
@@ -3756,6 +3793,7 @@ void Engine::loginImpl(bool isUseAuthHash, const QString &username, const QStrin
         }
 
         if (isOnline) {
+            onLoginRequestSent(login_proxy::LoginKind::kSession);
             WSNet::instance()->apiResourcersManager()->loginWithAuthHash();
         } else {
             tryLoginNextConnectOrDisconnect_ = true;
@@ -3792,8 +3830,6 @@ void Engine::loginImpl(bool isUseAuthHash, const QString &username, const QStrin
 
 void Engine::signupImpl(const QString &username, const QString &password, const QString &referringUsername, const QString &email, const QString &voucherCode)
 {
-    loginKind_ = login_proxy::LoginKind::kCredentials;
-    loginGeneration_ = sessionLoginRecovery_.onLoginStarted();
     // Let's save this data as we will need it later when calling the signup API
     signupCredentials_ = std::make_unique<SignupCredentials>();
     signupCredentials_->username = username;
@@ -3902,6 +3938,7 @@ void Engine::updateFirewallOnBoot()
 
 void Engine::callAuthTokenLogin(const QString &username)
 {
+    onLoginRequestSent(login_proxy::LoginKind::kCredentials);
 #ifdef CLI_ONLY
     WSNet::instance()->apiResourcersManager()->authTokenLogin(username.toStdString(), true);
 #else
@@ -3911,6 +3948,7 @@ void Engine::callAuthTokenLogin(const QString &username)
 
 void Engine::callAuthTokenSignup(const QString &username)
 {
+    onLoginRequestSent(login_proxy::LoginKind::kCredentials);
 #ifdef CLI_ONLY
     WSNet::instance()->apiResourcersManager()->authTokenSignup(username.toStdString(), true);
 #else

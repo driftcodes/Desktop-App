@@ -9,6 +9,17 @@
 #include "../../engine/engine/loginproxypolicy.h"
 
 namespace {
+// One login alone in flight, its result "blocked by the proxy".
+void blockOne(login_proxy::SessionLoginRecovery &recovery, login_proxy::LoginKind kind, bool isProxyBlocked,
+              bool isRetry = false)
+{
+    recovery.onLoginStarted(kind, isProxyBlocked, isRetry);
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    QVERIFY(recovery.onResult(attempt, isUnambiguous));
+    QVERIFY(isUnambiguous);
+    recovery.onBlocked(attempt, isUnambiguous);
+}
 
 types::ProxySettings make(PROXY_OPTION option, const QString &address, uint port, const QString &username = QString(),
                           const QString &password = QString())
@@ -224,25 +235,27 @@ void TestProxySettings::testInvalidProxyLoginIsNotAnSslError()
 void TestProxySettings::testSessionLoginRetriedOnceAfterFix()
 {
     login_proxy::SessionLoginRecovery recovery;
-    const uint64_t generation = recovery.onLoginStarted();
-    recovery.onBlocked(login_proxy::LoginKind::kSession, generation);
+    blockOne(recovery, login_proxy::LoginKind::kSession, true);
     QVERIFY(recovery.isPending());
     QVERIFY(recovery.takeRetry(true, true, false));
     // Exactly once: further proxy changes make no more logins.
     QVERIFY(!recovery.takeRetry(true, true, false));
+    // The retry itself blocked again (the proxy invalid again): not made a second time.
+    blockOne(recovery, login_proxy::LoginKind::kSession, true, true);
+    QVERIFY(!recovery.isPending());
     // Not without a saved session, nor once logged in.
     login_proxy::SessionLoginRecovery noHash;
-    noHash.onBlocked(login_proxy::LoginKind::kSession, noHash.onLoginStarted());
+    blockOne(noHash, login_proxy::LoginKind::kSession, true);
     QVERIFY(!noHash.takeRetry(true, false, false));
     login_proxy::SessionLoginRecovery loggedIn;
-    loggedIn.onBlocked(login_proxy::LoginKind::kSession, loggedIn.onLoginStarted());
+    blockOne(loggedIn, login_proxy::LoginKind::kSession, true);
     QVERIFY(!loggedIn.takeRetry(true, true, true));
 }
 
 void TestProxySettings::testNoRetryWhileInvalidOrAfterLogout()
 {
     login_proxy::SessionLoginRecovery recovery;
-    recovery.onBlocked(login_proxy::LoginKind::kSession, recovery.onLoginStarted());
+    blockOne(recovery, login_proxy::LoginKind::kSession, true);
     // Still invalid: no request goes out, the retry waits.
     for (int i = 0; i < 5; ++i) {
         QVERIFY(!recovery.takeRetry(false, true, false));
@@ -252,8 +265,8 @@ void TestProxySettings::testNoRetryWhileInvalidOrAfterLogout()
     QVERIFY(!recovery.takeRetry(true, true, false));
     // A login of the user's own replaces the one waiting.
     login_proxy::SessionLoginRecovery replaced;
-    replaced.onBlocked(login_proxy::LoginKind::kSession, replaced.onLoginStarted());
-    replaced.onLoginStarted();
+    blockOne(replaced, login_proxy::LoginKind::kSession, true);
+    replaced.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
     QVERIFY(!replaced.takeRetry(true, true, false));
 }
 
@@ -261,20 +274,69 @@ void TestProxySettings::testCredentialLoginIsNotRetried()
 {
     // Credentials, 2FA and signup: never made again automatically (the engine clears them).
     login_proxy::SessionLoginRecovery recovery;
-    recovery.onBlocked(login_proxy::LoginKind::kCredentials, recovery.onLoginStarted());
+    blockOne(recovery, login_proxy::LoginKind::kCredentials, true);
     QVERIFY(!recovery.isPending());
     QVERIFY(!recovery.takeRetry(true, true, false));
+}
+
+// The reviewer's case: a session login, then a credential login before the first answered. Before,
+// both shared one generation and the engine's current kind decided: the session login's blocked
+// result could be taken for the credential login's (or the reverse). Now each result goes to the
+// oldest attempt in flight, judged by its own kind and the proxy it started with, and only an
+// unambiguous one (a single attempt in flight) arms the retry.
+void TestProxySettings::testOverlappingLoginsKeepTheirOwnIdentity()
+{
+    login_proxy::SessionLoginRecovery recovery;
+    const auto session = recovery.onLoginStarted(login_proxy::LoginKind::kSession, true);
+    const auto credentials = recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, true);
+    QVERIFY(session.id != credentials.id);
+    QCOMPARE(recovery.inFlight(), size_t(2));
+    login_proxy::LoginAttempt first;
+    bool isUnambiguous = true;
+    QVERIFY(recovery.onResult(first, isUnambiguous));
+    QCOMPARE(first.id, session.id);
+    QVERIFY(first.kind == login_proxy::LoginKind::kSession);
+    QVERIFY(!isUnambiguous);
+    recovery.onBlocked(first, isUnambiguous);
+    QVERIFY(!recovery.isPending());  // ambiguous: a missed retry at worst, never a replay
+    login_proxy::LoginAttempt second;
+    QVERIFY(recovery.onResult(second, isUnambiguous));
+    QCOMPARE(second.id, credentials.id);
+    QVERIFY(second.kind == login_proxy::LoginKind::kCredentials && isUnambiguous);
+    recovery.onBlocked(second, isUnambiguous);
+    QVERIFY(!recovery.isPending());  // credentials are never sent again
+    QVERIFY(!recovery.onResult(second, isUnambiguous));  // nothing left in flight
+}
+
+// Judged by the proxy the attempt started with: an attempt that started with a valid proxy (fixed or
+// changed since) arms no retry, and one that started with the invalid proxy does even if the proxy
+// changed before its result.
+void TestProxySettings::testBlockedResultUsesTheAttemptsProxy()
+{
+    login_proxy::SessionLoginRecovery valid;
+    blockOne(valid, login_proxy::LoginKind::kSession, false);
+    QVERIFY(!valid.isPending());
+    login_proxy::SessionLoginRecovery invalid;
+    blockOne(invalid, login_proxy::LoginKind::kSession, true);
+    QVERIFY(invalid.isPending());
 }
 
 void TestProxySettings::testStaleBlockedResultIsIgnored()
 {
     login_proxy::SessionLoginRecovery recovery;
-    const uint64_t before = recovery.onLoginStarted();
+    recovery.onLoginStarted(login_proxy::LoginKind::kSession, true);
     recovery.onLogout();
-    QVERIFY(!recovery.isCurrent(before));
-    recovery.onBlocked(login_proxy::LoginKind::kSession, before);
+    // A result arriving after the logout is attributed to nothing.
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    QVERIFY(!recovery.onResult(attempt, isUnambiguous));
     QVERIFY(!recovery.isPending());
     QVERIFY(!recovery.takeRetry(true, true, false));
+    // A login after the logout is not confused with the one before it.
+    const auto after = recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
+    QVERIFY(recovery.onResult(attempt, isUnambiguous));
+    QCOMPARE(attempt.id, after.id);
+    QVERIFY(isUnambiguous && !attempt.isProxyBlocked);
 }
 
 #ifdef CLI_ONLY

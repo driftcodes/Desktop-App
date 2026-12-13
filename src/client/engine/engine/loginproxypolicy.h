@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 // A login that fails because the proxy setting is invalid (an enabled proxy wsnet refuses to use,
 // types::ProxySettings::kBlockedCurlAddress): not an SSL problem, and the "ignore SSL errors" prompt
@@ -26,30 +27,65 @@ inline NoApiConnectivityError mapNoApiConnectivity(bool isProxyEnabled, bool isP
     return isIgnoringSslErrors ? NoApiConnectivityError::kNoApiConnectivity : NoApiConnectivityError::kSslError;
 }
 
+// One login, signup or session login the engine started: what it was and the proxy it started with.
+// Its result is judged by these, not by what the engine is doing (or how the proxy is set) when the
+// result arrives.
+struct LoginAttempt
+{
+    uint64_t id = 0;
+    LoginKind kind = LoginKind::kSession;
+    bool isProxyBlocked = false;  // the proxy was enabled and invalid when it started
+    bool isRetry = false;         // the one session login made again after the proxy was fixed
+};
+
+// The logins in flight. wsnet's login callbacks carry no request identity, and a login cannot be
+// cancelled except by a logout (which drops every callback of the logins before it). So a result is
+// attributed to the oldest attempt in flight (wsnet answers them in the order they were made), and is
+// trusted for a retry only when exactly one attempt was in flight: an ambiguous result can only miss a
+// retry, never make one, and credentials or a signup are never sent again by a retry.
 class SessionLoginRecovery
 {
 public:
-    // A login starts; its result counts only while generation() is still the one it started with.
-    uint64_t onLoginStarted()
+    // A login starts. A login of the user's own replaces a session login waiting for the proxy fix.
+    LoginAttempt onLoginStarted(LoginKind kind, bool isProxyBlocked, bool isRetry = false)
     {
-        isPending_ = false;  // a login of the user's own replaces the one waiting
-        return generation_;
+        isPending_ = false;
+        LoginAttempt a;
+        a.id = ++lastId_;
+        a.kind = kind;
+        a.isProxyBlocked = isProxyBlocked;
+        a.isRetry = isRetry;
+        inFlight_.push_back(a);
+        return a;
     }
-    // A login started in loginGeneration was blocked by the invalid proxy. Only a session login is
-    // made again later; a stale result (a logout since) changes nothing.
-    void onBlocked(LoginKind kind, uint64_t loginGeneration)
+    // A login's final result arrived (success or failure). false: no attempt was in flight (one from
+    // before a logout; ignored).
+    bool onResult(LoginAttempt &attempt, bool &isUnambiguous)
     {
-        if (loginGeneration != generation_) {
+        if (inFlight_.empty()) {
+            return false;
+        }
+        isUnambiguous = inFlight_.size() == 1;
+        attempt = inFlight_.front();
+        inFlight_.erase(inFlight_.begin());
+        return true;
+    }
+    // The attributed attempt was blocked by the invalid proxy it started with. Only a session login is
+    // made again later, only once (not a retry that is blocked again), and only for an unambiguous
+    // result.
+    void onBlocked(const LoginAttempt &attempt, bool isUnambiguous)
+    {
+        if (!isUnambiguous || attempt.kind != LoginKind::kSession || !attempt.isProxyBlocked || attempt.isRetry) {
             return;
         }
-        isPending_ = kind == LoginKind::kSession;
+        isPending_ = true;
     }
-    // Logout, or a login cancelled by the user: nothing is made again, and results of logins
-    // started before are stale.
+    // Logout, or a login cancelled by the user: nothing is made again, and no result of a login
+    // started before is attributed to anything (wsnet drops those callbacks as well).
     void onLogout()
     {
         isPending_ = false;
-        ++generation_;
+        inFlight_.clear();
     }
     // The proxy settings changed: whether to make the one session login now.
     bool takeRetry(bool isProxyUsable, bool hasAuthHash, bool isLoggedIn)
@@ -61,12 +97,12 @@ public:
         return true;
     }
     bool isPending() const { return isPending_; }
-    uint64_t generation() const { return generation_; }
-    bool isCurrent(uint64_t loginGeneration) const { return loginGeneration == generation_; }
+    size_t inFlight() const { return inFlight_.size(); }
 
 private:
     bool isPending_ = false;
-    uint64_t generation_ = 0;
+    uint64_t lastId_ = 0;
+    std::vector<LoginAttempt> inFlight_;
 };
 
 } // namespace login_proxy

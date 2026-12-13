@@ -529,10 +529,14 @@ private:
     std::unique_ptr<SignupCredentials> signupCredentials_;
     // A login blocked by an invalid proxy setting (see login_proxy).
     login_proxy::SessionLoginRecovery sessionLoginRecovery_;
-    login_proxy::LoginKind loginKind_ = login_proxy::LoginKind::kSession;
-    uint64_t loginGeneration_ = 0;
+    // The next session login is the one retry after the proxy was fixed (see SessionLoginRecovery).
+    bool isNextLoginRetry_ = false;
+    // A login request goes out now: recorded with its kind and the proxy it starts with.
+    void onLoginRequestSent(login_proxy::LoginKind kind);
+    // A login's final result arrived: the attempt it is attributed to.
+    bool takeLoginResult(login_proxy::LoginAttempt &attempt, bool &isUnambiguous);
     // true: the failure was reported as blocked by the proxy.
-    bool handleLoginBlockedByProxy();
+    bool handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::LoginAttempt &attempt, bool isUnambiguous);
 
     void doCheckUpdate();
     void loginImpl(bool isUseAuthHash, const QString &username, const QString &password, const QString &code2fa);
