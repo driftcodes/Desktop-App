@@ -50,8 +50,12 @@ with "read, verify and change the code if needed". For each review:
     profiles** (custom configs).
   - **Split tunneling:** **Exclusive** mode, excluding `throne.exe`, `sing-box.exe` and the **VLESS
     server's IP**. (`127.0.0.1` may also be in the exclusion list.) Newer Throne versions run their core
-    as `ThroneCore.exe`. For OpenVPN UDP through SOCKS5 the core must **not** be an excluded app (11.3);
-    the VLESS server IP exclusion then carries Throne's own traffic.
+    as `ThroneCore.exe`. Caution (Phase 1 review): an IP or hostname exclusion applies to **every**
+    program, so excluding a shared CDN address (the ws-tls profile's server is one) lets unrelated
+    programs reach that address outside the VPN. With the core excluded as an app, Throne's own TCP
+    needs no IP exclusion; the next Windows round tests exactly that (core only, no CDN IP or hostname
+    exclusions). OpenVPN UDP through SOCKS5 needs the core **not** excluded (11.3), which is only
+    acceptable with a dedicated (non-shared) server address.
   - **Firewall:** **Always On**, with **Allow LAN Traffic** on.
 - **Goal:** VPN traffic goes OpenVPN TCP → Throne's HTTP proxy → VLESS. With a proxy set, nothing may
   connect directly; failures give clear errors instead of silent direct connections. Split tunneling,
@@ -117,11 +121,16 @@ LAN, RDP-only access) with run #28's build, Throne SOCKS5 `127.0.0.1:2080`, Excl
   non-TCP socket of an excluded app to the physical adapter, so Throne's relay is on the adapter's
   address (dropped by the firewall's block-all when that is not a LAN address) and Throne's internal
   UDP hop to its Xray core at 127.0.0.1 fails (`WSAEADDRNOTAVAIL`). Fallback to TCP worked (error 28).
-- **Workaround that works with no code change:** `ThroneCore.exe` off in Apps, VLESS server IP in IPs &
+- **Setup that made UDP work, no code change:** `ThroneCore.exe` off in Apps, VLESS server IP in IPs &
   Hostnames. Relay on 127.0.0.1 (covered by the existing 127/8 permit), UDP connects with the firewall on
-  and with Always On. So the planned relay permit (5.13) is **not needed** for this setup.
-- Reality server drops UDP/443 (QUIC block): Automatic mode loses 30 s and all UDP (question 4
-  behaviour); manual UDP:1194 works.
+  and with Always On. So the planned relay permit (5.13) is **not needed** for this setup. **Not a
+  general recommendation:** an IP/hostname exclusion applies to every program; with a shared CDN address
+  it lets unrelated traffic bypass the VPN. Only for a dedicated server address (user guide).
+- REALITY profile: OpenVPN UDP:443 got no answer (observed silence) while other UDP through the same
+  profile worked; Automatic mode lost 30 s and all UDP (question 4 behaviour); manual UDP:1194 works.
+  The profile uses flow `xtls-rprx-vision` (no mux); Xray's Vision flow refuses UDP/443 unless the flow
+  is `xtls-rprx-vision-udp443`, the likely cause. Not confirmed (nothing in Xray's log at its level);
+  not a proven server policy.
 - Phase 1 (API via proxy, `NO_PROXY`, disconnect transitions), phase 2 errors, HTTP round, DNS leak
   checks: pass. Follow-up 1's race was not provoked (no API request in the disconnect windows).
 - Not run: reboot/Always On at boot, helper restart, router-DNS outage, Allow LAN, network pull.
@@ -647,12 +656,14 @@ Proxy plan (this session):
   only (the flag reads false elsewhere).
 - **The firewall permit for the UDP relay is deliberately missing.** The VM trace (11.3) showed it is
   not needed when Throne's core is not an excluded app (relay on 127.0.0.1), and useless when it is
-  (Throne's UDP broken by the split-tunnel bind redirect). The documented setup for UDP is therefore:
-  core out of the Apps list, VLESS server IP in the IP list (user guide). Making UDP work with the core
+  (Throne's UDP broken by the split-tunnel bind redirect). UDP therefore needs the core out of the
+  Apps list and the server address in the IP list, which the user guide limits to dedicated server
+  addresses (an IP/hostname exclusion applies to every program). Making UDP work with the core
   excluded would need a split-tunnel change (e.g. not redirecting excluded apps' loopback UDP), which
   touches the callout driver setup: discuss with the user first.
-- **Automatic mode drops all UDP after one silent UDP attempt** (question 4). On the VM a VLESS server
-  that blocks only UDP/443 cost 30 s and lost UDP although UDP:1194 worked. Revisit only if the user
+- **Automatic mode drops all UDP after one silent UDP attempt** (question 4). On the VM a profile on
+  which UDP/443 got no answer (likely Xray Vision's UDP/443 refusal) cost 30 s and lost UDP although
+  UDP:1194 worked. Deferred in Phase 1 (C3). Revisit only if the user
   wants it (e.g. try the next UDP port before giving up on UDP).
 - **Cancelling a submitted DNS lookup restarts the other outstanding lookups** (c-ares has no per-query
   cancel): each is sent once more per restart, to the DNS servers configured now; its caller sees one
@@ -805,7 +816,9 @@ Phase 3 trace with Throne's core excluded as an app (item 8/9):
   UDP (STUN through it saw the VLESS exit). Note: DNS queries are no UDP test through Throne, sing-box
   answers port 53 itself.
 
-With the workaround (core not excluded, VLESS server IP excluded):
+With the workaround (core not excluded, VLESS server IP excluded; note that the ws-tls server's
+address is a shared CDN address, so this exclusion also let any other program reach it outside the
+VPN, see the user guide):
 
 | Test | Result |
 |---|---|
@@ -820,7 +833,7 @@ With the workaround (core not excluded, VLESS server IP excluded):
 | Invalid proxy | GUI refuses an empty address; None → SOCKS5 keeps the old fields; the invalid state was seen in the real setup's log (requests refused, not direct) |
 | HTTP proxy: Automatic / manual UDP / imported UDP / imported TCP | TCP / refused / refused / connects |
 | Always On: connect, disconnect | UDP connects; after Disconnect firewall stays on, DNS and direct HTTPS blocked |
-| reality profile (its IP excluded) | UDP through Throne works, but OpenVPN UDP:443 unanswered (server blocks UDP/443) → TCP after 30 s; manual UDP:1194 connects |
+| reality profile (its IP excluded) | UDP through Throne works (STUN), but OpenVPN UDP:443 got no answer → TCP after 30 s; manual UDP:1194 connects. Profile flow `xtls-rprx-vision`, no mux: Vision's UDP/443 refusal is the likely cause (not confirmed) |
 
 Not run there: reboot / Always On at boot and helper restart (lockout risk), router-DNS outage, Allow
 LAN, network pull. They still need the user's home PC.

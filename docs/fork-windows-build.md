@@ -223,7 +223,7 @@ Emergency Connect is unchanged and never uses the proxy.
   and turns split tunneling off in Preferences: your settings and exclusions are kept for the next
   attempt. Without a proxy, or in Inclusive mode, the official app's handling is unchanged.
   "Applied" means the helper has received exactly your settings: the mode, the excluded programs,
-  and the excluded IP and hostname lists (such as the VLESS server's). It also means every excluded
+  and the excluded IP and hostname lists. It also means every excluded
   program that exists has been identified by Windows, and every valid excluded IP has its route in
   place. If not (for example, the helper service restarted and lost them), the app sends them again
   once before giving up.
@@ -293,25 +293,36 @@ with other Throne versions) is in the Apps list, that applies to Throne's UDP so
 The attempt then ends with "did not answer … over UDP" and moves on to OpenVPN TCP after about 30
 seconds. With Windscribe disconnected the same Throne carries UDP normally.
 
-**Setup that works:** in Split Tunneling, leave Throne's core **out** of the Apps list (or turn its
-switch off) and put the **VLESS server's IP address** in IPs & Hostnames instead. Throne then offers
-its relay on `127.0.0.1` (already allowed by the firewall, no extra rule needed), and OpenVPN UDP
-connects through Throne with the firewall on, also with Always On. Tested: built-in servers in
-Automatic and Manual mode, an imported UDP-only profile, and DNS leak checks while connected and
-disconnected. Things to know about this setup:
-- The IP in the list must be the one Throne actually dials. A server behind a CDN can change address;
-  if it does, Throne's traffic goes into the VPN tunnel and connecting fails. Add the IP of every
-  Throne profile you use.
-- Throne loses the DNS exemption that excluded apps have: while Windscribe is not connected with the
-  firewall on, Throne cannot look up names through your DNS servers. Use IP addresses in Throne's
-  profiles, or let Throne resolve through its own server.
+**The recommended setup stays: Throne's core in the Apps list, and OpenVPN TCP.** Leave the UDP
+option off. The test showed one way to make UDP work, but it has a privacy cost, so only use it in the
+narrow case below.
 
-**Servers that block UDP port 443.** Some VLESS servers drop UDP to port 443 (to block QUIC). Then
-OpenVPN UDP on port 443 gets no answer; Automatic mode waits about 30 seconds and goes on with OpenVPN
-TCP, skipping the other UDP ports. Choosing OpenVPN UDP manually with another port (for example 1194)
-works in that case.
+**What makes UDP work, and its cost.** Take Throne's core **out** of the Apps list and put the VLESS
+server's address in IPs & Hostnames instead. Throne then offers its relay on `127.0.0.1` (already allowed
+by the firewall), and OpenVPN UDP connected through Throne with the firewall on, also with Always On.
+But an entry in IPs & Hostnames is not limited to Throne: **every program** on the PC reaches that
+address outside the VPN. A hostname entry is no narrower, because Windscribe turns it into IP addresses
+too.
+- **Never do this for a server behind a CDN or any shared address** (a `ws`/`grpc` profile through
+  Cloudflare, CloudFront and similar). Such an address also serves many unrelated websites, so a
+  browser or any other program visiting one of them would bypass the VPN and show your real address.
+  A CDN address can also change, after which Throne's own traffic enters the tunnel and connecting
+  fails.
+- Only consider it for a VLESS server on an address that serves nothing but your own server (for
+  example a REALITY server on its own VPS address). Even then, all traffic to that address from any
+  program bypasses the VPN.
+- From reading the code (not measured): the DNS leak filter lets excluded programs use the system DNS
+  servers, and Throne loses that once it is no longer in the Apps list. Profiles that use IP addresses,
+  or that resolve through Throne's own remote DNS, are not affected.
 
-Leave the option off for everyday use unless the setup above suits you.
+**Seen in the test: no answer on UDP port 443.** With the REALITY profile (flow `xtls-rprx-vision`, no
+multiplexing), OpenVPN UDP to port 443 got no answer, while other UDP through the same profile worked
+(UDP to port 1194, and a STUN test). Automatic mode waited about 30 seconds and went on with OpenVPN TCP,
+skipping the other UDP ports. Choosing OpenVPN UDP manually with port 1194 connected. The likely cause is
+on the client side: Xray's Vision flow is documented to refuse UDP to port 443 (to push browsers off
+QUIC) unless the flow is `xtls-rprx-vision-udp443`. That was not confirmed in this test (Xray logged
+nothing at its log level), so check the profile's flow and multiplexing settings before blaming the
+server.
 
 ### Reconnecting
 
