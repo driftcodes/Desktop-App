@@ -476,7 +476,7 @@ credentials, helper refusals and the INI rule apply to them too).
 | Engine | `src/client/engine/engine/engine.{h,cpp}`, `requestproxysettings.h`, `firewall/firewallpolicy.{h,cpp}`, `firewall/firewallcontroller*.{h,cpp}`, `firewall/firewallexceptions.{h,cpp}`, `helper/helper_win.{h,cpp}` (note: includes `"../firewall/firewallpolicy.h"`), `connectionmanager/*` (attempt gate, `classifyconnecterror.cpp`, connectors), `customconfigs/ovpnroutingpolicy.*`, `locationsmodel/*`, `ping/pingmanager.*` |
 | Enums / messages | `src/client/client-common/types/enums.h` (ConnectError 20–24), `src/client/frontend/gui/mainwindow.cpp`, `src/windscribe-cli/strings.cpp` |
 | Proxy (phases 1-3) | `cmake/fetch_wsnet.cmake`, `cmake/apply_wsnet_patches.cmake`, `cmake/wsnet-patches/*`, `src/client/client-common/types/proxysettings.{h,cpp}`, `src/client/engine/engine/proxy/{socks5handshake,proxycarriage}.h`, `connectors/openvpn/proxycredentialprompt.h`, `connectors/openvpn/openvpnconnection.cpp` (probe, gate), `connectionmanager.cpp` (`handleSocksUdpFailure`), `attemptstrategy/*`, `src/helper/common/openvpn_proxy_args.h`, `utils/extraconfig.{h,cpp}` |
-| Tests | `src/helper/windows/tests/scopedpermits.test.cpp` (portable, VERIFY-style, ~43 tests), `src/helper/windows/tests/openvpnproxyargs.test.cpp` (portable), `src/client/engine/engine/proxy/tests/proxyprotocols.test.cpp` (portable + QtCore/Network), `src/client/client-common/tests/proxysettings.test.{h,cpp}` (Qt Test, 18; 21 with `CLI_ONLY`), `src/client/engine/engine/firewall/tests/firewallpolicy.test.{h,cpp}` (Qt Test, 40 tests), `connectionmanager/tests/*`, `customconfigs/tests/*`, `locationsmodel/tests/*`, `tools/wsnet-patch-tests/` (Google Test, Linux only) |
+| Tests | `src/helper/windows/tests/scopedpermits.test.cpp` (portable, VERIFY-style, ~43 tests), `src/helper/windows/tests/openvpnproxyargs.test.cpp` (portable), `src/client/engine/engine/proxy/tests/proxyprotocols.test.cpp` (portable + QtCore/Network), `src/client/engine/engine/proxy/tests/proxyowner.test.cpp` (portable), `src/client/engine/engine/tests/shutdownawarewait.test.cpp` (portable, bounded, CTest timeout 60 s), `src/client/client-common/tests/proxysettings.test.{h,cpp}` (Qt Test, 18; 21 with `CLI_ONLY`), `src/client/engine/engine/firewall/tests/firewallpolicy.test.{h,cpp}` (Qt Test, 40 tests), `connectionmanager/tests/*`, `customconfigs/tests/*`, `locationsmodel/tests/*`, `tools/wsnet-patch-tests/` (Google Test, Linux only) |
 | CI | `.github/workflows/windows-installer.yml` |
 | Docs | `docs/fork-windows-build.md` (user guide), this file |
 
@@ -570,8 +570,8 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   `install_wintun.py`, `install_wstunnel.py`; `python tools/build_all.py --build-app --build-installer
   --dev-mode` (or `--sign-app --sign-installer`); signature check (signed only); OpenVPN proxy smoke
   test (HTTP, SOCKS, SOCKS + `stdin`); upload installer artifact; build and run unit tests via ctest
-  (regex includes `firewallpolicy|scopedpermits|openvpnproxyargs|proxyprotocols|proxysettings` and the
-  connection-manager suites). The wsnet patch is applied during configure (a patch that does not apply
+  (regex includes `firewallpolicy|scopedpermits|openvpnproxyargs|proxyprotocols|proxyowner|
+  shutdownawarewait|proxysettings` and the connection-manager suites). The wsnet patch is applied during configure (a patch that does not apply
   fails the build early).
 - With the cache warm a full run takes about 28 minutes (build ~15 min, tests ~11 min).
 - The "Run workflow" button does not appear because the workflow file is not on the default branch.
@@ -585,7 +585,8 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   `gh api repos/driftcodes/Desktop-App/actions/jobs/<job_id>/logs`; artifacts:
   `gh api repos/driftcodes/Desktop-App/actions/runs/<run_id>/artifacts`.)
 - Run history: #24 success (`f84729a`); #25 and #26 cancelled by the user (code was still changing);
-  **#27 success (`c2d353c`)**; **#28 success (`1fdc35f`, the proxy phases 1-3 after five audits)**.
+  **#27 success (`c2d353c`)**; **#28 success (`1fdc35f`, the proxy phases 1-3 after five audits)**; #29 (`0c26ef13`, Phase 1
+  stabilisation and its review fixes) dispatched 2026-12-12, result not recorded here yet.
   Earlier runs were push-triggered and mostly superseded.
 - The vcpkg binary cache is evicted by GitHub after 7 days without use; the next run then compiles all
   dependencies from source (run #28: the build step took ~80 minutes instead of ~15). Tell the user to
@@ -815,9 +816,11 @@ If something fails, ask for: the Wireshark capture (or the packet lines), the cl
 
 ### 11.4 Phase 1 (stabilisation, 2026-12-12) and the next Windows regression checklist
 
-Commits after `6e3031ee` (not built on CI yet; build only on the user's "start the build"):
-docs (shared CDN exclusions, T20 as observed silence), C2 refusal wording, wsnet patch tests' hook
-race (test-only), C1 proxy-owner warning, engine cleanup deadlock.
+Commits after `6e3031ee`, up to `0c26ef13` (CI run #29 dispatched on it by the user's "start the
+build"): docs (shared CDN exclusions, T20 as observed silence), C2 refusal wording, wsnet patch tests'
+hook race (test-only), C1 proxy-owner warning, engine cleanup deadlock; then the independent review's
+fixes: test callback lifetimes and a fully bounded shutdown test (test-only, `a6e09799`), and a
+conditional TCP-fallback wording plus a lookup that never waits on a network path (`0c26ef13`).
 
 - **Test hooks (test-only):** `proxied_requests.test.cpp` assigned curl/resolver hooks (plain
   `std::function`) after `init()` started the worker threads, which iterate even when idle: a data race.
