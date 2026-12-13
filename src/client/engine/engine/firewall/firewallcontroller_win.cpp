@@ -46,17 +46,32 @@ bool FirewallController_win::isFirewallComplete() const
     return isLastApplyComplete_;
 }
 
+protection_report::FirewallOffResult FirewallController_win::lastFirewallOffResult() const
+{
+    QMutexLocker locker(&mutex_);
+    return lastOffResult_;
+}
+
 void FirewallController_win::firewallOff()
 {
     QMutexLocker locker(&mutex_);
     FirewallController::firewallOff();
-    if (isStateChanged())
-    {
-        qCInfo(LOG_FIREWALL_CONTROLLER) << "firewall disabled";
-        helper_->firewallOff();
-        isLastApplyComplete_ = true;
+    if (!isStateChanged()) {
+        lastOffResult_ = protection_report::FirewallOffResult::kRemoved;  // already off (committed)
+        commitFirewallOff();
+        return;
     }
-    commitFirewallOff();
+    qCInfo(LOG_FIREWALL_CONTROLLER) << "firewall disabled";
+    lastOffResult_ = helper_->firewallOff();
+    isLastApplyComplete_ = true;
+    if (lastOffResult_ == protection_report::FirewallOffResult::kRemoved) {
+        commitFirewallOff();
+    } else {
+        // Not known to be off: the next firewallOn or firewallOff is sent whatever it is (a firewallOn
+        // with the same parameters as before must replace the recorded off, or a restore would replay it).
+        qCWarning(LOG_FIREWALL_CONTROLLER) << "firewall off not confirmed by the helper (" << static_cast<int>(lastOffResult_) << ")";
+        invalidateCommittedState();
+    }
 }
 
 bool FirewallController_win::firewallActualState()

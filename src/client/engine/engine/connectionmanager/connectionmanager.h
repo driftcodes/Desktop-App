@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../../../helper/common/protection_report.h"
 #include <functional>
 
 #include <QElapsedTimer>
@@ -48,9 +49,16 @@ public:
     // with ConnectError::kDnsLeakProtectionFailed. Engine uses it on Windows to require the proxied
     // DNS leak filter's not-connected rules.
     void setAttemptGate(std::function<bool(bool isProxied)> gate) { attemptGate_ = std::move(gate); }
+    // Asked before an attempt this class starts on its own (not one of the user's connect requests):
+    // true holds it, before anything reaches the network, until resumeDeferredAttempt(). Engine uses it
+    // on Windows while the helper's recovery after a restart is outstanding.
+    void setRecoveryHold(std::function<bool()> hold) { recoveryHold_ = std::move(hold); }
+    // Starts the held attempt, once; false if none is held (a disconnect or a new request cancels it).
+    bool resumeDeferredAttempt();
 
     void clickDisconnect(DISCONNECT_REASON reason = DISCONNECTED_BY_USER);
-    void reconnect();
+    // false: nothing to reconnect (no dialed connector).
+    bool reconnect();
     void blockingDisconnect(bool isSleepEvent);
     bool isDisconnected();
     // The connector was asked to go down and its disconnected() has not arrived yet -- a window in
@@ -146,6 +154,8 @@ private slots:
 
 private:
     std::function<bool(bool isProxied)> attemptGate_;
+    std::function<bool()> recoveryHold_;
+    protection_report::DeferredAttempt deferredAttempt_;
 #ifdef WINDSCRIBE_BUILD_TESTS
     // Tests use real QTimers: they read timer state directly and simulate expiry by invoking the
     // timeout slots (stopping single-shot timers first, matching what a real expiry leaves behind).

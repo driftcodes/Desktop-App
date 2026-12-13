@@ -21,7 +21,8 @@ public:
 
     // Windows: this client's state was restored into (or first found in) helper instance id; commands
     // that change state go to it again (see protection_report::InstanceGate).
-    virtual void onInstanceRestored(const std::string &instanceId) { (void)instanceId; }
+    // false: refused (instanceId is not the instance the pipe is connected to now).
+    virtual bool onInstanceRestored(const std::string &instanceId) { (void)instanceId; return true; }
     // Windows: a helper instance this client has not restored its state into answers: commands that
     // change state are refused (not sent) until it has.
     virtual bool isRestoreRequired() const { return false; }

@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QSet>
 #include "api_responses/staticips.h"
+#include "../../../../helper/common/protection_report.h"
 
 class IHelper;
 
@@ -26,6 +27,8 @@ public:
     // Whether the helper applied the last firewallOn completely (Windows: including the DNS baseline
     // that keeps DNS off the LAN). An incomplete one is not committed, so the next update resends it.
     virtual bool isFirewallComplete() const { return true; }
+    // What the last firewallOff that was sent came to (Windows; elsewhere a sent removal counts as done).
+    virtual protection_report::FirewallOffResult lastFirewallOffResult() const { return protection_report::FirewallOffResult::kRemoved; }
     // Whether the firewall was last asked to be on (by firewallOn) rather than off: tells a firewall
     // that is intentionally off from one that should be on but is not (or whose state is unknown).
     bool isFirewallWanted() const { return isWanted_; }

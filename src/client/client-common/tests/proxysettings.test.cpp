@@ -340,14 +340,28 @@ void TestProxySettings::testStaleBlockedResultIsIgnored()
 }
 
 namespace {
+// A final blocked result of the one attempt in flight.
+struct LoginAttemptSink
+{
+    static void block(login_proxy::SessionLoginRecovery &recovery)
+    {
+        login_proxy::LoginAttempt attempt;
+        bool isUnambiguous = false;
+        if (recovery.onResult(attempt, isUnambiguous)) {
+            recovery.onBlocked(attempt, isUnambiguous);
+        }
+    }
+};
 // Engine's login handling reduced to what the review checks: the session login's one retry (checked
 // when the proxy changes and when the blocked result arrives), the credentials held for a login or
-// signup waiting for its token, and how many times credentials were sent.
+// signup waiting for its token (login_proxy::LoginWork, as Engine), and how many times credentials were
+// sent. Logout is Engine::cancelLoginWork's LoginWork::cancel().
 struct FakeLoginEngine
 {
     login_proxy::SessionLoginRecovery recovery;
+    login_proxy::LoginWork work{recovery};
     bool isProxyUsable = false;
-    bool hasLoginCredentials = false;
+    bool hasLoginCredentials = false;  // Engine's loginCredentials_ pointer
     int sessionLoginsSent = 0;
     int credentialSends = 0;
     int ignoredTokenResults = 0;
@@ -360,6 +374,7 @@ struct FakeLoginEngine
     login_proxy::LoginAttempt startCredentials()
     {
         hasLoginCredentials = true;  // held until the token result continues the login
+        work.begin();
         return recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, !isProxyUsable);
     }
     void retryIfUsable()
@@ -384,6 +399,7 @@ struct FakeLoginEngine
         recovery.onBlocked(attempt, isUnambiguous);
         if (login_proxy::shouldDropCredentialsOnBlocked(attempt, isUnambiguous)) {
             hasLoginCredentials = false;
+            work.onCredentialsUsed();
         }
         retryIfUsable();
     }
@@ -396,11 +412,13 @@ struct FakeLoginEngine
         }
         ++credentialSends;
         hasLoginCredentials = false;  // sent once, then dropped
+        work.onCredentialsUsed();
     }
+    // Engine::cancelLoginWork: LoginWork::cancel() (the recovery's reset included), then the pointers.
     void logout()
     {
-        recovery.onLogout();
-        hasLoginCredentials = false;
+        work.cancel();
+        hasLoginCredentials = work.isHeld();
     }
 };
 } // namespace
@@ -480,6 +498,45 @@ void TestProxySettings::testObsoleteCredentialCallbacksAreDiscarded()
     QVERIFY(login_proxy::shouldDropCredentialsOnBlocked(credentials, true));
     QVERIFY(!login_proxy::shouldDropCredentialsOnBlocked(credentials, false));
     QVERIFY(!login_proxy::shouldDropCredentialsOnBlocked(session, true));
+}
+
+void TestProxySettings::testLogoutInvalidatesPendingLoginWork()
+{
+    // A login waiting for connectivity, logged out: its completion (connectivity back) is stale.
+    login_proxy::SessionLoginRecovery recovery;
+    login_proxy::LoginWork work(recovery);
+    const uint64_t waiting = work.begin();
+    QVERIFY(work.isCurrent(waiting) && work.isHeld());
+    recovery.onLoginStarted(login_proxy::LoginKind::kSession, true);
+    LoginAttemptSink::block(recovery);
+    QVERIFY(recovery.isPending());
+    work.cancel();
+    QVERIFY(!work.isCurrent(waiting));
+    QVERIFY(!work.isHeld());               // the credentials are dropped
+    QVERIFY(!recovery.isPending());        // the session retry is forgotten
+    QCOMPARE(recovery.inFlight(), size_t(0));
+    QVERIFY(!recovery.takeRetry(true, true, false));
+    // A token or captcha completion without a generation: nothing held, nothing sent.
+    QVERIFY(!login_proxy::hasCredentialsForToken(work.isHeld(), false));
+    // A new attempt started before the old completion arrives: the old one stays stale.
+    const uint64_t fresh = work.begin();
+    QVERIFY(!work.isCurrent(waiting));
+    QVERIFY(work.isCurrent(fresh));
+    // Its credentials sent: a late duplicate completion of it is stale too.
+    work.onCredentialsUsed();
+    QVERIFY(!work.isCurrent(fresh));
+    // The once-only session retry still works after a logout.
+    recovery.onLoginStarted(login_proxy::LoginKind::kSession, true);
+    LoginAttemptSink::block(recovery);
+    QVERIFY(recovery.takeRetry(true, true, false));
+    QVERIFY(!recovery.takeRetry(true, true, false));
+    // Through the fake engine: logout while a credentials attempt waits, then a late token.
+    FakeLoginEngine e;
+    e.startCredentials();
+    e.logout();
+    QVERIFY(!e.hasLoginCredentials);
+    e.onTokenResult();
+    QCOMPARE(e.credentialSends, 0);
 }
 
 #ifdef CLI_ONLY

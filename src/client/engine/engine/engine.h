@@ -368,6 +368,8 @@ private:
     void initPart2();
     void updateProxySettings();
     void retryBlockedSessionLogin();
+    // firewallController_->firewallOff() and the state it came to (Windows: "off" only once removed).
+    void turnFirewallOff();
     // The connected state's firewall request (firewall_policy::applyConnectedState).
     void applyConnectedFirewall();
     // Points the engine's own traffic (API, firewall proxy exception, imported-server probes) at
@@ -401,6 +403,11 @@ private:
     // A tunnel lost with the helper's restart: reconnected only once the restore is confirmed.
     protection_report::ReconnectAfterRestore reconnectAfterRestore_;
     void reconnectIfRestoreConfirmed();
+    // The helper unreachable, a restore required, or the protection not confirmed: automatic attempts wait.
+    bool isHelperRecoveryOutstanding() const;
+    // A firewallOff the helper did not confirm: claimed only once a report finds the firewall gone.
+    protection_report::FirewallOffConfirmation firewallOffConfirmation_;
+    void confirmFirewallOffIfDone(bool isConfirmed, bool hasReport, const ProtectionReport &report);
     // Bumped when another instance answers and with every restore scheduled: a timer of an older
     // generation does nothing when it fires.
     quint64 restoreGeneration_ = 0;
@@ -533,6 +540,9 @@ private:
     std::unique_ptr<SignupCredentials> signupCredentials_;
     // A login blocked by an invalid proxy setting (see login_proxy).
     login_proxy::SessionLoginRecovery sessionLoginRecovery_;
+    // Generation of the credentials work; cancelLoginWork() ends it (logout).
+    login_proxy::LoginWork loginWork_{sessionLoginRecovery_};
+    void cancelLoginWork();
     // The next session login is the one retry after the proxy was fixed (see SessionLoginRecovery).
     bool isNextLoginRetry_ = false;
     // A login request goes out now: recorded with its kind and the proxy it starts with.

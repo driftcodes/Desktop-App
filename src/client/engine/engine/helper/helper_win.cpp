@@ -1,7 +1,10 @@
 #include "helper_win.h"
 
 #include <basetsd.h>
+#include <winsock2.h>
+#include <ws2ipdef.h>
 #include <iphlpapi.h>
+#include <netioapi.h>  // MIB_IF_ROW2, GetIfEntry2 (not pulled in by iphlpapi.h under these flags)
 
 #include "../../../../helper/common/helper_commands.h"
 #include "convert_utils.h"
@@ -269,7 +272,7 @@ bool Helper_win::firewallOn(const QString &connectingIp, const QStringList &ips,
     return isComplete;
 }
 
-void Helper_win::firewallOff()
+protection_report::FirewallOffResult Helper_win::firewallOff()
 {
     const std::string pars = serializeCommandPars();
     recordSent(kStepFirewall, HelperCommand::firewallOff, pars);
@@ -278,12 +281,18 @@ void Helper_win::firewallOff()
         wanted_.isFirewallOn = false;
     }
     auto result = sendSerialized(HelperCommand::firewallOff, pars);
-    bool isOff = true;
-    deserializeAnswer(result, isOff);
-    if (!isOff) {
+    bool isOff = false;
+    const bool isParsed = deserializeAnswer(result, isOff);
+    const auto offResult = protection_report::firewallOffResult(isParsed, isOff);
+    if (offResult == protection_report::FirewallOffResult::kNotSent) {
+        // Refused before this client's restore (or the pipe broke): recorded above, so the restore
+        // carries it to the current instance.
+        qCCritical(LOG_BASIC) << "firewallOff: not sent (no answer); the restore carries it";
+    } else if (offResult == protection_report::FirewallOffResult::kPending) {
         // The helper keeps the firewall whole (and its DNS baseline) and retries the removal.
         qCCritical(LOG_BASIC) << "firewallOff: the helper could not remove the firewall completely; it retries";
     }
+    return offResult;
 }
 
 bool Helper_win::firewallActualState()

@@ -18,6 +18,7 @@ public:
     void firewallOff() override;
     bool firewallActualState() override;
     bool isFirewallComplete() const override;
+    protection_report::FirewallOffResult lastFirewallOffResult() const override;
 
     bool whitelistPorts(const api_responses::StaticIpPortsVector &ports) override;
     bool deleteWhitelistPorts() override;
@@ -29,4 +30,5 @@ private:
     Helper *helper_;
     mutable QMutex mutex_;
     bool isLastApplyComplete_ = true;
+    protection_report::FirewallOffResult lastOffResult_ = protection_report::FirewallOffResult::kRemoved;
 };

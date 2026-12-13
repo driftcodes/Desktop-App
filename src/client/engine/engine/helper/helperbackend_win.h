@@ -24,7 +24,7 @@ public:
     bool reinstallHelper() override;
 
     std::string sendCmd(int cmdId, const std::string &data) override;
-    void onInstanceRestored(const std::string &instanceId) override;
+    bool onInstanceRestored(const std::string &instanceId) override;
     bool isRestoreRequired() const override;
     std::string restoredInstanceId() const override;
     // What a command is to the instance gate (protection_report::isSentBeforeRestore).

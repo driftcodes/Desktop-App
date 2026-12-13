@@ -191,10 +191,16 @@ protection_report::CommandClass HelperBackend_win::commandClass(int cmdId)
     }
 }
 
-void HelperBackend_win::onInstanceRestored(const std::string &instanceId)
+bool HelperBackend_win::onInstanceRestored(const std::string &instanceId)
 {
+    // Under the lock the probes take: checked against the instance the pipe was last found on.
     QMutexLocker locker(&mutex_);
-    gate_.onRestored(instanceId);
+    const bool isAccepted = gate_.onRestored(instanceId);
+    if (!isAccepted) {
+        qCWarning(LOG_IPC) << "HelperBackend_win: a restore acknowledgement for instance" << QString::fromStdString(instanceId)
+                           << "is stale (another instance answers now); commands stay held";
+    }
+    return isAccepted;
 }
 
 bool HelperBackend_win::isRestoreRequired() const

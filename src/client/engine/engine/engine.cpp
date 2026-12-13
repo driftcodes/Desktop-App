@@ -254,14 +254,17 @@ void Engine::continueWithCaptcha(const QString &captchaSolution, const std::vect
         WSNet::instance()->apiResourcersManager()->login(loginCredentials_->username.toStdString(), loginCredentials_->password.toStdString(), loginCredentials_->code2fa.toStdString(),
                                                          loginCredentials_->authToken.toStdString(), captchaSolution.toStdString(), captchaTrailX, captchaTrailY);
         loginCredentials_.reset();  // no longer required
+        loginWork_.onCredentialsUsed();
     } else if (signupCredentials_) {
         WSNet::instance()->apiResourcersManager()->signup(signupCredentials_->username.toStdString(), signupCredentials_->password.toStdString(),
                                                           signupCredentials_->referringUsername.toStdString(), signupCredentials_->email.toStdString(),
                                                           signupCredentials_->voucherCode.toStdString(), signupCredentials_->authToken.toStdString(),
                                                           captchaSolution.toStdString(), captchaTrailX, captchaTrailY);
         signupCredentials_.reset();  // no longer required
+        loginWork_.onCredentialsUsed();
     } else {
-        WS_ASSERT(false);
+        // A captcha answered after its login or signup was cancelled (logout): nothing is sent.
+        qCInfo(LOG_BASIC) << "A captcha answer arrived with no login or signup waiting for it; ignored";
     }
 }
 
@@ -756,6 +759,7 @@ void Engine::initPart2()
     connectionManager_->setAttemptGate([this](bool isProxied) {
         return proxiedDnsLeakFilter_->mayStartAttempt(isProxied) && isFirewallDnsProtected();
     });
+    connectionManager_->setRecoveryHold([this]() { return isHelperRecoveryOutstanding(); });
     // A DNS leak filter kept after a proxied session ended goes off with the firewall.
     connect(this, &Engine::firewallStateChanged, this, [this](bool isEnabled) {
         if (!isEnabled) {
@@ -989,15 +993,41 @@ void Engine::checkHelperProtection()
     } else if (decision == protection_report::HealthCheck::Decision::kNone && !hasReport) {
         qCWarning(LOG_BASIC) << "No (or a malformed) protection report from the helper: not confirmed";
     }
+    confirmFirewallOffIfDone(decision == protection_report::HealthCheck::Decision::kConfirmed, hasReport, report);
     reconnectIfRestoreConfirmed();
     updateProtectionState();
 }
 
+void Engine::confirmFirewallOffIfDone(bool isConfirmed, bool hasReport, const ProtectionReport &report)
+{
+    const bool isAbsent = hasReport && report.firewall == static_cast<int>(protection_report::Check::kAbsent);
+    if (firewallOffConfirmation_.onReport(isConfirmed, isAbsent, !helper_->wantedProtection().isFirewallOn)) {
+        qCInfo(LOG_BASIC) << "The helper confirms the firewall is off";
+        emit firewallStateChanged(false);
+    }
+}
+
+bool Engine::isHelperRecoveryOutstanding() const
+{
+    return protection_report::shouldDeferAutomaticAttempt(true, isRecoveringHelperConnection_,
+                                                          helper_->backend()->isRestoreRequired(), protectionHealth_.state());
+}
+
 void Engine::reconnectIfRestoreConfirmed()
 {
-    if (reconnectAfterRestore_.onState(protectionHealth_.state()) && connectionManager_) {
+    if (!connectionManager_ || isHelperRecoveryOutstanding()) {
+        return;
+    }
+    // An attempt held while the recovery was outstanding (the connector had exited): started once.
+    if (connectionManager_->resumeDeferredAttempt()) {
+        reconnectAfterRestore_.cancel();
+        return;
+    }
+    if (reconnectAfterRestore_.onState(protectionHealth_.state())) {
         qCWarning(LOG_BASIC) << "The restore is confirmed; reconnecting the tunnel that did not survive the helper's restart";
-        connectionManager_->reconnect();
+        if (!connectionManager_->reconnect()) {
+            qCWarning(LOG_BASIC) << "No dialed connector to reconnect (it ended; its redial, if any, was held and started above)";
+        }
     }
 }
 
@@ -1025,10 +1055,20 @@ void Engine::restoreHelperState(const std::string &instanceId)
     if (result.hasReport) {
         onInstanceSeen(result.report.instanceId);
     }
+    const bool isRetargeted = protection_report::isRestoreAnsweredByAnotherInstance(instanceId, result.hasReport,
+                                                                                    result.report.instanceId);
+    if (isRetargeted || (result.isTaken && !helper_->backend()->onInstanceRestored(instanceId))) {
+        // Another instance answers now (it restarted again): not a failed round of this one, and no
+        // success for it is published. The next check targets the instance that answers, now.
+        qCWarning(LOG_BASIC) << "The restore for helper instance" << QString::fromStdString(instanceId)
+                             << "is stale; retargeting the instance that answers now";
+        QTimer::singleShot(0, this, &Engine::checkHelperProtection);
+        updateProtectionState();
+        return;
+    }
     if (result.isTaken) {
         // The helper's keep for this client ended; commands go to this instance again.
         helper_->setKnownInstanceId(instanceId);
-        helper_->backend()->onInstanceRestored(instanceId);
         if (result.isTunnelGone && connectionManager_) {
             // Not before the restore is confirmed: a reconnect would dial out through rules that may
             // be incomplete (the session stays fail-closed until then; disconnect stays available).
@@ -1038,6 +1078,7 @@ void Engine::restoreHelperState(const std::string &instanceId)
     }
     const int nextDelayMs = protectionHealth_.onRestoreResult(instanceId, result.isTaken, result.hasReport, result.report,
                                                               helper_->wantedProtection());
+    confirmFirewallOffIfDone(protectionHealth_.state() == protection_report::State::kConfirmed, result.hasReport, result.report);
     reconnectIfRestoreConfirmed();
     if (protectionHealth_.state() == protection_report::State::kConfirmed) {
         qCInfo(LOG_BASIC) << "This client's state is restored into helper instance" << QString::fromStdString(instanceId)
@@ -1502,9 +1543,22 @@ void Engine::logoutImpl(bool keepFirewallOn)
     }
 }
 
+void Engine::cancelLoginWork()
+{
+    // The work of every login and signup started before: its credentials, its connectivity wait, the
+    // session retry and the attempts in flight. Completions that arrive for it later are ignored.
+    loginWork_.cancel();
+    loginCredentials_.reset();
+    signupCredentials_.reset();
+    if (loginWaitForNetworkConnectivity_) {
+        loginWaitForNetworkConnectivity_->disconnect(this);
+        SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
+    }
+}
+
 void Engine::logoutImplAfterDisconnect(bool keepFirewallOn)
 {
-    sessionLoginRecovery_.onLogout();
+    cancelLoginWork();
     locationsModel_->clear();
 
 #if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
@@ -1524,8 +1578,7 @@ void Engine::logoutImplAfterDisconnect(bool keepFirewallOn)
 
     if (!keepFirewallOn)
     {
-        firewallController_->firewallOff();
-        emit firewallStateChanged(false);
+        turnFirewallOff();
     }
 
     emit logoutFinished();
@@ -1633,9 +1686,28 @@ void Engine::firewallOnImpl()
 
 void Engine::firewallOffImpl()
 {
-    firewallController_->firewallOff();
-    emit firewallStateChanged(false);
+    turnFirewallOff();
     updateFirewallOnBoot();
+}
+
+void Engine::turnFirewallOff()
+{
+    firewallController_->firewallOff();
+#ifdef Q_OS_WIN
+    const auto result = firewallController_->lastFirewallOffResult();
+    if (!firewallOffConfirmation_.onRequested(result)) {
+        // Still on (or not known to be off): said so, and claimed off only once a confirmed report finds
+        // it gone. Refused before this client's restore: the restore carries the request, now.
+        qCWarning(LOG_BASIC) << "Firewall off requested, not confirmed yet (" << static_cast<int>(result)
+                             << "); reported on until a check confirms it is gone";
+        emit firewallStateChanged(true);
+        if (result == protection_report::FirewallOffResult::kNotSent) {
+            QTimer::singleShot(0, this, &Engine::checkHelperProtection);
+        }
+        return;
+    }
+#endif
+    emit firewallStateChanged(false);
 }
 
 void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
@@ -1863,8 +1935,7 @@ void Engine::onConnectionManagerConnected()
                 break;
             case firewall_policy::AutomaticAction::TurnOff:
                 qCDebug(LOG_BASIC) << "Automatic disable firewall after connection";
-                firewallController_->firewallOff();
-                emit firewallStateChanged(false);
+                turnFirewallOff();
                 break;
             case firewall_policy::AutomaticAction::None:
                 break;
@@ -2117,8 +2188,7 @@ void Engine::onConnectionManagerDisconnected(DISCONNECT_REASON reason)
         if (reason == DISCONNECTED_BY_USER && engineSettings_.firewallSettings().mode == FIREWALL_MODE_AUTOMATIC &&
             firewallController_->firewallActualState())
         {
-            firewallController_->firewallOff();
-            emit firewallStateChanged(false);
+            turnFirewallOff();
         }
     }
 
@@ -3167,6 +3237,7 @@ bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::Lo
         // waiting for its token (dropped with it, they would be missing when it arrives).
         loginCredentials_.reset();
         signupCredentials_.reset();
+        loginWork_.onCredentialsUsed();
     }
     emit loginError(LoginResult::kSomeError,
                     "The proxy settings are invalid, so Windscribe cannot reach its servers. Fix them in "
@@ -3253,11 +3324,13 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
                         WSNet::instance()->apiResourcersManager()->login(loginCredentials_->username.toStdString(), loginCredentials_->password.toStdString(), loginCredentials_->code2fa.toStdString(),
                                                                      authToken.token().toStdString());
                         loginCredentials_.reset();
+                        loginWork_.onCredentialsUsed();
                     } else {
                         WSNet::instance()->apiResourcersManager()->signup(signupCredentials_->username.toStdString(), signupCredentials_->password.toStdString(),
                                                                           signupCredentials_->referringUsername.toStdString(), signupCredentials_->email.toStdString(),
                                                                           signupCredentials_->voucherCode.toStdString(), signupCredentials_->authToken.toStdString());
                         signupCredentials_.reset();
+                        loginWork_.onCredentialsUsed();
                     }
                 }
             }
@@ -3847,21 +3920,32 @@ void Engine::loginImpl(bool isUseAuthHash, const QString &username, const QStrin
         loginCredentials_->username = username;
         loginCredentials_->password = password;
         loginCredentials_->code2fa = code2fa;
+        const uint64_t generation = loginWork_.begin();
 
         if (isOnline) {
             callAuthTokenLogin(loginCredentials_->username);
         } else {
-            // wait for network connectivity maximum 10 sec
-            WS_ASSERT(loginWaitForNetworkConnectivity_ == nullptr);
+            // wait for network connectivity maximum 10 sec; a wait of an earlier attempt is retired
+            if (loginWaitForNetworkConnectivity_) {
+                loginWaitForNetworkConnectivity_->disconnect(this);
+                SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
+            }
             loginWaitForNetworkConnectivity_ = new WaitForNetworkConnectivity(this, networkDetectionManager_);
 
-            connect(loginWaitForNetworkConnectivity_, &WaitForNetworkConnectivity::timeoutExpired, [this]() {
+            connect(loginWaitForNetworkConnectivity_, &WaitForNetworkConnectivity::timeoutExpired, this, [this, generation]() {
                 SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
+                if (!loginWork_.isCurrent(generation)) {
+                    return;  // cancelled or replaced since
+                }
                 emit loginError(LoginResult::kNoConnectivity, QString());
             });
 
-            connect(loginWaitForNetworkConnectivity_, &WaitForNetworkConnectivity::connectivityOnline, [this]() {
+            connect(loginWaitForNetworkConnectivity_, &WaitForNetworkConnectivity::connectivityOnline, this, [this, generation]() {
                 SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
+                if (!loginWork_.isCurrent(generation) || !loginCredentials_) {
+                    qCInfo(LOG_BASIC) << "Connectivity is back for a login that was cancelled or replaced; ignored";
+                    return;
+                }
                 callAuthTokenLogin(loginCredentials_->username);
             });
 
@@ -3879,6 +3963,7 @@ void Engine::signupImpl(const QString &username, const QString &password, const 
     signupCredentials_->referringUsername = referringUsername;
     signupCredentials_->email = email;
     signupCredentials_->voucherCode = voucherCode;
+    loginWork_.begin();
 
     callAuthTokenSignup(signupCredentials_->username);
 }

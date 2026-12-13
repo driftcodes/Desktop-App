@@ -118,4 +118,42 @@ private:
     std::vector<LoginAttempt> inFlight_;
 };
 
+// Review round 3, D: the login and signup work that outlives a call (credentials kept for the token
+// result or a captcha, a wait for connectivity) belongs to one generation. cancel() (logout, or a
+// cancelled login) ends it: the credentials are dropped, the session retry and the attempts in flight
+// are forgotten (SessionLoginRecovery::onLogout), and a completion that arrives for it afterwards
+// (token, captcha, connectivity) is ignored, also once a newer attempt has started.
+class LoginWork
+{
+public:
+    explicit LoginWork(SessionLoginRecovery &recovery) : recovery_(recovery) {}
+    // A login or signup with credentials starts: its generation (completions carry it).
+    uint64_t begin()
+    {
+        isHeld_ = true;
+        return ++generation_;
+    }
+    // The credentials were sent (or dropped by a blocked result): nothing of them is used again.
+    void onCredentialsUsed() { isHeld_ = false; }
+    // Logout or cancel.
+    void cancel()
+    {
+        ++generation_;
+        isHeld_ = false;
+        recovery_.onLogout();
+    }
+    // Whether a completion of generation may still use the credentials.
+    bool isCurrent(uint64_t generation) const { return isHeld_ && generation == generation_; }
+    // Whether a completion that carries no generation (wsnet's token and captcha results) may use the
+    // credentials: only while some are held (a cancel drops them; wsnet drops the results of requests
+    // made before a logout).
+    bool isHeld() const { return isHeld_; }
+    uint64_t generation() const { return generation_; }
+
+private:
+    SessionLoginRecovery &recovery_;
+    uint64_t generation_ = 0;
+    bool isHeld_ = false;
+};
+
 } // namespace login_proxy

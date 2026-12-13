@@ -57,7 +57,8 @@ public:
     // false: the helper turned the firewall on without some requested permits (e.g. Windscribe's
     // programs unknown, so windscribeOnlyIps are not permitted at all), or did not answer.
     bool firewallOn(const QString &connectingIp, const QStringList &ips, const QStringList &windscribeOnlyIps, bool bAllowLanTraffic, bool bIsCustomConfig);
-    void firewallOff();
+    // Removed, pending (the helper retries) or not sent (no answer: refused before a restore, or lost).
+    protection_report::FirewallOffResult firewallOff();
     bool firewallActualState();
 
     bool setCustomDnsWhileConnected(unsigned long ifIndex, const QString &overrideDnsIpAddress);

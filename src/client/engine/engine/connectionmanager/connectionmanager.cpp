@@ -65,6 +65,7 @@ void ConnectionManager::clickConnect(const ConnectRequest &req)
 {
     WS_ASSERT(state_ == State::kDisconnected);
 
+    deferredAttempt_.cancel();  // this request supersedes a held one
     lastRequest_ = req;
 
     usernameForCustomOvpn_.clear();
@@ -91,6 +92,7 @@ void ConnectionManager::clickDisconnect(DISCONNECT_REASON reason)
 {
     WS_ASSERT(state_ != State::kSleeping);
 
+    deferredAttempt_.cancel();
     if (state_ != State::kStopping || !pendingOutcome_.isUserInitiated) {
         qCDebug(LOG_CONNECTION) << "ConnectionManager::clickDisconnect()";
         if (connector_) {
@@ -107,11 +109,27 @@ void ConnectionManager::clickDisconnect(DISCONNECT_REASON reason)
     }
 }
 
-void ConnectionManager::reconnect()
+bool ConnectionManager::reconnect()
 {
     if (connector_ && isConnectorDialed_) {
         handleReconnecting();
+        return true;
     }
+    return false;
+}
+
+bool ConnectionManager::resumeDeferredAttempt()
+{
+    if (state_ != State::kReconnecting) {
+        deferredAttempt_.cancel();
+        return false;
+    }
+    if (!deferredAttempt_.takeResume(true)) {
+        return false;
+    }
+    qCInfo(LOG_CONNECTION) << "The helper's recovery is confirmed; starting the held attempt";
+    startAttempt();
+    return true;
 }
 
 void ConnectionManager::blockingDisconnect(bool isSleepEvent)
@@ -708,6 +726,15 @@ void ConnectionManager::onTimerReconnection()
 
 void ConnectionManager::startAttempt()
 {
+    // An attempt this class starts on its own waits while the helper's recovery is outstanding, before
+    // anything reaches the network (and before the attempt gate, which would end the session with a
+    // DNS error while the helper cannot be asked). Resumed once by resumeDeferredAttempt().
+    const bool isAutomatic = state_ == State::kReconnecting;
+    if (!deferredAttempt_.onAttempt(isAutomatic && recoveryHold_ && recoveryHold_())) {
+        qCWarning(LOG_CONNECTION) << "The helper's recovery is outstanding; the attempt waits for it";
+        connectingTimer_.stop();
+        return;
+    }
     // A selected proxy whose settings are invalid is never treated as "no proxy": nothing of the
     // attempt may reach the network until the settings are corrected.
     if (lastRequest_.proxySettings.isProxyEnabled() && !lastRequest_.proxySettings.isValid() &&
@@ -1336,6 +1363,7 @@ void ConnectionManager::disconnect()
     connectingTimer_.stop();
     // A surviving connectivity poll would redial from kDisconnected once the network returns.
     timerWaitNetworkConnectivity_.stop();
+    deferredAttempt_.cancel();
     setState(State::kDisconnected);
     emit connectionEnded();
 }
