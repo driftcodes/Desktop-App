@@ -102,7 +102,9 @@ during an outage test. They were asked to report whether the returned IP was the
 
 **Phase 2.1 (2026-12-13):** helper restart recovery, invalid-proxy login and CLI disconnect are
 implemented and pushed (section 5.6a; plan revision 3 in `udp-socks-test/PHASE2.1-PLAN.md`), **not
-built**: an independent source review comes first, then a build only after "start the build".
+built**. The first independent review of it (seven findings, `2678cc6`) is answered by the
+corrections listed in section 9, item 16. **Next: another independent review** of those corrections;
+no Windows build ("start the build"), PR, VPS test or Phase 3 before it.
 
 **Current (2026-12-12):** phases 1-3 of the proxy plan (rev. 2) are implemented and pushed, **not built
 yet**. After five external audits (section 9, items 13-15 and the two before them), the reviewed and
@@ -304,6 +306,51 @@ Earlier status (kept for history):
   could not be recorded is deleted again. `kAlreadyThere` routes are never recorded or deleted.
 - `executeTaskKill` fallback ends only `windscribeopenvpn.exe` from the install directory;
   `-firewall_off` exits 1 unless every rule was removed.
+
+Corrections after the first review (section 9, item 16):
+- **Always On before any removal without a client.** The watcher and the retry decide with
+  `effectiveBootSetting` (the registry value, "unreadable" while a write the client asked for is
+  pending), read under `g_firewallOnMutex`. Absent + enabled: nothing removed, the keep ends; absent +
+  unreadable: nothing changes, the keep goes on; only absent + disabled turns the firewall off. A
+  removal decided without a client is re-checked at every retry (`isAbsenceTurnOff_`).
+- **Presence is owner-bound.** `Helper::processClientRequests` records the pipe client's pid and
+  creation time (`HKLM\...\HelperClientOwner\Owner`, volatile). With a record, the owner decides
+  (gone, exited, or the pid reused: absent; a failed check: unknown); without one, the install-dir scan
+  as before. A process walk that stops on an error (not `ERROR_NO_MORE_FILES`) is unknown.
+- **Restore steps are checked.** Every handler reports whether it applied (split tunneling returns
+  `setSettings`' result now). `RestoreProgress`: the firewall step runs only if connect status and split
+  tunneling applied, and must commit with every permit (`requireComplete`); otherwise the rules in place
+  stay and so does the keep. Split-tunnel filter syncs are held while keeping or restoring
+  (`FirewallFilter::setSplitSyncHeld`), so nothing changes the kept rules piecemeal. The answer carries
+  `isComplete`, the report after every step, `endsKeep` and the split confirmation taken after every
+  step (not the connect status answer, which came before the split step). No firewall step is sent if
+  the client never sent one: the firewall in place stays (an empty history is not a request to remove).
+- **The report is checked against WFP.** `firewallRules` (every recorded filter id via
+  `FwpmFilterGetById0`, both default blocks required; rules kept from a previous instance are
+  `kUnknownSet`), `dnsBaselineRules`, `sessionDnsRules`, `ipv6Rules` (blocks enumerated in their
+  sublayers), plus `appliedDigests`: per restorable command, an FNV-1a digest of the parameters the
+  helper last applied completely. The client compares them with what it last sent; a mismatch, a
+  missing check or an unreadable one is never healthy.
+- **Health check.** Only a complete, current report of the same instance confirms (and resets the
+  budget). Missing, malformed and unknown reports count as unconfirmed: "not confirmed" after 3 checks
+  (15 s), never restored over. After the four rounds, a late restore every 12 checks (60 s). State
+  `confirmed / restoring / not confirmed` reaches the GUI (dialog, and a "Protection confirmed" one when
+  it clears), the tray tooltip (prefixed) and the CLI status (`Protection` line; Connection and
+  Firewall marked "not confirmed"; IP hidden). The dialog no longer says the rules stay active nor
+  suggests toggling the firewall.
+- **Stale work after a restart.** `HelperBackend_win` probes the instance (`getHelperInstanceId`) on a
+  reopened pipe before any other command, under its lock (`protection_report::InstanceGate`). Another
+  instance, or one keeping rules, gets only queries and the restore until the engine reports it restored
+  (`onInstanceRestored`); refused commands get an empty answer (logged). The restore carries their
+  latest parameters (recorded before sending). Restore timers carry a generation: another instance, or
+  another schedule, voids the older timers. The firewall controller's committed state is invalidated
+  on a new instance. A tunnel recorded as connected whose adapter is gone (OpenVPN ended with the old
+  helper) is replayed as "not connected" and the engine reconnects.
+- **Process kill:** one handle for the path check and the termination, the wait result checked.
+- **`-firewall_off`:** success only with the firewall, IPv6 block, session DNS, baseline and callout
+  objects all removed (`isFirewallOffComplete`); the callout removal is one transaction.
+- **Routes:** a recorded route whose lookup fails transiently is kept and retried
+  (`planRecordedRoute`); ledger reads stop after 8 consecutive errors and are retried.
 
 ### 5.7 IPv6 block (`Ipv6Firewall`, blocks IPv6 outside the tunnel while connected)
 - `scoped_permits::Ipv6BlockSync`: requested block/unblock apart from installed. A lift always goes to
@@ -679,6 +726,14 @@ Roughly in order, each review's findings were verified and fixed with tests:
     `setProxySettings()` had returned (direct TCP connections reproduced; the tests' fake request had
     whitelisting off, so they missed the path). Fixed with numbered transitions and the final check and
     hand-off under one lock (5.11).
+16. Phase 2.1 review (of `2678cc6`, seven findings, several reproduced): Always On could be cleared
+    after a failed restore; a committed firewall step counted as a successful restore and unknown
+    reports never warned; a restore could replace the kept rules with an incomplete set (split result
+    discarded, disabled split filter counted as success, stale split confirmation, rule failures only
+    logged); the report trusted the sublayer and cached state; stale commands reached a new instance
+    before the reconnect check; `-firewall_off` ignored the baseline and callout results; overlapping
+    logins shared one generation. All fixed (5.6a, "Corrections after the first review"; 10, login
+    attribution). Also: transient route lookups no longer forget records; ledger enumeration is bounded.
 
 ---
 
@@ -754,6 +809,15 @@ Proxy plan (this session):
   (documented under "Still direct"). Use IP addresses in `remote` lines.
 - `kSplitTunnelingFailed` and the confirmation apply only to Windows sessions with a proxy and
   Exclusive split tunneling; everything else keeps upstream behaviour.
+- **Login results are attributed FIFO** (phase 2.1 review, finding 7): wsnet's login callbacks carry no
+  request identity and cannot be cancelled except by logout. Each attempt (session, credentials,
+  signup) records its kind and whether the proxy was invalid when it started; a result goes to the
+  oldest attempt in flight, and only an unambiguous one (a single attempt in flight) arms the one
+  session-login retry. Ambiguity can only miss a retry, never send credentials or a signup again. An
+  abandoned captcha leaves its attempt in flight until logout (later results are then ambiguous).
+- **GUI "not confirmed":** the connect window itself still shows the connection state as the engine
+  reports it; the not-confirmed state is shown by a dialog and in the tray tooltip (and the CLI marks
+  Connection/Firewall). A connect-window badge needs a GUI change that has not been made.
 - The build is unsigned dev-mode unless the user adds a signing certificate secret
   (`WINDOWS_SIGNING_PFX_BASE64`, `WINDOWS_SIGNING_PFX_PASSWORD`, letters and digits only).
 
