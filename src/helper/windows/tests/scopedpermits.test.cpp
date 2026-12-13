@@ -2739,6 +2739,134 @@ void testUnconfirmedDisplayHasItsOwnDeadline()
     VERIFY(protection_report::unconfirmedStatusText(2) != nullptr);
 }
 
+
+// Review round 3, A: a user's firewall off while the restore keeps failing on an excluded program that
+// cannot be identified. Refused before the restore, recorded, carried by the restore to the current
+// instance, where a removal runs whatever the split step returned and ends the keep. The client claims
+// "off" only once removed, or once a confirmed report finds the firewall gone.
+void testUserFirewallOffIsNotTrappedByUnresolvedExclusion()
+{
+    using protection_report::CommandClass;
+    using protection_report::FirewallOffConfirmation;
+    using protection_report::FirewallOffResult;
+    using S = scoped_permits::RestoreStep;
+    protection_report::InstanceGate gate;
+    gate.onFirstConnection();
+    gate.onProbed(true, "A", false);
+    gate.onReconnected();
+    gate.onProbed(true, "B", true);  // B keeps the rules for this client
+    // The direct off is refused before the restore (a stale off or a reset cache must not remove what
+    // B kept); its empty answer is "not sent", never "removed".
+    VERIFY(!gate.allows(CommandClass::kFirewallOff));
+    VERIFY(protection_report::firewallOffResult(false, false) == FirewallOffResult::kNotSent);
+    FirewallOffConfirmation offClaim;
+    VERIFY(!offClaim.onRequested(FirewallOffResult::kNotSent));  // reported on, not off
+    // The restore carries it: the split step fails, the removal still runs and ends the keep.
+    scoped_permits::RestoreProgress progress(true);
+    progress.onStep(S::kSplitTunnel, scoped_permits::isSplitStepApplied(true, true, false));
+    VERIFY(!progress.shouldRunFirewall(false));  // a firewallOn would not run: the kept rules stay
+    VERIFY(progress.shouldRunFirewall(true));
+    FakeHelperFirewallState helper;  // the firewall and its baseline in place, kept for the client
+    helper.clientOff();              // the replayed firewallOff, through its handler
+    progress.onStep(S::kFirewall, !helper.work.isPending());
+    VERIFY(!helper.isFirewallOn && !helper.isBaselineIn);
+    VERIFY(progress.outcome().endsKeep);
+    VERIFY(gate.onRestored("B") && gate.allows(CommandClass::kMutating));
+    // Claimed off only from a confirmed report that finds it absent, while off is still wanted.
+    VERIFY(!offClaim.onReport(false, true, true));  // not confirmed yet: next poll
+    VERIFY(!offClaim.onReport(true, false, true));  // confirmed, but the firewall is still there
+    VERIFY(offClaim.onReport(true, true, true));
+    VERIFY(!offClaim.onReport(true, true, true));  // once
+    // A removal the helper could not complete (pending, it retries): not claimed either.
+    VERIFY(protection_report::firewallOffResult(true, false) == FirewallOffResult::kPending);
+    FirewallOffConfirmation pending;
+    VERIFY(!pending.onRequested(FirewallOffResult::kPending));
+    VERIFY(!pending.onReport(true, false, true));
+    // Turned on again meanwhile: nothing is claimed later.
+    VERIFY(!pending.onReport(true, true, false));
+    VERIFY(!pending.isAwaiting() && !pending.onReport(true, true, true));
+    // Removed: claimed at once.
+    FirewallOffConfirmation removed;
+    VERIFY(protection_report::firewallOffResult(true, true) == FirewallOffResult::kRemoved);
+    VERIFY(removed.onRequested(FirewallOffResult::kRemoved));
+}
+
+// Review round 3, B: an attempt the connection manager starts on its own (the connector exited) waits
+// while the recovery is outstanding, before and after a partial restore, and starts once on a confirmed
+// report, even with no dialed connector left. A disconnect cancels it; a user's request is not held.
+void testOrdinaryRedialWaitsForRecovery()
+{
+    using protection_report::State;
+    protection_report::HealthCheck health;
+    protection_report::DeferredAttempt held;
+    protection_report::ReconnectAfterRestore explicitReconnect;
+    // Before the restore: the pipe lost, the connector exits, its redial waits.
+    health.onConnectionLost();
+    VERIFY(!held.onAttempt(protection_report::shouldDeferAutomaticAttempt(true, true, true, health.state())));
+    VERIFY(held.isDeferred());
+    // After a partial restore (firewall committed, IPv6 still pending): still waiting.
+    protection_report::Wanted w;
+    w.isFirewallOn = w.isIpv6Blocked = true;
+    ProtectionReport partial;
+    partial.instanceId = "B";
+    partial.firewall = 0;
+    partial.isDnsBaselineInPlace = partial.areSplitTunnelPermitsInSync = true;
+    health.onRestoreResult("B", true, true, partial, w);
+    VERIFY(health.state() != State::kConfirmed);
+    explicitReconnect.onTunnelGone();
+    VERIFY(protection_report::shouldDeferAutomaticAttempt(true, false, false, health.state()));
+    VERIFY(!held.takeResume(false));
+    VERIFY(!explicitReconnect.onState(health.state()));
+    // A redial attempted again meanwhile (a timer) still waits.
+    VERIFY(!held.onAttempt(protection_report::shouldDeferAutomaticAttempt(true, false, false, health.state())));
+    // A user's connect request is not held by this.
+    VERIFY(!protection_report::shouldDeferAutomaticAttempt(false, true, true, State::kRestoring));
+    // Confirmed: the held attempt starts once (the engine then drops the explicit reconnect).
+    VERIFY(!protection_report::shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed));
+    VERIFY(held.takeResume(true));
+    VERIFY(!held.takeResume(true));
+    // A disconnect cancels a held attempt.
+    protection_report::DeferredAttempt cancelled;
+    cancelled.onAttempt(true);
+    cancelled.cancel();
+    VERIFY(!cancelled.takeResume(true));
+    // Normal operation (confirmed, the helper reachable): never held.
+    protection_report::DeferredAttempt normal;
+    VERIFY(normal.onAttempt(protection_report::shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
+}
+
+// Review round 3, C: A -> B -> C. C answers B's restore (refused there, C's report returned): it is
+// retargeted to C at once, not counted against B. A late acknowledgement for B after C was probed does
+// not reopen commands; C stays held until its own restore is taken.
+void testSecondRestartRetargetsTheNewInstance()
+{
+    using protection_report::CommandClass;
+    VERIFY(protection_report::isRestoreAnsweredByAnotherInstance("B", true, "C"));
+    VERIFY(!protection_report::isRestoreAnsweredByAnotherInstance("B", true, "B"));
+    VERIFY(!protection_report::isRestoreAnsweredByAnotherInstance("B", false, ""));
+    // The engine skips onRestoreResult for it: B's rounds are not spent and no delay is waited.
+    protection_report::HealthCheck health;
+    health.onInstanceChanged();
+    VERIFY(health.restoreDelayMs() == 0);
+    // A late B acknowledgement after C was probed.
+    protection_report::InstanceGate gate;
+    gate.onFirstConnection();
+    gate.onProbed(true, "A", false);
+    gate.onReconnected();
+    gate.onProbed(true, "B", true);
+    gate.onReconnected();
+    gate.onProbed(true, "C", true);
+    VERIFY(!gate.onRestored("B"));
+    VERIFY(!gate.allows(CommandClass::kMutating) && gate.isRestoreRequired());
+    // Nor while the instance is being asked again.
+    protection_report::InstanceGate asking;
+    asking.onRestored("A");
+    asking.onReconnected();
+    VERIFY(!asking.onRestored("A"));
+    // C's own restore.
+    VERIFY(gate.onRestored("C") && gate.allows(CommandClass::kMutating));
+}
+
 int main()
 {
     testWindscribeOnlyPermitsNeedKnownPrograms();
@@ -2820,6 +2948,9 @@ int main()
     testFirstHandshakeEstablishesTheInstance();
     testUnconfirmedDisplayHasItsOwnDeadline();
     testRecoveryReportsEveryRemovalFailure();
+    testUserFirewallOffIsNotTrappedByUnresolvedExclusion();
+    testOrdinaryRedialWaitsForRecovery();
+    testSecondRestartRetargetsTheNewInstance();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

@@ -426,13 +426,20 @@ public:
             isRestoreRequired_ = true;
         }
         isFirstContact_ = false;
+        lastProbedInstanceId_ = instanceId;
     }
-    // This client's state is in instanceId (its restore was taken, or the instance was first found
-    // without kept rules).
-    void onRestored(const std::string &instanceId)
+    // This client's state is in instanceId (its restore was taken). Refused (false) for an instance
+    // that is not the one the pipe was last found connected to, or while that is being asked again: a
+    // late acknowledgement from an instance that has been replaced since must not reopen commands to
+    // the new one (review round 3, C).
+    bool onRestored(const std::string &instanceId)
     {
+        if (isProbeDue_ || (!lastProbedInstanceId_.empty() && instanceId != lastProbedInstanceId_)) {
+            return false;
+        }
         restoredInstanceId_ = instanceId;
         isRestoreRequired_ = false;
+        return true;
     }
     bool allows(CommandClass c) const { return isSentBeforeRestore(c) || (!isProbeDue_ && !isRestoreRequired_); }
     // The instance this client's state is in (empty: none known yet).
@@ -442,6 +449,7 @@ public:
 private:
     bool isProbeDue_ = false;
     bool isFirstContact_ = false;
+    std::string lastProbedInstanceId_;
     bool isRestoreRequired_ = false;
     std::string restoredInstanceId_;
 };
@@ -487,6 +495,97 @@ public:
 private:
     State shown_ = State::kConfirmed;
     long long unconfirmedSinceMs_ = 0;
+};
+
+// The client's firewallOff and what came back. An empty or malformed answer (the gate refused it, or
+// the pipe broke) is "not sent", never "removed"; false from the helper is "pending" (it keeps the
+// firewall whole and retries the removal).
+enum class FirewallOffResult { kRemoved, kPending, kNotSent };
+inline FirewallOffResult firewallOffResult(bool isAnswerParsed, bool isOff)
+{
+    if (!isAnswerParsed) {
+        return FirewallOffResult::kNotSent;
+    }
+    return isOff ? FirewallOffResult::kRemoved : FirewallOffResult::kPending;
+}
+
+// When the engine may say the firewall is off. At once only if the helper removed it; otherwise the
+// firewall is reported on (it is), the request stays recorded (the restore carries it to the current
+// instance; a pending removal is retried by the helper), and "off" is claimed only once a confirmed
+// report of the current instance finds the firewall absent while off is still what the client wants.
+// A firewallOn asked meanwhile ends the wait.
+class FirewallOffConfirmation
+{
+public:
+    // true: claim "off" now.
+    bool onRequested(FirewallOffResult result)
+    {
+        isAwaiting_ = result != FirewallOffResult::kRemoved;
+        return !isAwaiting_;
+    }
+    // Every health check / restore result while waiting. true: claim "off" now (once).
+    bool onReport(bool isConfirmed, bool isFirewallAbsent, bool isOffWanted)
+    {
+        if (!isAwaiting_) {
+            return false;
+        }
+        if (!isOffWanted) {
+            isAwaiting_ = false;  // turned on again meanwhile
+            return false;
+        }
+        if (!isConfirmed || !isFirewallAbsent) {
+            return false;  // checked again at the next poll
+        }
+        isAwaiting_ = false;
+        return true;
+    }
+    bool isAwaiting() const { return isAwaiting_; }
+
+private:
+    bool isAwaiting_ = false;
+};
+
+// Review round 3, C: a restore's answer from another instance than the one it was built for (that one
+// was replaced since; the helper refused it and sent its own report). Not a failed round of the old
+// instance: the restore is retargeted at once to the one that answers.
+inline bool isRestoreAnsweredByAnotherInstance(const std::string &targetInstanceId, bool hasReport,
+                                               const std::string &reportInstanceId)
+{
+    return hasReport && !reportInstanceId.empty() && reportInstanceId != targetInstanceId;
+}
+
+// Review round 3, B: an attempt the connection manager starts on its own (a redial after the connector
+// exited, a retry, a failover) waits, before anything reaches the network, while the helper's recovery
+// is outstanding: the helper unreachable, a restore required for the instance that answers, or the
+// protection not confirmed. A user's connect request is not held (it has the engine's own gates), and
+// supersedes a waiting one, as a disconnect cancels it.
+inline bool shouldDeferAutomaticAttempt(bool isAutomatic, bool isHelperLost, bool isRestoreRequired, State state)
+{
+    return isAutomatic && (isHelperLost || isRestoreRequired || state != State::kConfirmed);
+}
+class DeferredAttempt
+{
+public:
+    // An attempt about to start. true: go on; false: it waits (deferred).
+    bool onAttempt(bool shouldDefer)
+    {
+        isDeferred_ = shouldDefer;
+        return !shouldDefer;
+    }
+    // A check found the recovery done: true once, if an attempt waits (start it now).
+    bool takeResume(bool isRecoveryDone)
+    {
+        if (!isDeferred_ || !isRecoveryDone) {
+            return false;
+        }
+        isDeferred_ = false;
+        return true;
+    }
+    void cancel() { isDeferred_ = false; }
+    bool isDeferred() const { return isDeferred_; }
+
+private:
+    bool isDeferred_ = false;
 };
 
 // What replaces a "connected" / "protected" claim while the protection is not confirmed (the GUI's

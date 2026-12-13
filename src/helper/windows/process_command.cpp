@@ -949,7 +949,8 @@ std::string restoreClientState(const std::string &pars)
         std::string answer;
         bool isDone = false;
         try {
-            if (steps[i] == scoped_permits::RestoreStep::kFirewall && !progress.shouldRunFirewall()) {
+            if (steps[i] == scoped_permits::RestoreStep::kFirewall &&
+                !progress.shouldRunFirewall(cmdId == HelperCommand::firewallOff)) {
                 spdlog::error("restoreClientState: a step before the firewall did not apply; the firewall in place stays");
                 answer = serializeResult(false);
             } else if (cmdId == HelperCommand::firewallOn) {

@@ -1112,7 +1112,9 @@ public:
     // Whether the firewall step may replace the rules in place: the steps it builds from (connect
     // status, split tunneling) applied. (Always On is a registry value: its failure does not change
     // what the firewall is built from; it is reported, and retried by the helper.)
-    bool shouldRunFirewall() const { return arePrerequisitesDone_; }
+    // A removal (firewallOff) does not build anything from them: it runs whatever they returned, so a
+    // user's request to turn the firewall off is never held by an exclusion that cannot be identified.
+    bool shouldRunFirewall(bool isRemoval = false) const { return isRemoval || arePrerequisitesDone_; }
     void onStep(RestoreStep step, bool isDone)
     {
         areAllDone_ = areAllDone_ && isDone;
