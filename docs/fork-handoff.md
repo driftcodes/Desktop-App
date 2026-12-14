@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, evening): the review of `65da80a1` is answered** (section 11.6, "Corrections
+**Latest (2026-12-14, night): the review of `cfbcb240` is answered** (section 11.6, "Correction after
+the review of cfbcb240"): the saved-session retry now follows the effective proxy, not the preference,
+so a request's pinned proxy no longer uses it up. Pushed, not built; F2 stays deferred. **Next: the
+reviewer's review.** No GitHub build, no VPS test, no PR, merge or Phase 3 until the user says so.
+
+**Earlier (2026-12-14, evening): the review of `65da80a1` is answered** (section 11.6, "Corrections
 after the review of 65da80a1"): F4 pending on, F6 cancellation order, running count and cancelled-run
 report, F6 refresh order, F3 initial check bound to the login and the proxy settings revision. One
 commit each, pushed, not built. F2 stays deferred. **Next: the reviewer's review of these commits.**
@@ -1075,6 +1080,9 @@ Roughly in order, each review's findings were verified and fixed with tests:
     the runner, the offline retry identity, the poll and the F2 revert accepted): F6 cancellation after
     logging, F6 refresh with the obsolete remote, F3 initial check reported before its validity, F4
     pending on after an established on. Section 11.6, "Corrections after the review of 65da80a1".
+25. Review of `cfbcb240` (the four findings above accepted; 13 Linux suites, 505 Qt checks; the DNS
+    cancellation reproduction 50/50): the saved-session retry was used up through a request's pinned
+    proxy. Section 11.6, "Correction after the review of cfbcb240".
 
 ---
 
@@ -1737,6 +1745,40 @@ Local results (MSVC, static Qt):
 - **Not run here:** the Linux suites (connectionmanager, openvpnconnection, attemptstrategy). No CM
   code changed in this round.
 
+**Correction after the review of cfbcb240 (2026-12-14, night), `9480e84a`.** The finding was confirmed
+in the code; it is not disputed.
+- **Cause.** `updateProxySettings` ended the wait for the proxy and tried the retry on every preference
+  change. While a connection request keeps its proxy (`RequestProxySettings`), the requests still use
+  the old proxy, so the one retry went through it and was used up. The corrected proxy then took effect
+  at the session's end with no retry left.
+- **Fix.**
+  - `login_proxy::applyEffectiveProxy` (`effectiveproxy.h`) tells `SessionLoginRecovery` only when the
+    requests' proxy actually changes. A change while pinned, or one changed back, does nothing.
+  - `applyEngineTrafficProxy` uses it. On an effective change it schedules the retry. Those changes
+    are: the preference with no request in progress, the session's end, and a new request.
+  - `updateProxySettings` no longer notifies or retries itself.
+  - The retry runs from the event loop (`scheduleSessionRetry`, one call for several changes).
+    `applyEngineTrafficProxy` runs inside connection-state changes and connect requests, so a login is
+    never started re-entrantly there. `takeRetry` decides when the call runs, so logout, a newer login,
+    invalid settings and offline deferral apply as before.
+  - Unchanged: request pinning, the F6 firewall and diagnostic corrections, the proxy revision (it
+    already counted only effective changes), and no password, 2FA or signup replay.
+- **Tests** (`proxysettings.test.cpp`, the real `RequestProxySettings` and `SessionLoginRecovery` wired
+  as the engine wires them):
+  - the reviewer's sequence for port, credentials-only and HTTP-to-SOCKS5 changes. It ends at the
+    session's end and at a new request: one retry, through the corrected proxy, and none after it fails;
+  - an unpinned change retries at once;
+  - changed and changed back while pinned: nothing used up, the wait continues;
+  - settings that are invalid when they become effective: kept, made once corrected;
+  - logout, a newer login, a credentials login and a confirmed session: no retry;
+  - the initial check's revision across a pinned change.
+  - Mutation checks, all caught: no notification, a notification on every change (the reviewer's
+    case), and the engine traffic ignoring the pin.
+  - The engine glue (`scheduleSessionRetry`, the call in `applyEngineTrafficProxy`) is mirrored by the
+    test model, not run by it. The engine is not unit-testable here.
+- **Local results:** all 9 suites pass (proxysettings 45/45, CLI build 50+2 = 52/52; the others as
+  above). `/Zs` `engine.cpp` and moc `engine.h` clean. The Linux suites were not run here.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -1795,8 +1837,9 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, evening, supersedes the paragraph below):** read section 4's first "Latest"
-paragraph and section 11.6, "Corrections after the review of 65da80a1". Wait for the reviewer and the
+**Current (2026-12-14, night, supersedes the paragraphs below):** read section 4's first "Latest"
+paragraph and section 11.6, "Corrections after the review of 65da80a1" and "Correction after the
+review of cfbcb240". Wait for the reviewer and the
 user. Never run cmake or ninja in the local `build/`.
 
 **Current (2026-12-14, supersedes the paragraphs below where they differ):** read section 4's first
