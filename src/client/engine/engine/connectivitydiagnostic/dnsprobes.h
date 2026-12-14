@@ -73,6 +73,9 @@ public:
     // unavoidable ones). Nothing is reported after this (no result, no signal). Idempotent; the
     // destructor calls it.
     int cancel();
+    // System-DNS worker threads of every run, counted from before each is created until it exits
+    // (process-wide; read-only, for tests that must not leave one running into the next).
+    static int systemDnsWorkersInFlight();
     // Whether this run sent anything to the network: an app DNS lookup, or a system lookup that
     // entered the resolver.
     bool hasSentAny() const;

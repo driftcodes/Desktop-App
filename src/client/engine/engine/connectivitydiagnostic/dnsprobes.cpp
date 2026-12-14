@@ -92,6 +92,11 @@ int DnsProbes::cancel()
     return alreadyRunning;
 }
 
+int DnsProbes::systemDnsWorkersInFlight()
+{
+    return g_inFlightSystemDnsWorkers.load(std::memory_order_acquire);
+}
+
 bool DnsProbes::hasSentAny() const
 {
     if (appLaunched_ > 0)
@@ -181,7 +186,7 @@ void DnsProbes::startSystemDnsProbe(const QString &host, bool isV4)
         // Decrement the process-wide worker count on every exit path, so a stuck
         // lookup frees its slot the moment getaddrinfo() finally returns.
         struct WorkerCountGuard {
-            ~WorkerCountGuard() { g_inFlightSystemDnsWorkers.fetch_sub(1, std::memory_order_relaxed); }
+            ~WorkerCountGuard() { g_inFlightSystemDnsWorkers.fetch_sub(1, std::memory_order_release); }
         } workerCountGuard;
 
         // A worker is a new thread: it can start after the run was cancelled. It calls the resolver

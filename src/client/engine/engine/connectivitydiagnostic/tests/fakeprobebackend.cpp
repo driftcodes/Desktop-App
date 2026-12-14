@@ -10,6 +10,7 @@
 #include <wsnet/WSNetRequestError.h>
 
 #include "../diagnosticprobebackend.h"
+#include "../dnsprobes.h"
 
 namespace {
 
@@ -78,6 +79,7 @@ bool g_isSystemBlocked = false;
 bool g_isWorkerStartHeld = false;
 int g_workersWaitingAtStart = 0;
 std::atomic<int> g_workersEnded{0};
+std::atomic<int> g_workersStarted{0};
 
 // Counts a worker thread as ended when it leaves (its thread-local is destroyed at thread exit).
 struct WorkerEndCounter
@@ -118,6 +120,7 @@ void reset()
     setSystemDnsBlocked(false);
     setWorkerStartHeld(false);
     g_workersEnded = 0;
+    g_workersStarted = 0;
 }
 
 std::vector<std::string> httpOverrideIps()
@@ -191,6 +194,13 @@ int workersEnded()
     return g_workersEnded;
 }
 
+bool areSystemDnsWorkersDone()
+{
+    // In flight counts a worker from before its thread exists, so once it is 0 every worker has called
+    // systemDnsWorkerStarting (started is final); the end is counted at thread exit, after that.
+    return DnsProbes::systemDnsWorkersInFlight() == 0 && g_workersEnded.load() == g_workersStarted.load();
+}
+
 } // namespace fake_probe_backend
 
 namespace diagnostic_probe_backend {
@@ -208,6 +218,7 @@ std::shared_ptr<wsnet::WSNetCancelableCallback> lookupAppDns(const std::string &
 void systemDnsWorkerStarting()
 {
     t_workerEnd.isWorker = true;
+    ++g_workersStarted;
     std::unique_lock<std::mutex> lock(g_systemMutex);
     ++g_workersWaitingAtStart;
     g_systemCv.wait(lock, [] { return !g_isWorkerStartHeld; });

@@ -49,15 +49,25 @@ void processEvents()
 
 } // namespace
 
+// Review of d12099f7, finding 2: system-DNS workers are detached threads. A test (or a part of one)
+// ends only when every worker it started has exited; held ones are released first.
+#define WAIT_FOR_SYSTEM_DNS_WORKERS()                                               \
+    do {                                                                            \
+        fake_probe_backend::setWorkerStartHeld(false);                              \
+        fake_probe_backend::releaseSystemDns();                                     \
+        QTRY_VERIFY_WITH_TIMEOUT(fake_probe_backend::areSystemDnsWorkersDone(), 10000); \
+        processEvents();                                                            \
+    } while (false)
+
 void TestConnectivityDiagnostic::init()
 {
+    QVERIFY(fake_probe_backend::areSystemDnsWorkersDone());  // none left by an earlier test
     fake_probe_backend::reset();
 }
 
 void TestConnectivityDiagnostic::cleanup()
 {
-    fake_probe_backend::releaseSystemDns();
-    processEvents();
+    WAIT_FOR_SYSTEM_DNS_WORKERS();
 }
 
 void TestConnectivityDiagnostic::proxySelection_data()
@@ -291,6 +301,7 @@ void TestConnectivityDiagnostic::queuedSystemDnsWorkersNeverStartAfterCancel()
     // resolver; a proxy is selected and the probe objects are deleted; then the workers are released.
     // Neither may call the resolver. Repeated: each round is a fresh pair of threads.
     for (int round = 0; round < 10; ++round) {
+        WAIT_FOR_SYSTEM_DNS_WORKERS();
         fake_probe_backend::reset();
         fake_probe_backend::setWorkerStartHeld(true);
         {
@@ -349,6 +360,7 @@ void TestConnectivityDiagnostic::wsnetWorkIsCancelledSynchronously()
         QCOMPARE(fake_probe_backend::counters().cancels.load(), 2);  // no event processed in between
     }
     processEvents();
+    WAIT_FOR_SYSTEM_DNS_WORKERS();
     fake_probe_backend::reset();
     {
         FakeCollector collector;
@@ -389,6 +401,7 @@ void TestConnectivityDiagnostic::workersReleasedDuringLoggingNeverStart()
 {
     // Review of 65da80a1, F6 finding 1: admission to the resolver closes before finish() logs.
     for (int round = 0; round < 15; ++round) {
+        WAIT_FOR_SYSTEM_DNS_WORKERS();
         fake_probe_backend::reset();
         fake_probe_backend::setWorkerStartHeld(true);
         {
@@ -440,6 +453,7 @@ void TestConnectivityDiagnostic::cancelledRunIsNotReportedAsLocalOnly()
         QVERIFY(!hints.contains(QStringLiteral("no network probe was sent")));
     }
     processEvents();
+    WAIT_FOR_SYSTEM_DNS_WORKERS();
     fake_probe_backend::reset();
     // A local-only run keeps its own report.
     {

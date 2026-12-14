@@ -45,7 +45,11 @@ void releaseSystemDns();
 // held. workersWaitingAtStart: how many are waiting there now.
 void setWorkerStartHeld(bool isHeld);
 int workersWaitingAtStart();
-// Worker threads that have finished (whatever they did).
+// Worker threads that have finished (whatever they did), since reset().
 int workersEnded();
+// Review of d12099f7, finding 2: every system-DNS worker of earlier runs has exited (none created but
+// not started, none held, none still counted). Tests wait for it before reset() and at their end, so a
+// detached worker never reaches the next test's counters or held start.
+bool areSystemDnsWorkersDone();
 
 } // namespace fake_probe_backend
