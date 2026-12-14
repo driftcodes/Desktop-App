@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, after the review of `2a44341b`): N1, N3 and O-b were accepted for Windows
+**Latest (2026-12-14, after the review of `d0b6d0ab`): the reviewer ran 540 Linux Qt checks and six
+portable suites, all passing, and found two launch gaps; both are fixed, one commit each, and pushed; not
+built** (section 11.11): post-spawn launch failures `a41f4e1f`, launches after a stop `84d2c0b2`.
+**Next: the reviewer's review of these commits.** No Windows build yet; no PR, merge, Phase 3 or F2.
+
+**Earlier (2026-12-14, after the review of `2a44341b`): N1, N3 and O-b were accepted for Windows
 retesting; the reviewer's four remaining findings (three N2 gaps and the Linux runner) are fixed, one
 commit each, and pushed; not built** (section 11.10): runner `4a37f0a7`, launch cleanup `1eb52ac8`,
 unanswered-attempt reason `2173adcb`, adapter creation `4489fb80`. Local suites pass; the
@@ -2121,6 +2126,52 @@ Tests and results (MSVC, static Qt, final tree `4489fb80`):
   `openvpncontroller.cpp`, `process_command.cpp`.
 - Not run: `run_all.sh` (Linux), a full build.
 
+### 11.11 Corrections after the review of `d0b6d0ab` (2026-12-14)
+
+Both findings were checked against the code and confirmed; none disputed. Not built.
+
+**Finding 1 (high), `a41f4e1f`: a launch that failed after its process was created.** Confirmed in
+`OpenVPNController::runOpenvpn`: the message-channel failure called `TerminateProcess` and closed the
+handle without waiting; the management-port failure ignored `terminateProcess()`'s result; both replied
+`success=false` with the PID while the process could still run. The engine took every complete negative
+reply as ended (`kFailed`), the connector retried after 1 s, and `runOpenvpn`/`createAdapter` dropped the
+previous handle first: two OpenVPN at once. Now:
+- Helper: `endProcess()` (terminate, wait, `classifyProcessEnd`) closes the handle only once the end is
+  confirmed. Both post-spawn failures use it and report the PID only while the end is not confirmed
+  (`failedLaunchPid`); an early exit (the fatal-line case) reports PID 0 and keeps the detail.
+  `runOpenvpn` ends a process still held from an earlier launch first and starts nothing while that is
+  not confirmed (`mayLaunchOver`, its PID reported); `createAdapter`/`removeAdapter` close the handle only
+  after the process exited. The installed-path fallback and permissions are unchanged.
+- Engine: a negative reply with a PID is `kFailedProcessMayRun`: the detail kept (a fatal line still
+  ends at once), the PID never used, a confirmed kill required before the next launch (the rules of
+  11.10: no answer is the helper's recovery; a kill the helper answers and does not confirm is a failure
+  with the two retries, then the launch error, so no loop). PID 0 stays `kFailed`. An older helper that
+  reports the PID of an ended process costs one kill that finds nothing.
+
+**Finding 2 (medium), `84d2c0b2`: a launch after a stop.** Confirmed: `funcRunOpenVPN` checked
+`bStopThread_` only after a failed launch, so a stop before the loop or during the 1 s delay still
+launched; `Helper_win`'s cleanup-then-launch had no check between them. Now the loop is
+`protection_report::runLaunchAttempts` (a stop checked before every launch; the delay cut short by a
+stop), and `openvpn_launch::run` takes `isCancelled`, checked before anything is sent and after the
+cleanup (done and recorded either way; a cancelled run is not the helper's recovery). A launch already
+sent keeps its outcome as before (started: the teardown owns it; unknown: ended before the next).
+
+Tests and results (MSVC, final tree `84d2c0b2`):
+- openvpnlaunch 7/7 (new: the reviewer's three post-spawn cases, at most one process through the
+  retries until a kill succeeds, an ended failure needing no kill; a stop before the loop, during the
+  cleanup and during the delay launching nothing, the bounded retries and a started launch kept; the
+  earlier case of a failure with a PID updated).
+- scopedpermits passed (`kFailedProcessMayRun`, `failedLaunchPid`, `mayLaunchOver`).
+- Controls: a negative reply with a PID as `kFailed` runs two processes (openvpnlaunch) and fails
+  scopedpermits; the helper reporting PID 0 regardless fails scopedpermits; no check after the cleanup
+  launches during it; no check before a launch (loop and `run` entry) launches after a stop.
+- `/Zs` clean: helper `openvpncontroller.cpp`, `process_command.cpp`, `helper_win.cpp`,
+  `openvpnconnection.cpp`. Not rerun (files untouched): firewall, proxy, wsnet and connection-manager
+  suites. Not run: `run_all.sh` (Linux), a build.
+- Limitation: a stop is seen between helper commands, not during one; a launch command already sent
+  (up to the helper's ~10 s port wait) completes, and its process is ended by the teardown or the next
+  launch.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2179,8 +2230,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after the corrections to the review of `2a44341b`; supersedes the paragraphs
-below):** read section 1 (rules), section 4's first "Latest" paragraph and section 11.10. Wait for the
+**Current (2026-12-14, after the corrections to the review of `d0b6d0ab`; supersedes the paragraphs
+below):** read section 1, section 4's first "Latest" paragraph and sections 11.10-11.11. Wait for the
+reviewer's review of `a41f4e1f` and `84d2c0b2`, then the user's word. No Windows build yet, no PR,
+merge, Phase 3 or F2, never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after the corrections to the review of `2a44341b`):** read section 1 (rules), section 4's first "Latest" paragraph and section 11.10. Wait for the
 reviewer's review of `4a37f0a7`, `1eb52ac8`, `2173adcb` and `4489fb80`, then the user's word. No build,
 PR, merge, Phase 3 or F2 work, and never cmake or ninja in the local `build/`.
 
