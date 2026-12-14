@@ -100,7 +100,27 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, late night): the review of `d12099f7` is answered** (section 11.6, "Corrections
+**Latest (2026-12-14): the reviewed code is built. Run #32 succeeded on the approved commit `839b583c`
+(dev-mode). Next: the Windows test round with the user, section 11.7.** The independent reviewer
+approved `839b583c` for this build after the review rounds below. Run #32:
+<https://github.com/driftcodes/Desktop-App/actions/runs/49282258538>, SHA
+`839b583c3db75ac5213c705cb9a5384b2819d62d`, 38 minutes.
+- The packaged OpenVPN proxy smoke test passed: HTTP over TCP; SOCKS5 over TCP and UDP, each with and
+  without `stdin`.
+- Unit tests (ctest): 18/18 passed, 0 failed, none skipped.
+- The CI test list does not include `connectivitydiagnostic`, `firewallcontrollerwin` or the CLI
+  proxy-settings build. Those pass locally (30/30, 6/6, 53/53); the Linux suites passed in the
+  reviewer's runs.
+- Installer artifact: `windscribe-proxy-fork-dev-mode-839b583c3db75ac5213c705cb9a5384b2819d62d`
+  (id 16749244569, 41.5 MB), expires 2027-01-13.
+- Warnings: the dev-mode notice; GitHub's Node.js 20 deprecation notice for the actions; MSVC C4319
+  twice in `customconfigs/ovpnroutingpolicy.cpp:306` (unchanged since 2026-11-24); C4244 inside MSVC's
+  `xutility`. None is new in this round.
+- Commits after `839b583c` are docs only (this hand-off); the build is the code that was reviewed.
+- Still not allowed without the user's word: a PR, a merge, Phase 3, F2. Install only where and when
+  the user says.
+
+**Earlier (2026-12-14, late night): the review of `d12099f7` is answered** (section 11.6, "Corrections
 after the review of d12099f7"): no saved-session retry or proxy check after cleanup has started, and
 the diagnostic tests wait for every detached system-DNS worker. Pushed, not built; F2 stays deferred.
 **Next: the reviewer's review.** No GitHub build, no VPS test, no PR, merge or Phase 3 until the user
@@ -970,7 +990,9 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   **#29 success (`0c26ef13`, Phase 1 stabilisation and its review fixes; 28 min)**; **#30 failure**
   (`31ec4f13`, Phase 2.1 after seven reviews, dev-mode, 2026-12-13 19:13 UTC; moc error in
   `mainwindow.h`, see section 4; no artifact); **#31 success** (`cb890419`, the moc fix, dev-mode,
-  39 min; smoke test and 18/18 unit tests passed; artifact id 16698678312).
+  39 min; smoke test and 18/18 unit tests passed; artifact id 16698678312); **#32 success**
+  (`839b583c`, after the review rounds of 2026-12-14, dev-mode, 38 min; smoke test and 18/18 unit
+  tests passed; artifact id 16749244569, expires 2027-01-13).
 - **Without `gh` (this Windows machine):** `gh` is not installed. Run #30 was listed, dispatched and
   read with `curl` against the same REST paths, authenticated by the token Git's credential manager
   already holds for github.com (`printf 'protocol=https\nhost=github.com\n\n' | git credential fill`,
@@ -1834,6 +1856,50 @@ neither is disputed.
   30/30). `/Zs` clean: `engine.cpp`, `dnsprobes.cpp`. moc clean: `engine.h`. The Linux suites were not
   run here.
 
+### 11.7 Next: the Windows test round with run #32 (`839b583c`)
+
+The user runs the tests and reports back; the session reads the logs they send. Ask before anything
+disruptive. Install only where the user says (earlier rounds used the VPS; the personal PC only on
+their word). Setup as in section 2: Throne at `127.0.0.1:2080`, OpenVPN TCP, Exclusive split
+tunneling with Throne's core excluded, firewall Always On with Allow LAN.
+
+Logs to collect for each test:
+- the client log: `C:\Users\<user>\AppData\Local\Windscribe\Windscribe2`;
+- the service log: `C:\Program Files\Windscribe\windscribeservice.log`;
+- `windscribe-cli status` output;
+- a Wireshark or `pktmon` capture where the test is about leaks.
+
+1. **Install and basics.** Install the run #32 artifact. Connect and disconnect over HTTP, then over
+   SOCKS5. DNS leak checks as in 11.1.
+2. **Section 11.6's proposed retests**, all of them: F6 with the firewall off and on; R11; the
+   Throne-down login; R1a, R1b, R3, R6a, R6b; G5, then CLI disconnect; R2 and R2b (F2 deferred, record
+   only); the Always On switch in the GUI.
+3. **The diagnostic with a proxy (F6).** Throne stopped and the app restarted, so the login fails. The
+   log must show the proxy line and no Windscribe name in DNS. If a proxy is selected while a
+   diagnostic is running, the log says the probes were cancelled, not "no network probe was sent".
+4. **Proxy changed while connected (F3, pinned proxy).**
+   - Saved session, Throne stopped, then start a connection: the login fails with "cannot reach the
+     proxy".
+   - While the connection attempt is still running, move Throne to another port and set that port in
+     Proxy Settings.
+   - Expected: no login retry while the connection keeps the old proxy. Disconnect: exactly one
+     retry through the new port, then "Logged in".
+   - Repeat with a credentials-only change, and with HTTP changed to SOCKS5.
+5. **Proxy changed during the login's proxy check (F3).** Start a saved-session login with Throne
+   stopped, and change the port within about 3 seconds. Expected: no stale error for the old port,
+   one retry with the new one.
+6. **Exit while a retry is pending (shutdown fix).** Throne stopped, a login waiting for the proxy,
+   connected or connecting: quit the app several times. No crash or hang; the service log is clean.
+7. **CLI firewall messages (F4).** Firewall on, then `windscribe-cli firewall off` and `firewall on`
+   quickly, then `windscribe-cli disconnect`: the message must not claim the firewall is still on
+   while an "on" is unconfirmed.
+8. **Custom remote with a proxy (F6).** Only if the user uses a hostname remote in Advanced
+   Parameters: turn the proxy on, and that remote's firewall exception must go at once (no refresh
+   with the proxy and the old address).
+
+Report back per item: pass, fail, or not run, with the log lines. Nothing is changed in the code during
+the test round without the user's word; a failure is investigated and reported first.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -1891,6 +1957,11 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ---
 
 ## 13. First steps for the new session
+
+**Current (2026-12-14, after run #32; supersedes the paragraphs below):** read section 1 (rules),
+section 2 (setup), section 4's first "Latest" paragraph (run #32 and its artifact) and section 11.7
+(the test plan). The session's job now is to guide the Windows test round and read its results. It
+starts no build, PR, merge, Phase 3 or F2 work, and never runs cmake or ninja in the local `build/`.
 
 **Current (2026-12-14, night, supersedes the paragraphs below):** read section 4's first "Latest"
 paragraph and section 11.6, "Corrections after the review of 65da80a1", "Correction after the
