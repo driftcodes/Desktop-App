@@ -378,7 +378,8 @@ private slots:
 private:
     void initPart2();
     void updateProxySettings();
-    void retryBlockedSessionLogin();
+    // isProxyReachable: the proxy check just found it answering (a retry waiting for that).
+    void retryBlockedSessionLogin(bool isProxyReachable = false);
     // firewallController_->firewallOff() and the state it came to (Windows: "off" only once removed).
     void turnFirewallOff();
     // The connected state's firewall request (firewall_policy::applyConnectedState).
@@ -580,6 +581,23 @@ private:
     bool takeLoginResult(login_proxy::LoginAttempt &attempt, bool &isUnambiguous);
     // true: the failure was reported as blocked by the proxy.
     bool handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::LoginAttempt &attempt, bool isUnambiguous);
+    // Phase 2.1: a "no API connectivity" result that was not blocked by an invalid proxy. Through a
+    // valid proxy given by IP address, the proxy is checked first (a TCP connection, nothing else): one
+    // that does not answer is reported as such, and the session login is made again once when it
+    // answers. Otherwise reported as before (SSL prompt, or no API connectivity). isLoginFailedPath:
+    // from onApiResourcesManagerLoginFailed (not the auth token result).
+    void reportNoApiConnectivity(bool isResultTaken, const login_proxy::LoginAttempt &attempt, bool isUnambiguous,
+                                 bool isLoginFailedPath);
+    // The address the proxy check connects to (empty: not checked; see login_proxy::proxyCheckAddress).
+    QString proxyCheckAddress() const;
+    // One TCP connection attempt to the proxy, bounded; done is called once, on the engine thread.
+    void checkProxyReachability(const QString &address, uint port, std::function<void(login_proxy::ProxyReachability)> done);
+    // While a session retry waits for the proxy to answer: the proxy is checked every few seconds.
+    void onProxyReachabilityPoll();
+    QTimer *proxyReachabilityTimer_ = nullptr;
+    bool isProxyCheckInFlight_ = false;
+    // Phase 2.1 F3: the session confirmed by the server in this run (not just shown from the saved one).
+    login_proxy::SessionConfirmation sessionConfirmation_;
 
     void doCheckUpdate();
     void loginImpl(bool isUseAuthHash, const QString &username, const QString &password, const QString &code2fa);

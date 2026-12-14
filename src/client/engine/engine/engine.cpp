@@ -3,7 +3,10 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QFileInfo>
+#include <QHostAddress>
+#include <QNetworkProxy>
 #include <QPointer>
+#include <QTcpSocket>
 #include <QTimer>
 #include <spdlog/spdlog.h>
 #include <wsnet/WSNet.h>
@@ -1631,6 +1634,7 @@ void Engine::logoutImplAfterDisconnect(bool keepFirewallOn)
         isLoggedIn_ = false;
         tryLoginNextConnectOrDisconnect_ = false;
     }
+    sessionConfirmation_.onLogout();
 
     if (connectionManager_) {
         connectionManager_->removeStoredConfig();
@@ -3184,6 +3188,7 @@ void Engine::onApiResourceManagerCallback(ApiResourcesManagerNotification notifi
         login_proxy::LoginAttempt attempt;
         bool isUnambiguous = false;
         takeLoginResult(attempt, isUnambiguous);
+        sessionConfirmation_.onServerConfirmed();  // Phase 2.1 F3: the server answered for this session
         onApiResourcesManagerReadyForLogin(false);
     } else if (notification == ApiResourcesManagerNotification::kLoginFailed) {
         onApiResourcesManagerLoginFailed(loginResult, QString::fromStdString(errorMessage));
@@ -3263,19 +3268,7 @@ void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QSt
         if (handleLoginBlockedByProxy(isResultTaken, attempt, isUnambiguous)) {
             return;
         }
-        // The connectivity diagnostic fires only on this kNoApiConnectivity branch
-        // (and its twin in onApiResourcesManagerAuthTokenFinished); there is no
-        // successful-login trigger. run() is self-rate-limited, so the repeated
-        // failover attempts that produce this result collapse to one run per window.
-        updateDiagnosticProxyState();  // Phase 2.1 F6: no network probe while a proxy is selected
-        if (connectivityDiagnostic_)
-            connectivityDiagnostic_->run();
-        if (ignoreSslErrors_) {
-            emit loginError(LoginResult::kNoApiConnectivity, QString());
-            tryLoginNextConnectOrDisconnect_ = true;
-        }
-        else
-            emit loginError(LoginResult::kSslError, QString());
+        reportNoApiConnectivity(isResultTaken, attempt, isUnambiguous, true);
     } else if (loginResult == LoginResult::kIncorrectJson) {
         emit loginError(LoginResult::kIncorrectJson, QString());
         tryLoginNextConnectOrDisconnect_ = true;
@@ -3344,7 +3337,7 @@ bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::Lo
                     "The proxy settings are invalid, so Windscribe cannot reach its servers. Fix them in "
                     "Preferences > Connection > Proxy Settings, or turn the proxy off.");
     // Fixed already (before this result arrived): the one retry goes now, from the event loop.
-    QTimer::singleShot(0, this, &Engine::retryBlockedSessionLogin);
+    QTimer::singleShot(0, this, [this]() { retryBlockedSessionLogin(); });
     return true;
 }
 
@@ -3402,16 +3395,7 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
         if (handleLoginBlockedByProxy(isResultTaken, attempt, isUnambiguous)) {
             return;
         }
-        // See onApiResourcesManagerLoginFailed: the diagnostic only ever fires on
-        // kNoApiConnectivity, never on a successful login. run() self-rate-limits.
-        updateDiagnosticProxyState();  // Phase 2.1 F6: no network probe while a proxy is selected
-        if (connectivityDiagnostic_)
-            connectivityDiagnostic_->run();
-        if (ignoreSslErrors_) {
-            emit loginError(LoginResult::kNoApiConnectivity, QString());
-        } else {
-            emit loginError(LoginResult::kSslError, QString());
-        }
+        reportNoApiConnectivity(isResultTaken, attempt, isUnambiguous, false);
     } else if (loginResult == LoginResult::kIncorrectJson) {
         emit loginError(LoginResult::kIncorrectJson, QString());
     } else {
@@ -3894,25 +3878,167 @@ void Engine::applyConnectedFirewall()
 
 void Engine::updateProxySettings()
 {
-    ProxyServerController::instance().updateProxySettings(engineSettings_.proxySettings());
+    if (ProxyServerController::instance().updateProxySettings(engineSettings_.proxySettings())) {
+        // A retry waiting for the old proxy to answer: the new settings are tried (once) instead.
+        sessionLoginRecovery_.onProxySettingsChanged();
+    }
     applyEngineTrafficProxy();
 
     retryBlockedSessionLogin();
 }
 
-void Engine::retryBlockedSessionLogin()
+void Engine::retryBlockedSessionLogin(bool isProxyReachable)
 {
-    // A session login blocked by an invalid proxy: made again once, as soon as the proxy is usable.
-    // Checked when the proxy changes and when the blocked result arrives (the user may have fixed the
-    // proxy before it did); takeRetry consumes the one retry either way.
+    // A session login blocked by an invalid proxy, or failed because the proxy did not answer: made
+    // again once, as soon as the proxy is usable (and, for the latter, answers or was changed). Checked
+    // when the proxy changes, when the proxy check finds it answering, and when the blocked result
+    // arrives (the user may have fixed the proxy before it did); takeRetry consumes the one retry.
+    // Phase 2.1 F3: refused only once the server confirmed the session, not when it is merely shown
+    // from the saved session (which sets the logged-in state before the server answers).
     const types::ProxySettings proxy = requestProxySettings();
-    if (sessionLoginRecovery_.takeRetry(!proxy.isProxyEnabled() || proxy.isValid(),
-                                        !WSNet::instance()->apiResourcersManager()->authHash().empty(), isLoggedIn_)) {
-        qCInfo(LOG_BASIC) << "The proxy settings are usable again; logging in with the saved session";
-        isNextLoginRetry_ = true;  // once: if this one is blocked as well, it is not made again
-        loginImpl(true, QString(), QString(), QString());
-        isNextLoginRetry_ = false;
+    if (!sessionLoginRecovery_.takeRetry(!proxy.isProxyEnabled() || proxy.isValid(),
+                                         !WSNet::instance()->apiResourcersManager()->authHash().empty(),
+                                         sessionConfirmation_.isConfirmed(), isProxyReachable)) {
+        return;
     }
+    qCInfo(LOG_BASIC) << "The proxy is usable again; logging in with the saved session (once)";
+    isNextLoginRetry_ = true;  // once: if this one fails as well, it is not made again
+    if (isLoggedIn_) {
+        // The saved session is shown already: only the session request is made again (the cached
+        // account is not applied a second time).
+        if (networkDetectionManager_->isOnline()) {
+            onLoginRequestSent(login_proxy::LoginKind::kSession);
+            WSNet::instance()->apiResourcersManager()->loginWithAuthHash();
+        } else {
+            tryLoginNextConnectOrDisconnect_ = true;
+        }
+    } else {
+        loginImpl(true, QString(), QString(), QString());
+    }
+    isNextLoginRetry_ = false;
+}
+
+QString Engine::proxyCheckAddress() const
+{
+    const types::ProxySettings proxy = requestProxySettings();
+    const QHostAddress address(proxy.address());
+    return QString::fromStdString(login_proxy::proxyCheckAddress(proxy.isProxyEnabled(), proxy.isValid(),
+                                                                 proxy.address().toStdString(), !address.isNull()));
+}
+
+void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::LoginAttempt &attempt, bool isUnambiguous,
+                                     bool isLoginFailedPath)
+{
+    // The connectivity diagnostic fires only on this kNoApiConnectivity result (of a login or of an
+    // auth token request); there is no successful-login trigger. run() is self-rate-limited, so the
+    // repeated failover attempts that produce this result collapse to one run per window.
+    updateDiagnosticProxyState();  // Phase 2.1 F6: no network probe while a proxy is selected
+    if (connectivityDiagnostic_)
+        connectivityDiagnostic_->run();
+
+    const auto reportAsBefore = [this, isLoginFailedPath]() {
+        if (ignoreSslErrors_) {
+            emit loginError(LoginResult::kNoApiConnectivity, QString());
+            if (isLoginFailedPath) {
+                tryLoginNextConnectOrDisconnect_ = true;
+            }
+        } else {
+            emit loginError(LoginResult::kSslError, QString());
+        }
+    };
+    const QString address = proxyCheckAddress();
+    if (address.isEmpty()) {
+        reportAsBefore();
+        return;
+    }
+    // Checked first: the result is reported when the check ends (within its time limit). A logout or a
+    // newer login meanwhile makes it stale: it is then dropped (the newer one reports its own result).
+    const uint64_t generation = loginWork_.generation();
+    const uint64_t lastAttempt = sessionLoginRecovery_.lastAttemptId();
+    checkProxyReachability(address, requestProxySettings().getPort(),
+                           [this, reportAsBefore, generation, lastAttempt, isResultTaken, attempt,
+                            isUnambiguous](login_proxy::ProxyReachability reachability) {
+        if (loginWork_.generation() != generation || sessionLoginRecovery_.lastAttemptId() != lastAttempt) {
+            qCInfo(LOG_BASIC) << "A proxy check for a login that was cancelled or replaced; ignored";
+            return;
+        }
+        if (!login_proxy::isProxyUnreachableConfirmed(reachability)) {
+            reportAsBefore();
+            return;
+        }
+        qCWarning(LOG_BASIC) << "Login failed: the proxy does not answer (attempt" << attempt.id << ", kind"
+                             << static_cast<int>(attempt.kind) << ", unambiguous" << isUnambiguous << ")";
+        if (isResultTaken) {
+            sessionLoginRecovery_.onProxyUnreachable(attempt, isUnambiguous);
+        }
+        emit loginError(LoginResult::kSomeError,
+                        "Windscribe cannot reach the proxy server set in Preferences > Connection > Proxy "
+                        "Settings. Check that the proxy is running and its address and port are correct, or "
+                        "turn the proxy off.");
+        if (sessionLoginRecovery_.isWaitingForReachable()) {
+            if (!proxyReachabilityTimer_) {
+                proxyReachabilityTimer_ = new QTimer(this);
+                proxyReachabilityTimer_->setInterval(5000);
+                connect(proxyReachabilityTimer_, &QTimer::timeout, this, &Engine::onProxyReachabilityPoll);
+            }
+            proxyReachabilityTimer_->start();
+        }
+    });
+}
+
+void Engine::checkProxyReachability(const QString &address, uint port,
+                                    std::function<void(login_proxy::ProxyReachability)> done)
+{
+    // A plain TCP connection to the proxy's own address (no DNS lookup, no data sent), closed at once.
+    auto *socket = new QTcpSocket(this);
+    socket->setProxy(QNetworkProxy::NoProxy);
+    auto *timer = new QTimer(socket);
+    timer->setSingleShot(true);
+    auto isDone = std::make_shared<bool>(false);
+    const auto complete = [socket, isDone, done](login_proxy::ProxyReachability reachability) {
+        if (*isDone) {
+            return;
+        }
+        *isDone = true;
+        socket->abort();
+        socket->deleteLater();
+        done(reachability);
+    };
+    connect(socket, &QTcpSocket::connected, this, [complete]() { complete(login_proxy::ProxyReachability::kReachable); });
+    connect(socket, &QAbstractSocket::errorOccurred, this,
+            [complete]() { complete(login_proxy::ProxyReachability::kUnreachable); });
+    connect(timer, &QTimer::timeout, this, [complete]() { complete(login_proxy::ProxyReachability::kUnreachable); });
+    timer->start(3000);
+    socket->connectToHost(QHostAddress(address), static_cast<quint16>(port));
+}
+
+void Engine::onProxyReachabilityPoll()
+{
+    if (!sessionLoginRecovery_.isWaitingForReachable()) {
+        proxyReachabilityTimer_->stop();  // retried, replaced, logged out, or the settings changed
+        return;
+    }
+    if (isProxyCheckInFlight_) {
+        return;
+    }
+    const QString address = proxyCheckAddress();
+    if (address.isEmpty()) {
+        // The proxy is no longer one that is checked (changed meanwhile): it is tried once instead.
+        proxyReachabilityTimer_->stop();
+        retryBlockedSessionLogin(true);
+        return;
+    }
+    isProxyCheckInFlight_ = true;
+    checkProxyReachability(address, requestProxySettings().getPort(), [this](login_proxy::ProxyReachability reachability) {
+        isProxyCheckInFlight_ = false;
+        if (reachability == login_proxy::ProxyReachability::kReachable) {
+            qCInfo(LOG_BASIC) << "The proxy answers again";
+            retryBlockedSessionLogin(true);
+        }
+        if (!sessionLoginRecovery_.isWaitingForReachable() && proxyReachabilityTimer_) {
+            proxyReachabilityTimer_->stop();
+        }
+    });
 }
 
 void Engine::applyEngineTrafficProxy()

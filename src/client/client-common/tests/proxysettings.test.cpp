@@ -22,6 +22,17 @@ void blockOne(login_proxy::SessionLoginRecovery &recovery, login_proxy::LoginKin
     recovery.onBlocked(attempt, isUnambiguous);
 }
 
+// One login alone in flight, its result "the proxy does not answer" (confirmed by the proxy check).
+void unreachableOne(login_proxy::SessionLoginRecovery &recovery, login_proxy::LoginKind kind, bool isRetry = false)
+{
+    recovery.onLoginStarted(kind, false, isRetry);
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    QVERIFY(recovery.onResult(attempt, isUnambiguous));
+    QVERIFY(isUnambiguous);
+    recovery.onProxyUnreachable(attempt, isUnambiguous);
+}
+
 types::ProxySettings make(PROXY_OPTION option, const QString &address, uint port, const QString &username = QString(),
                           const QString &password = QString())
 {
@@ -945,5 +956,123 @@ void TestProxySettings::testIniRoundTrip()
     QVERIFY(loaded == saved);
 }
 #endif
+
+void TestProxySettings::testSavedSessionIsRetriedUntilServerConfirms()
+{
+    // Phase 2.1 F3 (R11): the app started from a saved session, so the account was shown at once
+    // (the engine's logged-in state) before the server answered; the proxy blocked that session login.
+    // The retry is refused only once the server confirmed the session, not because it was shown.
+    login_proxy::SessionConfirmation confirmation;
+    QVERIFY(!confirmation.isConfirmed());
+    login_proxy::SessionLoginRecovery recovery;
+    blockOne(recovery, login_proxy::LoginKind::kSession, true);
+    QVERIFY(recovery.takeRetry(true, true, confirmation.isConfirmed()));
+    QVERIFY(!recovery.takeRetry(true, true, confirmation.isConfirmed()));  // once
+
+    // Confirmed by the server: nothing to retry.
+    confirmation.onServerConfirmed();
+    login_proxy::SessionLoginRecovery confirmed;
+    blockOne(confirmed, login_proxy::LoginKind::kSession, true);
+    QVERIFY(!confirmed.takeRetry(true, true, confirmation.isConfirmed()));
+    // A logout ends the confirmation (the next session is unconfirmed until the server answers).
+    confirmation.onLogout();
+    QVERIFY(!confirmation.isConfirmed());
+}
+
+void TestProxySettings::testUnreachableProxyRetriedOnceWhenItAnswers()
+{
+    // Phase 2.1 (Throne stopped at boot): a valid proxy that does not answer.
+    login_proxy::SessionLoginRecovery recovery;
+    unreachableOne(recovery, login_proxy::LoginKind::kSession);
+    QVERIFY(recovery.isPending());
+    QVERIFY(recovery.isWaitingForReachable());
+    // Not while it still does not answer, however often checked.
+    for (int i = 0; i < 5; ++i) {
+        QVERIFY(!recovery.takeRetry(true, true, false, false));
+    }
+    QVERIFY(recovery.isWaitingForReachable());
+    // It answers: exactly one session login, and the checks stop.
+    QVERIFY(recovery.takeRetry(true, true, false, true));
+    QVERIFY(!recovery.isWaitingForReachable());
+    QVERIFY(!recovery.takeRetry(true, true, false, true));
+    // That retry fails the same way: not made a second time.
+    unreachableOne(recovery, login_proxy::LoginKind::kSession, true);
+    QVERIFY(!recovery.isPending());
+    QVERIFY(!recovery.isWaitingForReachable());
+
+    // The user changes the proxy settings meanwhile: the new ones are tried once, at once.
+    login_proxy::SessionLoginRecovery changed;
+    unreachableOne(changed, login_proxy::LoginKind::kSession);
+    changed.onProxySettingsChanged();
+    QVERIFY(!changed.isWaitingForReachable());
+    QVERIFY(!changed.takeRetry(false, true, false, false));  // the new settings invalid: still waits
+    QVERIFY(changed.takeRetry(true, true, false, false));
+    QVERIFY(!changed.takeRetry(true, true, false, true));
+
+    // Logout, or a login of the user's own: no retry, no more checks.
+    login_proxy::SessionLoginRecovery loggedOut;
+    unreachableOne(loggedOut, login_proxy::LoginKind::kSession);
+    loggedOut.onLogout();
+    QVERIFY(!loggedOut.isWaitingForReachable());
+    QVERIFY(!loggedOut.takeRetry(true, true, false, true));
+    login_proxy::SessionLoginRecovery replaced;
+    unreachableOne(replaced, login_proxy::LoginKind::kSession);
+    replaced.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
+    QVERIFY(!replaced.isWaitingForReachable());
+    QVERIFY(!replaced.takeRetry(true, true, false, true));
+    // Confirmed by the server meanwhile, or no saved session: nothing is sent.
+    login_proxy::SessionLoginRecovery confirmed;
+    unreachableOne(confirmed, login_proxy::LoginKind::kSession);
+    QVERIFY(!confirmed.takeRetry(true, true, true, true));
+    login_proxy::SessionLoginRecovery noHash;
+    unreachableOne(noHash, login_proxy::LoginKind::kSession);
+    QVERIFY(!noHash.takeRetry(true, false, false, true));
+}
+
+void TestProxySettings::testUnreachableProxyRetryEligibility()
+{
+    // Credentials (also 2FA) and signup are never sent again automatically.
+    login_proxy::SessionLoginRecovery credentials;
+    unreachableOne(credentials, login_proxy::LoginKind::kCredentials);
+    QVERIFY(!credentials.isPending());
+    QVERIFY(!credentials.takeRetry(true, true, false, true));
+
+    // An ambiguous result (two logins in flight) makes no retry.
+    login_proxy::SessionLoginRecovery ambiguous;
+    ambiguous.onLoginStarted(login_proxy::LoginKind::kSession, false);
+    ambiguous.onLoginStarted(login_proxy::LoginKind::kSession, false);
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = true;
+    QVERIFY(ambiguous.onResult(attempt, isUnambiguous));
+    QVERIFY(!isUnambiguous);
+    ambiguous.onProxyUnreachable(attempt, isUnambiguous);
+    QVERIFY(!ambiguous.isPending());
+
+    // An attempt that started with an invalid proxy is the "blocked" case, not this one.
+    login_proxy::SessionLoginRecovery blockedStart;
+    blockedStart.onLoginStarted(login_proxy::LoginKind::kSession, true);
+    QVERIFY(blockedStart.onResult(attempt, isUnambiguous));
+    blockedStart.onProxyUnreachable(attempt, isUnambiguous);
+    QVERIFY(!blockedStart.isPending());
+
+    // Only a confirmed failure is reported as the proxy's: an answering proxy, or one not checked,
+    // keeps the result as before (certificate errors still reach the SSL prompt).
+    QVERIFY(login_proxy::isProxyUnreachableConfirmed(login_proxy::ProxyReachability::kUnreachable));
+    QVERIFY(!login_proxy::isProxyUnreachableConfirmed(login_proxy::ProxyReachability::kReachable));
+    QVERIFY(!login_proxy::isProxyUnreachableConfirmed(login_proxy::ProxyReachability::kNotChecked));
+}
+
+void TestProxySettings::testProxyCheckAddress()
+{
+    using login_proxy::proxyCheckAddress;
+    QCOMPARE(proxyCheckAddress(true, true, "127.0.0.1", true), std::string("127.0.0.1"));
+    QCOMPARE(proxyCheckAddress(true, true, "192.0.2.7", true), std::string("192.0.2.7"));
+    QCOMPARE(proxyCheckAddress(true, true, "LocalHost", false), std::string("127.0.0.1"));
+    // A host name is not resolved for the check (no direct DNS lookup): not checked.
+    QCOMPARE(proxyCheckAddress(true, true, "proxy.example.com", false), std::string());
+    // No proxy, or an invalid one (the "blocked" case): not checked.
+    QCOMPARE(proxyCheckAddress(false, true, "127.0.0.1", true), std::string());
+    QCOMPARE(proxyCheckAddress(true, false, "127.0.0.1", true), std::string());
+}
 
 QTEST_MAIN(TestProxySettings)

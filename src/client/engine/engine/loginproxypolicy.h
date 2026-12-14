@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // A login that fails because the proxy setting is invalid (an enabled proxy wsnet refuses to use,
@@ -26,6 +27,54 @@ inline NoApiConnectivityError mapNoApiConnectivity(bool isProxyEnabled, bool isP
     }
     return isIgnoringSslErrors ? NoApiConnectivityError::kNoApiConnectivity : NoApiConnectivityError::kSslError;
 }
+
+// Phase 2.1 (from the reboot): a valid proxy that does not answer (not running, refused) gave the same
+// "SSL error" prompt. Before a "no API connectivity" result through a valid proxy is reported, the
+// engine checks whether the proxy accepts a TCP connection. Only a confirmed failure is reported as the
+// proxy's: a proxy that answers, or one that could not be checked, keeps the result as before
+// (certificate validation and the "ignore SSL errors" choice are unchanged).
+enum class ProxyReachability {
+    kNotChecked,    // no proxy, an invalid one, or one given by host name (not resolved directly)
+    kReachable,     // it accepted a TCP connection
+    kUnreachable    // refused, or no answer within the check's time limit
+};
+
+inline bool isProxyUnreachableConfirmed(ProxyReachability reachability)
+{
+    return reachability == ProxyReachability::kUnreachable;
+}
+
+// Which address the check connects to: the proxy's own IP address (or the loopback address for
+// "localhost"); empty for a host name, which is not resolved for this (no direct DNS lookup).
+inline std::string proxyCheckAddress(bool isProxyEnabled, bool isProxyValid, const std::string &address,
+                                     bool isIpAddress)
+{
+    if (!isProxyEnabled || !isProxyValid) {
+        return std::string();
+    }
+    if (isIpAddress) {
+        return address;
+    }
+    std::string lower;
+    for (char c : address) {
+        lower += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    }
+    return lower == "localhost" ? std::string("127.0.0.1") : std::string();
+}
+
+// Phase 2.1 F3: whether the session was confirmed by the server in this run. A saved session shows the
+// cached account at once (the engine's logged-in state) before the server has answered; a retry after
+// a proxy fix is for exactly that case, so it is refused only once the server confirmed the session.
+class SessionConfirmation
+{
+public:
+    void onServerConfirmed() { isConfirmed_ = true; }
+    void onLogout() { isConfirmed_ = false; }
+    bool isConfirmed() const { return isConfirmed_; }
+
+private:
+    bool isConfirmed_ = false;
+};
 
 // One login, signup or session login the engine started: what it was and the proxy it started with.
 // Its result is judged by these, not by what the engine is doing (or how the proxy is set) when the
@@ -92,21 +141,46 @@ public:
             return;
         }
         isPending_ = true;
+        isWaitingForReachable_ = false;
     }
+    // Phase 2.1: the attributed attempt failed because its (valid) proxy did not answer (confirmed by
+    // the engine's check). The same rule: a session login only, once, unambiguous. It is made again
+    // when the proxy answers, or as soon as the proxy settings change (the new ones are tried once).
+    void onProxyUnreachable(const LoginAttempt &attempt, bool isUnambiguous)
+    {
+        if (!isUnambiguous || attempt.kind != LoginKind::kSession || attempt.isProxyBlocked || attempt.isRetry) {
+            return;
+        }
+        isPending_ = true;
+        isWaitingForReachable_ = true;
+    }
+    // The proxy settings changed (really changed): a retry waiting for the old proxy to answer waits
+    // for the new settings to be usable instead.
+    void onProxySettingsChanged() { isWaitingForReachable_ = false; }
+    // Whether the engine should keep checking whether the proxy answers (no API request is made by it).
+    bool isWaitingForReachable() const { return isPending_ && isWaitingForReachable_; }
     // Logout, or a login cancelled by the user: nothing is made again, and no result of a login
     // started before is attributed to anything (wsnet drops those callbacks as well).
     void onLogout()
     {
         isPending_ = false;
+        isWaitingForReachable_ = false;
         inFlight_.clear();
     }
-    // The proxy settings changed: whether to make the one session login now.
-    bool takeRetry(bool isProxyUsable, bool hasAuthHash, bool isLoggedIn)
+    // The proxy settings changed, or the proxy answers again: whether to make the one session login
+    // now. isSessionConfirmed: confirmed by the server in this run (SessionConfirmation), not merely
+    // shown from the saved session (Phase 2.1 F3). isProxyReachable matters only for a retry waiting
+    // for the proxy to answer.
+    bool takeRetry(bool isProxyUsable, bool hasAuthHash, bool isSessionConfirmed, bool isProxyReachable = false)
     {
-        if (!isPending_ || !isProxyUsable || !hasAuthHash || isLoggedIn) {
+        if (!isPending_ || !isProxyUsable || !hasAuthHash || isSessionConfirmed) {
             return false;  // still invalid: kept, no request is made with it
         }
+        if (isWaitingForReachable_ && !isProxyReachable) {
+            return false;  // the proxy still does not answer: kept
+        }
         isPending_ = false;
+        isWaitingForReachable_ = false;
         return true;
     }
     // Review round 5, 3: an attempt whose result was discarded (a token result of an attempt that was
@@ -124,9 +198,12 @@ public:
     }
     bool isPending() const { return isPending_; }
     size_t inFlight() const { return inFlight_.size(); }
+    // The id of the last login started (a reachability check's result is stale once it changes).
+    uint64_t lastAttemptId() const { return lastId_; }
 
 private:
     bool isPending_ = false;
+    bool isWaitingForReachable_ = false;
     uint64_t lastId_ = 0;
     std::vector<LoginAttempt> inFlight_;
 };

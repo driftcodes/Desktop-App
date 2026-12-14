@@ -48,4 +48,8 @@ private slots:
     void testIniUnknownModeFailsClosed();
     void testIniRemovingTheProxyIsApplied();
 #endif
+    void testSavedSessionIsRetriedUntilServerConfirms();
+    void testUnreachableProxyRetriedOnceWhenItAnswers();
+    void testUnreachableProxyRetryEligibility();
+    void testProxyCheckAddress();
 };
