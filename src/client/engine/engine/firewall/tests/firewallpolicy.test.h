@@ -48,6 +48,7 @@ private slots:
     // Phase 2.1
     void testCliDisconnectIgnoresLoginState();
     void testCliAlreadyDisconnectedExplainsFirewall();
+    void testAlwaysOnAsksBeforeTurningOn();
     void testHelperRestartIsRestoredOnClient();
     // Review round 4
     void testPendingOffSurvivesRefreshAndTeardown();

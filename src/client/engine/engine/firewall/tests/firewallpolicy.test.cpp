@@ -12,6 +12,7 @@
 #include "../../../../../helper/common/protection_report.h"
 #include "../../../../../windscribe-cli/clidisconnectgate.h"
 #include "types/firewallrequest.h"
+#include "types/firewallsettings.h"
 
 namespace {
 
@@ -1561,6 +1562,27 @@ void TestFirewallPolicy::testCliAlreadyDisconnectedExplainsFirewall()
     QVERIFY(alwaysOn.contains(QStringLiteral("firewall is still on")));
     QVERIFY(alwaysOn.contains(QStringLiteral("Always On")));
     QVERIFY(!alwaysOn.contains(QStringLiteral("firewall off\"")));  // the CLI refuses that while always on
+}
+
+void TestFirewallPolicy::testAlwaysOnAsksBeforeTurningOn()
+{
+    // Phase 2.1 F5: entering an Always On mode (which blocks remote access while the VPN is down)
+    // asks first; leaving it, or moving between the two Always On modes, does not.
+    const auto settings = [](FIREWALL_MODE mode) {
+        types::FirewallSettings s;
+        s.mode = mode;
+        return s;
+    };
+    using FS = types::FirewallSettings;
+    QVERIFY(FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_AUTOMATIC), settings(FIREWALL_MODE_ALWAYS_ON)));
+    QVERIFY(FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_MANUAL), settings(FIREWALL_MODE_ALWAYS_ON)));
+    QVERIFY(FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_AUTOMATIC), settings(FIREWALL_MODE_ALWAYS_ON_PLUS)));
+    QVERIFY(FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_MANUAL), settings(FIREWALL_MODE_ALWAYS_ON_PLUS)));
+    QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_ALWAYS_ON), settings(FIREWALL_MODE_ALWAYS_ON_PLUS)));
+    QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_ALWAYS_ON_PLUS), settings(FIREWALL_MODE_ALWAYS_ON)));
+    QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_ALWAYS_ON), settings(FIREWALL_MODE_AUTOMATIC)));
+    QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_AUTOMATIC), settings(FIREWALL_MODE_MANUAL)));
+    QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_ALWAYS_ON), settings(FIREWALL_MODE_ALWAYS_ON)));
 }
 
 void TestFirewallPolicy::testHelperRestartIsRestoredOnClient()

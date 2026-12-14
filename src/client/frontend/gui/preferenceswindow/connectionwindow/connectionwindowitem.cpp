@@ -245,7 +245,33 @@ void ConnectionWindowItem::setClearWifiHistoryResult(bool success)
 
 void ConnectionWindowItem::onFirewallPreferencesChangedByUser(const types::FirewallSettings &fm)
 {
-    // Show a warning for "Firewall Always On+" mode
+    // Phase 2.1 F5: entering an Always On mode can cut off remote access; ask first. Nothing changes
+    // until the user confirms: the control shows the saved mode meanwhile (a dialog dismissed without an
+    // answer runs no handler), and the confirmed mode reaches it through the preference change.
+    if (types::FirewallSettings::needsAlwaysOnConfirmation(preferences_->firewallSettings(), fm)) {
+        firewallGroup_->setFirewallSettings(preferences_->firewallSettings());
+        QString text = tr("In this firewall mode, all traffic outside the VPN is blocked whenever the VPN is not "
+                          "connected, including while the app is not running and after a restart. Split tunneling "
+                          "exclusions do not apply then. If you reach this computer remotely (for example with "
+                          "Remote Desktop), you can lose access to it until the VPN connects or the firewall mode "
+                          "is changed.");
+        if (fm.mode == FIREWALL_MODE_ALWAYS_ON_PLUS) {
+            text += QStringLiteral(" ") + tr("The Windscribe API will not be available while disconnected either.");
+        }
+        GeneralMessageController::instance().showMessageWithRedAccept(
+            "WARNING_YELLOW",
+            tr("Are you sure?"),
+            text,
+            tr("Turn On"),
+            GeneralMessageController::tr(GeneralMessageController::kCancel),
+            "",
+            [this, fm](bool) { applyFirewallSettings(fm); },
+            std::function<void(bool)>(nullptr),
+            std::function<void(bool)>(nullptr),
+            GeneralMessage::kFromPreferences);
+        return;
+    }
+    // Between the two Always On modes: the existing caution for "Firewall Always On+".
     if (fm.mode == FIREWALL_MODE_ALWAYS_ON_PLUS) {
         GeneralMessageController::instance().showMessage(
             "WARNING_YELLOW",
@@ -260,6 +286,11 @@ void ConnectionWindowItem::onFirewallPreferencesChangedByUser(const types::Firew
             GeneralMessage::kFromPreferences);
     }
 
+    applyFirewallSettings(fm);
+}
+
+void ConnectionWindowItem::applyFirewallSettings(const types::FirewallSettings &fm)
+{
     // Always On modes keep the firewall active while disconnected. Allowing LAN traffic would let
     // OS DNS leak to the local network (commonly the router) in that state, so silently disable it.
     if (fm.isAlwaysOnMode() && preferences_->isAllowLanTraffic()) {

@@ -99,6 +99,8 @@ protected:
     void hideOpenPopups() override;
 
 private:
+    // Saves the firewall mode (an Always On mode also turns Allow LAN Traffic off).
+    void applyFirewallSettings(const types::FirewallSettings &fm);
     // Sets the MAC spoofing group's description for the current platform/support state, in the current
     // language. Single source of truth shared by onLanguageChanged() and the show-time re-evaluation.
     void updateMacSpoofingDescription();

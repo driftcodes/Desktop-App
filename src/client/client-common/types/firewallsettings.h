@@ -30,6 +30,15 @@ struct FirewallSettings
         return mode == FIREWALL_MODE_ALWAYS_ON || mode == FIREWALL_MODE_ALWAYS_ON_PLUS;
     }
 
+    // Phase 2.1 F5: turning an Always On mode on asks first. The firewall then blocks everything outside
+    // the VPN while disconnected and before the app runs, split tunneling exclusions included, so a
+    // computer managed remotely can become unreachable. Moving between the two Always On modes does not
+    // ask again.
+    static bool needsAlwaysOnConfirmation(const FirewallSettings &from, const FirewallSettings &to)
+    {
+        return to.isAlwaysOnMode() && !from.isAlwaysOnMode();
+    }
+
     bool operator==(const FirewallSettings &other) const
     {
         return other.mode == mode &&
