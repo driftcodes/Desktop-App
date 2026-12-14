@@ -100,7 +100,21 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14): the reviewed code is built. Run #32 succeeded on the approved commit `839b583c`
+**Latest (2026-12-14, morning): the Windows test round with run #32 is done** (section 11.8; full
+report `udp-socks-test/RUN32-RESULTS.md`, local). Items 1, 3, 6 and 8 pass; F6, F4's pending-on case,
+F5, the pinned proxy and the restart holds of R1a/R1b/R6a/R6b/R2 behave as designed. Three findings
+need the reviewer's decision:
+- **N1 (high):** the saved-session retry fails 1 ms after it starts, inside wsnet, without a request
+  (wsnet stays at "all failovers failed, API not ready"; the SSL prompt follows). F3's recovery never
+  logs in; an app restart does.
+- **N2 (medium):** a helper restart during the held attempt's OpenVPN launch is not held: "A required
+  VPN process could not be started", firewall on (R3).
+- **N3 (medium):** for about 50 ms after `firewall off` the CLI reports "on"; a `firewall on` in that
+  window is answered "already on" and dropped.
+No code changed during the round. **Next: the reviewer's decision on N1-N3.** No fix, build, PR,
+merge, Phase 3 or F2 without the user's word.
+
+**Earlier (2026-12-14): the reviewed code is built. Run #32 succeeded on the approved commit `839b583c`
 (dev-mode). Next: the Windows test round with the user, section 11.7.** The independent reviewer
 approved `839b583c` for this build after the review rounds below. Run #32:
 <https://github.com/driftcodes/Desktop-App/actions/runs/49282258538>, SHA
@@ -1865,7 +1879,7 @@ tunneling with Throne's core excluded, firewall Always On with Allow LAN.
 
 Logs to collect for each test:
 - the client log: `C:\Users\<user>\AppData\Local\Windscribe\Windscribe2`;
-- the service log: `C:\Program Files\Windscribe\windscribeservice.log`;
+- the service log: `C:\Program Files\Windscribe\windscribe_service.log`;
 - `windscribe-cli status` output;
 - a Wireshark or `pktmon` capture where the test is about leaks.
 
@@ -1899,6 +1913,57 @@ Logs to collect for each test:
 
 Report back per item: pass, fail, or not run, with the log lines. Nothing is changed in the code during
 the test round without the user's word; a failure is investigated and reported first.
+
+### 11.8 VPS results, run #32 build (2026-12-14)
+
+Run on the Windows Server 2022 VPS, 05:30-06:46 (VPS clock). The session drove the GUI and the CLI
+itself, with the user's permission. Full report with log lines: `udp-socks-test/RUN32-RESULTS.md`;
+evidence in `udp-socks-test/run32/` (both local, not committed: they hold public addresses). Setup:
+Throne at 127.0.0.1:2080, OpenVPN TCP 443 (Manual), Exclusive split tunneling with ThroneCore
+excluded, firewall Auto. The UDP-over-SOCKS flag was removed with the user's agreement, so OpenVPN UDP
+was not tested.
+
+| # | Item | Verdict |
+|---|---|---|
+| 1 | Install, HTTP and SOCKS5, DNS leak check | Pass: OpenVPN only through Throne; no Windscribe name in DNS outside the tunnel |
+| 2 | 11.6 retests | F6 off/on, G5 + CLI disconnect, R1a, R1b, R6a, R6b, R2, Always On switch: pass. R2b: F2 routes stay (recorded). Throne-down login and R11 recovery: **fail (N1)**. R3: **fail (N2)** |
+| 3 | Diagnostic with a proxy | Pass, including a proxy selected 0.7 s into a run: "its network probes are cancelled (probes sent before: yes ...)" |
+| 4 | Proxy changed while connected | Pinning: pass for port, credentials-only and HTTP to SOCKS5 (no retry while connected, exactly one at disconnect). "Logged in": **fail (N1)** |
+| 5 | Change during the login's proxy check | "The proxy settings changed during the proxy check; the new settings are tried", one retry: pass. "Logged in": **fail (N1)** |
+| 6 | Quit while a retry is pending | Pass: connected 0.9 s, connecting 1.3 s, disconnected 0.3 s, during the check 0.3 s x2; no crash, no OpenVPN left, service log clean |
+| 7 | CLI firewall messages | Pending on: pass. Pending off: **fail (N3)** |
+| 8 | Hostname remote with a proxy | Pass (temporary `remote example.com`): exception removed 12 ms after the proxy change, firewall refreshed without it, no lookup with the proxy on |
+
+Item 4 could not be run as written: with Throne stopped a connect fails within about 2 s and the CLI
+refuses to connect while the login has failed. It was run with the app's proxy on an unused port
+(2081) and a one-shot relay to Throne opened only for the connect, so the tunnel ran on the pinned old
+port while the reachability poll saw it closed.
+
+Findings:
+- **N1 (high).** Every saved-session retry (about ten in the round) logged "logging in with the saved
+  session (once)", then `onApiResourcesManagerLoginFailed, retCode = 1` 1 ms later. wsnet logs no
+  attempt for it; its last lines are from the first failure: "reset failover", "Probe: all failovers
+  failed, API not ready". The SSL Error prompt follows ("Login: Error: SSL error" in the CLI). An app
+  restart logs in. Hypothesis, unconfirmed (wsnet's `ServerAPI` source is not public): ServerAPI stays
+  in that state until reset; `Engine::setIgnoreSslErrors` calls `resetFailover()`,
+  `Engine::retryBlockedSessionLogin` does not.
+- **N2 (medium).** R3's second restart (and a restart 0.2 s into a connect) lands while the held
+  attempt launches OpenVPN: "Can't run OpenVPN", "command 4 not sent: the helper restarted and this
+  client's state is not restored into it yet" (twice), then "A required VPN process could not be
+  started". The firewall stays on; nothing leaks. Restarts outside the launch window are held.
+- **N3 (medium).** For about 50 ms after `firewall off` the CLI keeps the old "on": `disconnect` and
+  `status` say on when it is already off, and a `firewall on` is answered "Firewall already on" and not
+  applied, so the firewall stays off. Stock or fork origin not checked.
+- Observations: stale dialogs queue after restarts (O8 of run #31 again); with a saved session and the
+  proxy down the CLI says "Login: Unknown error" instead of the proxy message; after a restart with the
+  proxy on None the saved address and port are empty.
+
+Test-plan notes: the service log is `windscribe_service.log`; `client.log` is replaced at each start;
+`windscribe-cli status` with the app closed relaunches the GUI and can hang; the CLI runs one instance
+at a time.
+
+State after the round: SOCKS5 127.0.0.1:2080, logged in, disconnected, firewall off (Auto), Connection
+Mode Manual / OpenVPN TCP 443, Advanced Parameters empty.
 
 ### 11.3 VM results, run #28 build (2026-12-12)
 
@@ -1958,7 +2023,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after run #32; supersedes the paragraphs below):** read section 1 (rules),
+**Current (2026-12-14, after the run #32 test round; supersedes the paragraphs below):** read section 1
+(rules), section 4's first "Latest" paragraph and section 11.8 (results, findings N1-N3). Wait for the
+reviewer's decision and the user's word before any fix; no build, PR, merge, Phase 3 or F2 work, and
+never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after run #32):** read section 1 (rules),
 section 2 (setup), section 4's first "Latest" paragraph (run #32 and its artifact) and section 11.7
 (the test plan). The session's job now is to guide the Windows test round and read its results. It
 starts no build, PR, merge, Phase 3 or F2 work, and never runs cmake or ninja in the local `build/`.
