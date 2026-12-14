@@ -44,6 +44,12 @@ QString loginStateString(LOGIN_STATE state, wsnet::LoginResult loginError, const
             return error.arg(QString("Rate limited"));
         case LoginResult::kBadCode2fa:
             return error.arg(QString("Incorrect 2FA code"));
+        case LoginResult::kSomeError:
+            // Run #32, O-b: the engine's proxy messages (and the server's own) come with this code.
+            if (!loginErrorMessage.isEmpty()) {
+                return error.arg(loginErrorMessage);
+            }
+            return QString("Unknown error");
         case LoginResult::kIncorrectJson:
         case LoginResult::kSuccess:
         default:

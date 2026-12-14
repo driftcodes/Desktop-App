@@ -156,6 +156,17 @@ inline bool hasCredentialsForToken(bool hasLoginCredentials, bool hasSignupCrede
 {
     return hasLoginCredentials || hasSignupCredentials;
 }
+// Run #32, N1: the login before the retry failed with kNoApiConnectivity. When no API request has
+// succeeded in this run, wsnet's ServerAPI is then left "all failovers failed" (FailoverState::kFailed)
+// and fails every later request at once, without sending it, until its failover state is reset. So
+// the one session retry resets it just before it is sent: both calls are posted to wsnet's single
+// thread in that order, so the reset is applied before the request is evaluated. Only that retry: a
+// login of the user's own is never sent again automatically, and a login blocked by an invalid proxy
+// sends nothing.
+inline bool shouldResetFailoverBeforeSend(const LoginAttempt &attempt)
+{
+    return attempt.kind == LoginKind::kSession && attempt.isRetry && !attempt.isProxyBlocked;
+}
 
 class SessionLoginRecovery
 {

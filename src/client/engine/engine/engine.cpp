@@ -3321,7 +3321,15 @@ login_proxy::LoginAttempt Engine::onLoginRequestSent(login_proxy::LoginKind kind
     // The retry granted earlier (also one that waited for the network) is the next session login sent
     // (SessionLoginRecovery::onLoginStarted); any other login started first replaces it.
     const types::ProxySettings proxy = requestProxySettings();
-    return sessionLoginRecovery_.onLoginStarted(kind, proxy.isProxyEnabled() && !proxy.isValid());
+    const login_proxy::LoginAttempt attempt = sessionLoginRecovery_.onLoginStarted(kind, proxy.isProxyEnabled() && !proxy.isValid());
+    // Run #32, N1: every caller sends the login right after this; the reset is posted to wsnet first.
+    // Covers the retry sent at once, the one sent through loginImpl (no cached account) and the one
+    // that waited for the network.
+    if (!isCleanup_ && login_proxy::shouldResetFailoverBeforeSend(attempt)) {
+        qCInfo(LOG_BASIC) << "The session login retry resets the API failover state first (attempt" << attempt.id << ")";
+        WSNet::instance()->serverAPI()->resetFailover();
+    }
+    return attempt;
 }
 
 void Engine::retireLoginCredentials()
