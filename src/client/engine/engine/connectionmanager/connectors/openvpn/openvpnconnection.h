@@ -71,6 +71,8 @@ private:
     QString privKeyPassword_;
     bool isCustomConfig_;
     QString connectErrorDetail_;
+    // Run #32, N2: false when the last launch command got no answer from the helper (Windows).
+    bool isLaunchAnswered_ = true;
     // Set once startConnect() runs; teardown() must not issue the mac route delete for a connector
     // that never dialed (the helper would be hit with another session's ip).
     bool isDialed_ = false;

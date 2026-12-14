@@ -175,11 +175,33 @@ bool Helper_win::executeTaskKill(CmdKillTarget target)
 
 bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
                                 const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
-                                unsigned long &outPid, QString &outDetail)
+                                unsigned long &outPid, QString &outDetail, bool &outIsAnswered)
 {
     outDetail.clear();
+    outIsAnswered = false;
+    {
+        // Run #32, N2: an earlier launch got no answer; the OpenVPN it may have started (in an instance
+        // that is gone) is ended first. Without an answer to the kill, no launch is sent.
+        std::lock_guard<std::mutex> locker(launchOutcomeMutex_);
+        if (launchOutcome_.needsKillBeforeLaunch()) {
+            const std::string killAnswer = sendCommand(HelperCommand::executeTaskKill, (int)kTargetOpenVpn);
+            qCInfo(LOG_BASIC) << "An earlier OpenVPN launch got no answer; ending any OpenVPN it may have left first (answered:"
+                              << !killAnswer.empty() << ")";
+            launchOutcome_.onKillAnswered(!killAnswer.empty());
+            if (launchOutcome_.needsKillBeforeLaunch()) {
+                return false;  // still unanswered: the helper's recovery (outIsAnswered false)
+            }
+        }
+    }
     auto result = sendCommand(HelperCommand::executeOpenVPN, config.toStdWString(), httpProxy.toStdWString(), httpPort,
                               socksProxy.toStdWString(), socksPort, socksAuth);
+    // The helper answers every executeOpenVPN; an empty result is a lost pipe or a refusal before the
+    // restore (HelperBackend_win::sendCmdLocked).
+    outIsAnswered = !result.empty();
+    {
+        std::lock_guard<std::mutex> locker(launchOutcomeMutex_);
+        launchOutcome_.onLaunchAnswered(outIsAnswered);
+    }
     bool success = false;
     unsigned int port = 0;
     unsigned long pid = 0;

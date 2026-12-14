@@ -2927,6 +2927,103 @@ void testHelperRestartHoldsTheSessionUntilRestored()
     }
 }
 
+// Run #32, N2 (R3, R6a at 0.2 s): a restart while the attempt launches OpenVPN. The launch command
+// gets no answer (the pipe lost, then refusals before the restore): that ends the attempt as a tunnel
+// loss for the existing hold, not as "A required VPN process could not be started".
+void testLaunchDuringHelperRestartIsHeld()
+{
+    using namespace protection_report;
+    // The classification, in the order funcRunOpenVPN applies it.
+    VERIFY(classifyLaunchFailure(true, false, false, 0, 2) == LaunchFailure::kStopping);       // shutdown first
+    VERIFY(classifyLaunchFailure(true, true, true, 0, 2) == LaunchFailure::kStopping);
+    VERIFY(classifyLaunchFailure(false, false, false, 0, 2) == LaunchFailure::kHelperRecovering);
+    VERIFY(classifyLaunchFailure(false, false, false, 2, 2) == LaunchFailure::kHelperRecovering);  // not the retry budget
+    VERIFY(classifyLaunchFailure(false, true, true, 0, 2) == LaunchFailure::kRejectedConfig);    // genuine config error
+    VERIFY(classifyLaunchFailure(false, true, false, 0, 2) == LaunchFailure::kRetry);            // genuine process failure
+    VERIFY(classifyLaunchFailure(false, true, false, 1, 2) == LaunchFailure::kRetry);
+    VERIFY(classifyLaunchFailure(false, true, false, 2, 2) == LaunchFailure::kGiveUp);
+
+    // R3 as logged: the held attempt resumed after the first restart, then the second restart lost
+    // the pipe during its launch (unanswered), then refused it before the restore (unanswered).
+    {
+        bool isLost = false;
+        bool isRestoreRequired = false;
+        DeferredAttempt held;
+        LaunchOutcome outcome;
+        // The first restart's hold is resumed (the existing path).
+        held.onAttempt(true);
+        VERIFY(held.takeResume(!shouldDeferAutomaticAttempt(true, isLost, isRestoreRequired, State::kConfirmed)));
+        // Its launch: the pipe breaks under it (the second restart).
+        outcome.onLaunchAnswered(false);
+        isLost = true;
+        VERIFY(classifyLaunchFailure(false, false, false, 0, 2) == LaunchFailure::kHelperRecovering);
+        // The connector ended as a tunnel loss: held again (state reconnecting).
+        VERIFY(shouldHoldSessionAfterTunnelLoss(true, isHelperRestarting(isLost, isRestoreRequired)));
+        VERIFY(!held.onAttempt(shouldDeferAutomaticAttempt(true, isLost, isRestoreRequired, State::kRestoring)));
+        // The new instance answers; the restore is still required: not resumed.
+        isLost = false;
+        isRestoreRequired = true;
+        VERIFY(!held.takeResume(!shouldDeferAutomaticAttempt(true, isLost, isRestoreRequired, State::kRestoring)));
+        // Restored and confirmed: resumed exactly once.
+        isRestoreRequired = false;
+        VERIFY(held.takeResume(!shouldDeferAutomaticAttempt(true, isLost, isRestoreRequired, State::kConfirmed)));
+        VERIFY(!held.takeResume(true));
+        // The resumed launch first ends whatever the lost launch may have started, then launches.
+        VERIFY(outcome.needsKillBeforeLaunch());
+        outcome.onKillAnswered(true);
+        VERIFY(!outcome.needsKillBeforeLaunch());
+        outcome.onLaunchAnswered(true);
+        VERIFY(!outcome.needsKillBeforeLaunch());
+    }
+    // R6a at 0.2 s: the user's own connect (connecting, not automatic). The gate refusal before the
+    // restore is the other order: the helper answered at once with a new instance.
+    {
+        const bool isLost = false;
+        const bool isRestoreRequired = true;
+        VERIFY(classifyLaunchFailure(false, false, false, 0, 2) == LaunchFailure::kHelperRecovering);
+        // A connecting session is held like a connected one.
+        VERIFY(shouldHoldSessionAfterTunnelLoss(true, isHelperRestarting(isLost, isRestoreRequired)));
+        DeferredAttempt held;
+        VERIFY(!held.onAttempt(shouldDeferAutomaticAttempt(true, isLost, isRestoreRequired, State::kRestoring)));
+        VERIFY(held.takeResume(!shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
+    }
+    // Repeated restarts: every unanswered launch is held again; each hold resumes once.
+    {
+        DeferredAttempt held;
+        for (int i = 0; i < 3; ++i) {
+            VERIFY(classifyLaunchFailure(false, false, false, 0, 2) == LaunchFailure::kHelperRecovering);
+            VERIFY(!held.onAttempt(shouldDeferAutomaticAttempt(true, true, false, State::kRestoring)));
+            VERIFY(held.takeResume(!shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
+            VERIFY(!held.takeResume(true));
+        }
+    }
+    // A disconnect or a new request while held: nothing resumes. A failed restore: nothing resumes
+    // (the reconnection cap ends the session).
+    {
+        DeferredAttempt held;
+        held.onAttempt(true);
+        held.cancel();
+        VERIFY(!held.takeResume(true));
+        DeferredAttempt notRestored;
+        notRestored.onAttempt(true);
+        VERIFY(!notRestored.takeResume(!shouldDeferAutomaticAttempt(true, false, false, State::kNotConfirmed)));
+    }
+    // The kill before the next launch is itself unanswered (still restarting): no launch is sent, and
+    // the kill is asked again next time.
+    {
+        LaunchOutcome outcome;
+        outcome.onLaunchAnswered(false);
+        outcome.onKillAnswered(false);
+        VERIFY(outcome.needsKillBeforeLaunch());
+        outcome.onKillAnswered(true);
+        VERIFY(!outcome.needsKillBeforeLaunch());
+        // An answered launch never asks for a kill.
+        LaunchOutcome answered;
+        answered.onLaunchAnswered(true);
+        VERIFY(!answered.needsKillBeforeLaunch());
+    }
+}
+
 // Review round 3, C: A -> B -> C. C answers B's restore (refused there, C's report returned): it is
 // retargeted to C at once, not counted against B. A late acknowledgement for B after C was probed does
 // not reopen commands; C stays held until its own restore is taken.
@@ -3401,6 +3498,7 @@ int main()
     testFailedBaselineRemovalKeepsOffPending();
     testRemovedBaselineIsReadBack();
     testHelperRestartHoldsTheSessionUntilRestored();
+    testLaunchDuringHelperRestartIsHeld();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

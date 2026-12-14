@@ -753,6 +753,52 @@ inline bool shouldHoldAfterGateRefusal(bool isAutomatic, bool isRecoveryOutstand
     return isAutomatic && isRecoveryOutstanding;
 }
 
+// Run #32, N2: a failed OpenVPN launch (OpenVPNConnection::funcRunOpenVPN). The launch command got no
+// answer: its pipe was lost, or a restarted helper refused it before this client's restore. That is
+// the helper's recovery, not this launch's fault: retrying it at once uses up the attempts while the
+// restore is still running (R3, R6a at 0.2 s). The connector then ends as a tunnel loss, which the
+// connection manager holds while the helper restarts (shouldHoldSessionAfterTunnelLoss) and resumes
+// once after the confirmed restore. An answered failure keeps its handling: a fatal detail (rejected
+// directive, options error) ends at once, any other failure is retried a bounded number of times.
+enum class LaunchFailure { kStopping, kHelperRecovering, kRejectedConfig, kRetry, kGiveUp };
+inline LaunchFailure classifyLaunchFailure(bool isStopping, bool isAnswered, bool hasFatalDetail, int retriesDone,
+                                           int maxRetries)
+{
+    if (isStopping) {
+        return LaunchFailure::kStopping;
+    }
+    if (!isAnswered) {
+        return LaunchFailure::kHelperRecovering;
+    }
+    if (hasFatalDetail) {
+        return LaunchFailure::kRejectedConfig;
+    }
+    return retriesDone >= maxRetries ? LaunchFailure::kGiveUp : LaunchFailure::kRetry;
+}
+// An unanswered launch may have started OpenVPN in a helper instance that then went away (a crash
+// leaves it running; a graceful stop ends it). That process is ended before the next launch, so no
+// second OpenVPN runs next to it. Kept until a kill was answered; a launch is not sent before.
+class LaunchOutcome
+{
+public:
+    void onLaunchAnswered(bool isAnswered)
+    {
+        if (!isAnswered) {
+            isUnknown_ = true;
+        }
+    }
+    bool needsKillBeforeLaunch() const { return isUnknown_; }
+    void onKillAnswered(bool isAnswered)
+    {
+        if (isAnswered) {
+            isUnknown_ = false;
+        }
+    }
+
+private:
+    bool isUnknown_ = false;
+};
+
 class DeferredAttempt
 {
 public:

@@ -181,6 +181,8 @@ private slots:
     void testHeldSessionReplacedByNewRequest();
     void testGateRefusalWhileHelperRestartsHoldsSession();
     void testGateRefusalWithoutRecoveryEndsSession();
+    void testUnansweredLaunchAfterResumeIsHeldAgain();
+    void testUnansweredLaunchOfUserConnectIsHeld();
     void testEmptyWalkFailsWithLocationUnavailable();
     void testEmptyWalkUnderProxyFailsWithProxyRequiresTcp();
     void testProxyWithNonTcpProtocolRefusesDirectConnection();

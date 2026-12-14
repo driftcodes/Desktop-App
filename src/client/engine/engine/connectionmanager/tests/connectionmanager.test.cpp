@@ -4265,3 +4265,70 @@ void TestConnectionManager::testGateRefusalWithoutRecoveryEndsSession()
     QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kDnsLeakProtectionFailed);
     QVERIFY(!cm_->resumeDeferredAttempt());
 }
+
+// Run #32, N2. OpenVPNConnection now ends an attempt whose launch the helper did not answer as a tunnel
+// loss (protection_report::classifyLaunchFailure kHelperRecovering), instead of the launch error.
+// R3: the first restart's held attempt is resumed; the second restart hits its launch. It is held
+// again and resumed once more, with no error and no disconnect.
+void TestConnectionManager::testUnansweredLaunchAfterResumeIsHeldAgain()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = connectIkev2();
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    conn->driveDisconnected();  // the first restart ended the tunnel
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    sim.isRestarting = false;
+    QVERIFY(cm_->resumeDeferredAttempt());
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+
+    // The resumed attempt's launch is not answered (the second restart): the connector ends as a tunnel
+    // loss while the helper restarts.
+    FakeConnection *resumed = connectionFactory_->lastCreated();
+    QVERIFY(resumed);
+    resumed->driveDisconnected();
+    QTest::qWait(50);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);  // held, not redialed
+    QCOMPARE(errorSpy.count(), 0);                                      // before: the launch error ended it
+    QCOMPARE(disconnectedSpy.count(), 0);
+    QVERIFY(cm_->timerReconnection_.isActive());
+
+    sim.isRestarting = false;
+    QVERIFY(cm_->resumeDeferredAttempt());
+    QVERIFY(!cm_->resumeDeferredAttempt());  // exactly once
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 2);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 2);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+// R6a at 0.2 s: the restart lands during the launch of the user's own connect (connecting).
+void TestConnectionManager::testUnansweredLaunchOfUserConnectIsHeld()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = startConnecting();
+    QVERIFY(conn);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    conn->driveDisconnected();  // the launch got no answer
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(disconnectedSpy.count(), 0);
+
+    // The confirmed restore: the same request is dialed again, once. (A disconnect or a new request
+    // while held: testHeldSessionEndsOnUserDisconnect, testHeldSessionReplacedByNewRequest.)
+    sim.isRestarting = false;
+    QVERIFY(cm_->resumeDeferredAttempt());
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QCOMPARE(errorSpy.count(), 0);
+}

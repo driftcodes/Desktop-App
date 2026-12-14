@@ -43,9 +43,11 @@ public:
     // outDetail receives the daemon's fatal text when OpenVPN exits before binding its management
     // port. It is empty for every other failure. outPort and outPid are set only on success.
     // socksAuth: a SOCKS username is set; OpenVPN gets "stdin" and asks the engine for the credentials.
+    // outIsAnswered: false when the helper gave no answer (its pipe lost, or a refusal before this
+    // client's restore): the launch's outcome is unknown (run #32, N2; protection_report::LaunchOutcome).
     bool executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
                         const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
-                        unsigned long &outPid, QString &outDetail);
+                        unsigned long &outPid, QString &outDetail, bool &outIsAnswered);
 
     bool executeTaskKill(CmdKillTarget target);
 
@@ -181,5 +183,8 @@ private:
     void parseConnectStatusAnswer(const std::string &result, bool &success);
 
     firewall_policy::SplitTunnelState lastAppliedSplitTunnel_;
+    // Run #32, N2: an unanswered OpenVPN launch, ended before the next one (used from connector threads).
+    std::mutex launchOutcomeMutex_;
+    protection_report::LaunchOutcome launchOutcome_;
     QStringList customDnsIp_;
 };
