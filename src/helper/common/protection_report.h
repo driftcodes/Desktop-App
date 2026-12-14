@@ -485,6 +485,62 @@ private:
     std::string restoredInstanceId_;
 };
 
+// HelperBackend_win::sendCmdLocked, under the backend's lock: connect (or reconnect), the handshake or the
+// probe of a reopened pipe, the gate, then the command. Review of 59c7e723: a caller that passes
+// isCancelled (the OpenVPN launch) has it checked here, after the reconnect and the probe and immediately
+// before the command is written, so a stop seen while waiting for the lock or during the probe sends
+// nothing. A command not sent is kCancelled (not kLost, not kRefused): no reply was ever expected, and
+// the launch records no outcome for it. A command already written is unchanged.
+//  - connect(bool &isReconnected) -> bool;
+//  - exchange(bool isProbe, bool &isLost) -> std::string: the probe (getHelperInstanceId) or the command;
+//  - onProbeAnswer(const std::string &answer, bool isLost): reads the probe's reply into the gate.
+enum class Dispatch { kSent, kLost, kRefused, kCancelled };
+template <typename Connect, typename Exchange, typename OnProbeAnswer, typename IsCancelled>
+std::string dispatchCommand(InstanceGate &gate, bool &isFirstConnectionOpened, bool isInstanceQuery, CommandClass commandClass,
+                            Connect &&connect, Exchange &&exchange, OnProbeAnswer &&onProbeAnswer, IsCancelled &&isCancelled,
+                            bool &isLost, bool &isReconnected, Dispatch &result)
+{
+    result = Dispatch::kLost;
+    if (!connect(isReconnected)) {
+        isLost = true;
+        return std::string();
+    }
+    if (isFirstConnectionOpened) {
+        // The handshake: the first command of this client waits for the instance it goes to.
+        isFirstConnectionOpened = false;
+        gate.onFirstConnection();
+    }
+    if (isReconnected) {
+        gate.onReconnected();
+    }
+    if (gate.isProbeDue()) {
+        // A reopened pipe: which instance answers it is asked first, under this same lock, so no command
+        // built for the previous instance reaches another one.
+        if (isInstanceQuery) {
+            const std::string answer = exchange(true, isLost);
+            onProbeAnswer(answer, isLost);
+            result = isLost ? Dispatch::kLost : Dispatch::kSent;
+            return answer;
+        }
+        const std::string probe = exchange(true, isLost);
+        onProbeAnswer(probe, isLost);
+        if (isLost) {
+            return std::string();
+        }
+    }
+    if (!gate.allows(commandClass)) {
+        result = Dispatch::kRefused;
+        return std::string();
+    }
+    if (isCancelled()) {
+        result = Dispatch::kCancelled;
+        return std::string();
+    }
+    const std::string answer = exchange(false, isLost);
+    result = isLost ? Dispatch::kLost : Dispatch::kSent;
+    return answer;
+}
+
 // What the GUI, tray and CLI show (the frontend's thread, so the engine thread blocking on the helper's
 // pipe cannot delay it): the engine's state, escalated to "not confirmed" kNotConfirmedAfterMs after
 // protection stopped being confirmed (a lost pipe included), whether or not a check or a report came

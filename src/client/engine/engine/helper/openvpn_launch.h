@@ -66,7 +66,9 @@ struct Result
 // sendKill() and sendLaunch() return the helper's raw reply (empty: no answer). The kill reply's output
 // field is the helper's std::wstring (ExecuteCmdResult::output); it is read, not used. isCancelled() is the
 // connector's stop (review of d0b6d0ab, finding 2): checked before anything is sent and again after the
-// (blocking) cleanup, so a stop during either sends no launch.
+// (blocking) cleanup, so a stop during either sends no launch. sendLaunch(bool &isNotSent) sets isNotSent
+// when it did not write the command because of a stop seen at the last point before it (review of
+// 59c7e723). The cleanup (sendKill) is always sent once due: a stop does not cut it.
 template <typename IsCancelled, typename SendKill, typename SendLaunch>
 Result run(protection_report::LaunchOutcome &outcome, IsCancelled &&isCancelled, SendKill &&sendKill, SendLaunch &&sendLaunch)
 {
@@ -94,7 +96,15 @@ Result run(protection_report::LaunchOutcome &outcome, IsCancelled &&isCancelled,
             return r;
         }
     }
-    const std::string reply = sendLaunch();
+    // Review of 59c7e723: the launch command is written only if no stop is seen under the backend's lock,
+    // after any reconnect and instance probe. Not written: no outcome is recorded (nothing may have
+    // started), and no cleanup is asked for it.
+    bool isNotSent = false;
+    const std::string reply = sendLaunch(isNotSent);
+    if (isNotSent) {
+        r.isCancelled = true;
+        return r;
+    }
     r.isLaunchSent = true;
     r.launchReplySize = reply.size();
     unsigned char successByte = 0;

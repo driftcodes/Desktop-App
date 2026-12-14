@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QThread>
+#include <functional>
+#include <string>
 
 // Basic backend interface of the helper
 // Allows to connect to the helper, track its status, send root commands, and receive a response
@@ -18,6 +20,16 @@ public:
     virtual bool reinstallHelper() = 0;
 
     virtual std::string sendCmd(int cmdId, const std::string &data) = 0;
+    // A command a stopping caller must not deliver (review of 59c7e723: the OpenVPN launch). Not sent, and
+    // outIsCancelled set, when isCancelled() is true at the last point before it would be written: on
+    // Windows under the backend's lock, after any reconnect and instance probe. A command already written
+    // is answered as by sendCmd. This default checks once, before sendCmd.
+    virtual std::string sendCmdUnlessCancelled(int cmdId, const std::string &data, const std::function<bool()> &isCancelled,
+                                               bool &outIsCancelled)
+    {
+        outIsCancelled = isCancelled && isCancelled();
+        return outIsCancelled ? std::string() : sendCmd(cmdId, data);
+    }
 
     // Windows: this client's state was restored into (or first found in) helper instance id; commands
     // that change state go to it again (see protection_report::InstanceGate).

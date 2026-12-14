@@ -37,6 +37,13 @@ protected:
     {
         return sendSerialized(cmdId, serializeCommandPars(args...));
     }
+    // Not sent if isCancelled() is true immediately before it would be (IHelperBackend::sendCmdUnlessCancelled).
+    template<typename... Args>
+    std::string sendCommandUnlessCancelled(HelperCommand cmdId, const std::function<bool()> &isCancelled, bool &outIsCancelled,
+                                           const Args&... args)
+    {
+        return backend_->sendCmdUnlessCancelled((int)cmdId, serializeCommandPars(args...), isCancelled, outIsCancelled);
+    }
     std::string sendSerialized(HelperCommand cmdId, const std::string &pars)
     {
         return backend_->sendCmd((int)cmdId, pars);

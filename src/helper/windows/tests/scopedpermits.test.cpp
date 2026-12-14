@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -3490,6 +3491,135 @@ void testRemovedBaselineIsReadBack()
     VERIFY(protection_report::isFirewallRemovalVerified("B", true, r, w));
 }
 
+
+// Review of 59c7e723: HelperBackend_win's dispatch (protection_report::dispatchCommand) with a simulated
+// pipe. A stop seen while the caller waited for the backend's lock, or during the probe of a reopened pipe
+// that finds the same instance, sends no launch (kCancelled: not lost, not refused). The gate, a genuine
+// replacement, a lost probe, an ordinary launch and a cleanup the stop does not cut are unchanged.
+struct DispatchSim
+{
+    protection_report::InstanceGate gate;
+    bool isFirstConnection = true;
+    bool isReconnectNext = false;
+    bool isProbeLost = false;
+    std::string instance = "A";
+    bool isStopping = false;
+    std::vector<std::string> written;
+    std::function<void()> whileWaitingForLock;
+    std::function<void()> duringProbe;
+
+    std::string send(const std::string &cmd, protection_report::CommandClass cls, bool isStopAware,
+                     protection_report::Dispatch &result, bool &isLost)
+    {
+        if (whileWaitingForLock) whileWaitingForLock();
+        bool isReconnected = false;
+        isLost = false;
+        return protection_report::dispatchCommand(
+            gate, isFirstConnection, false, cls,
+            [&](bool &reconnected) {
+                reconnected = isReconnectNext;
+                isReconnectNext = false;
+                return true;
+            },
+            [&](bool isProbe, bool &lost) {
+                if (isProbe) {
+                    written.push_back("probe");
+                    if (duringProbe) duringProbe();
+                    if (isProbeLost) {
+                        lost = true;
+                        return std::string();
+                    }
+                    return instance;
+                }
+                written.push_back(cmd);
+                return std::string("reply");
+            },
+            [&](const std::string &answer, bool lost) { gate.onProbed(!lost && !answer.empty(), answer, false); },
+            [&]() { return isStopAware && isStopping; }, isLost, isReconnected, result);
+    }
+    bool wasWritten(const std::string &cmd) const
+    {
+        return std::find(written.begin(), written.end(), cmd) != written.end();
+    }
+};
+
+void testLaunchDispatchStopsBeforeWrite()
+{
+    using namespace protection_report;
+    const auto kMutating = CommandClass::kMutating;
+    Dispatch result = Dispatch::kLost;
+    bool isLost = false;
+    {
+        // An ordinary launch: the handshake probe, then the launch.
+        DispatchSim sim;
+        VERIFY(sim.send("launch", kMutating, true, result, isLost) == "reply");
+        VERIFY(result == Dispatch::kSent && !isLost && sim.wasWritten("probe") && sim.wasWritten("launch"));
+    }
+    {
+        // Case 1: the stop arrives while the launch waits for the backend's lock (30 rounds, as reproduced).
+        int late = 0;
+        for (int round = 0; round < 30; ++round) {
+            DispatchSim sim;
+            sim.send("query", CommandClass::kQuery, false, result, isLost);  // the handshake is done
+            sim.whileWaitingForLock = [&]() { sim.isStopping = true; };
+            const std::string answer = sim.send("launch", kMutating, true, result, isLost);
+            VERIFY(answer.empty() && result == Dispatch::kCancelled && !isLost);
+            late += sim.wasWritten("launch") ? 1 : 0;
+        }
+        VERIFY(late == 0);
+    }
+    {
+        // Case 2: the stop arrives during the probe of a reopened pipe that finds the same instance.
+        int late = 0;
+        for (int round = 0; round < 30; ++round) {
+            DispatchSim sim;
+            sim.send("query", CommandClass::kQuery, false, result, isLost);
+            sim.isReconnectNext = true;
+            sim.duringProbe = [&]() { sim.isStopping = true; };
+            sim.written.clear();
+            sim.send("launch", kMutating, true, result, isLost);
+            VERIFY(result == Dispatch::kCancelled && !isLost && sim.wasWritten("probe"));
+            late += sim.wasWritten("launch") ? 1 : 0;
+            // The same instance: no restore needed; the next launch without a stop goes.
+            sim.duringProbe = nullptr;
+            sim.isStopping = false;
+            sim.send("launch", kMutating, true, result, isLost);
+            VERIFY(result == Dispatch::kSent && sim.wasWritten("launch") && !sim.gate.isRestoreRequired());
+        }
+        VERIFY(late == 0);
+    }
+    {
+        // A genuine replacement: refused until restored (the helper's recovery), not taken for a stop.
+        DispatchSim sim;
+        sim.send("query", CommandClass::kQuery, false, result, isLost);
+        sim.isReconnectNext = true;
+        sim.instance = "B";
+        sim.send("launch", kMutating, true, result, isLost);
+        VERIFY(result == Dispatch::kRefused && !sim.wasWritten("launch") && sim.gate.isRestoreRequired());
+        VERIFY(sim.gate.onRestored("B"));
+        sim.send("launch", kMutating, true, result, isLost);
+        VERIFY(result == Dispatch::kSent && sim.wasWritten("launch"));
+    }
+    {
+        // A probe that is lost: lost, not cancelled, even with a stop.
+        DispatchSim sim;
+        sim.send("query", CommandClass::kQuery, false, result, isLost);
+        sim.isReconnectNext = true;
+        sim.isProbeLost = true;
+        sim.isStopping = true;
+        sim.send("launch", kMutating, true, result, isLost);
+        VERIFY(result == Dispatch::kLost && isLost && !sim.wasWritten("launch"));
+    }
+    {
+        // The cleanup (executeTaskKill) does not pass a stop: it goes during one.
+        DispatchSim sim;
+        sim.send("query", CommandClass::kQuery, false, result, isLost);
+        sim.isStopping = true;
+        sim.send("kill", kMutating, false, result, isLost);
+        VERIFY(result == Dispatch::kSent && sim.wasWritten("kill"));
+    }
+}
+
 int main()
 {
     testWindscribeOnlyPermitsNeedKnownPrograms();
@@ -3581,6 +3711,7 @@ int main()
     testHelperRestartHoldsTheSessionUntilRestored();
     testLaunchDuringHelperRestartIsHeld();
     testLaunchCleanupIsConfirmed();
+    testLaunchDispatchStopsBeforeWrite();
     testUnansweredReasonSurvivesDelivery();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");

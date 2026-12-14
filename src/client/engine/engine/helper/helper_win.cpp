@@ -189,9 +189,12 @@ bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy,
     const openvpn_launch::Result r = openvpn_launch::run(
         launchOutcome_, [&]() { return isCancelled && isCancelled(); },
         [this]() { return sendCommand(HelperCommand::executeTaskKill, (int)kTargetOpenVpn); },
-        [&]() {
-            return sendCommand(HelperCommand::executeOpenVPN, config.toStdWString(), httpProxy.toStdWString(), httpPort,
-                               socksProxy.toStdWString(), socksPort, socksAuth);
+        [&](bool &isNotSent) {
+            // Review of 59c7e723: the stop is checked again under the backend's lock, immediately before
+            // the command is written (after any reconnect and instance probe).
+            return sendCommandUnlessCancelled(HelperCommand::executeOpenVPN, isCancelled, isNotSent, config.toStdWString(),
+                                              httpProxy.toStdWString(), httpPort, socksProxy.toStdWString(), socksPort,
+                                              socksAuth);
         });
     // The helper answers every command; an empty reply is a lost pipe or a refusal before the restore
     // (HelperBackend_win::sendCmdLocked): the helper's recovery.

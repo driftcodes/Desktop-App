@@ -49,7 +49,7 @@ openvpn_launch::Result launch(LaunchOutcome &outcome, const std::string &kill, c
             if (killsSent) ++*killsSent;
             return kill;
         },
-        [&]() {
+        [&](bool &) {
             if (launchesSent) ++*launchesSent;
             return reply;
         });
@@ -208,10 +208,45 @@ struct SimHelper
     bool canKill = true;
     bool isLaunchReplyLost = false;
     bool isLaunchReplyTruncated = false;
-    // Review of d0b6d0ab, finding 1: the launch fails after the process was created (message channel or
-    // management port) and the helper's end of it is confirmed (PID 0 reported) or not (its PID).
-    enum class PostSpawn { kNone, kFailEnded, kFailNotEnded } postSpawn = PostSpawn::kNone;
-    bool postSpawnDetail = true;  // kFailEnded: an early exit with a fatal line
+    // Review of d0b6d0ab, finding 1 (strengthened after the review of 59c7e723): OpenVPNController::runOpenvpn's
+    // two failures after the process was created, each ending it as endProcess does, with the helper's own
+    // rules (classifyProcessEnd, failedLaunchPid, mayLaunchOver):
+    //  - kMessageChannel: msgChannel_.start failed; no detail;
+    //  - kManagementPort: resolveManagementPort failed; the detail is the log's fatal line, which exists only
+    //    when the process exited by itself first (kExitedEarly).
+    enum class FailAt { kNone, kMessageChannel, kManagementPort } failAt = FailAt::kNone;
+    enum class Termination { kExits, kTimesOut, kRefused, kExitedEarly } termination = Termination::kExits;
+    bool isHeldAlive = false;  // the helper still holds a process it could not confirm ended
+    unsigned long heldPid = 0;
+    int launchesBlockedByHelper = 0;
+    unsigned long nextPid = 1000;
+
+    protection_report::ProcessEnd endHeld(Termination how)
+    {
+        if (!isHeldAlive) {
+            return protection_report::ProcessEnd::kNoProcess;
+        }
+        const auto end = endWith(how);
+        if (end != protection_report::ProcessEnd::kNotEnded) {
+            isHeldAlive = false;
+            --running;
+        }
+        return end;
+    }
+    static protection_report::ProcessEnd endWith(Termination how)
+    {
+        switch (how) {
+        case Termination::kExits:
+            return protection_report::classifyProcessEnd(true, false, true, true);
+        case Termination::kTimesOut:
+            return protection_report::classifyProcessEnd(true, false, true, false);
+        case Termination::kRefused:
+            return protection_report::classifyProcessEnd(true, false, false, false);
+        case Termination::kExitedEarly:
+            return protection_report::classifyProcessEnd(true, true, false, false);
+        }
+        return protection_report::ProcessEnd::kNotEnded;
+    }
 
     std::string kill()
     {
@@ -219,20 +254,33 @@ struct SimHelper
             return killReply(false, 1, L"did not exit in time");
         }
         running = 0;
+        isHeldAlive = false;
         return killReply(true);
     }
     std::string launchOne()
     {
+        // runOpenvpn's start: a process still held from an earlier launch is ended first (as the kill
+        // would); while it is not confirmed ended nothing is started and its PID is reported.
+        if (isHeldAlive && !protection_report::mayLaunchOver(endHeld(canKill ? Termination::kExits : termination))) {
+            ++launchesBlockedByHelper;
+            return launchReply(false, 0, heldPid);
+        }
         ++running;
         if (running > maxRunning) maxRunning = running;
-        if (postSpawn == PostSpawn::kFailEnded) {
-            --running;
-            return launchReply(false, 0, 0, postSpawnDetail ? "Options error: x" : "");
+        const unsigned long pid = ++nextPid;
+        if (failAt != FailAt::kNone) {
+            const auto end = endWith(termination);
+            const std::string detail =
+                failAt == FailAt::kManagementPort && termination == Termination::kExitedEarly ? "Options error: x" : "";
+            if (end == protection_report::ProcessEnd::kNotEnded) {
+                isHeldAlive = true;
+                heldPid = pid;
+            } else {
+                --running;
+            }
+            return launchReply(false, 0, protection_report::failedLaunchPid(pid, end), detail);
         }
-        if (postSpawn == PostSpawn::kFailNotEnded) {
-            return launchReply(false, 0, 1000 + running);
-        }
-        const std::string reply = launchReply(true, 50000 + running, 1000 + running);
+        const std::string reply = launchReply(true, 50000 + running, pid);
         if (isLaunchReplyLost) return kNone;
         if (isLaunchReplyTruncated) return truncated(reply, 1);
         return reply;
@@ -241,7 +289,7 @@ struct SimHelper
 
 openvpn_launch::Result simLaunch(LaunchOutcome &o, SimHelper &h)
 {
-    return openvpn_launch::run(o, []() { return false; }, [&]() { return h.kill(); }, [&]() { return h.launchOne(); });
+    return openvpn_launch::run(o, []() { return false; }, [&]() { return h.kill(); }, [&](bool &) { return h.launchOne(); });
 }
 
 void testNoSecondProcess()
@@ -286,16 +334,29 @@ void testNoSecondProcess()
 void testPostSpawnFailureNoSecondProcess()
 {
     const int before = g_failures;
-    for (const char *name : {"management port + termination timeout", "management port + termination refused",
-                             "message channel + termination refused"}) {
+    using FailAt = SimHelper::FailAt;
+    using Termination = SimHelper::Termination;
+    struct Case
+    {
+        const char *name;
+        FailAt failAt;
+        Termination termination;
+    };
+    // Not ended: the PID is reported, the engine asks for a kill before its next launch.
+    for (const Case &c : {Case{"management port + termination timeout", FailAt::kManagementPort, Termination::kTimesOut},
+                          Case{"management port + termination refused", FailAt::kManagementPort, Termination::kRefused},
+                          Case{"message channel + termination refused", FailAt::kMessageChannel, Termination::kRefused},
+                          Case{"message channel + termination timeout", FailAt::kMessageChannel, Termination::kTimesOut}}) {
+        const int caseBefore = g_failures;
         SimHelper h;
         LaunchOutcome o;
-        h.postSpawn = SimHelper::PostSpawn::kFailNotEnded;
+        h.failAt = c.failAt;
+        h.termination = c.termination;
         h.canKill = false;
         const auto first = simLaunch(o, h);
-        VERIFY(!first.isStarted() && first.launch == LaunchReply::kFailedProcessMayRun);
-        VERIFY(h.running == 1);
-        h.postSpawn = SimHelper::PostSpawn::kNone;
+        VERIFY(!first.isStarted() && first.launch == LaunchReply::kFailedProcessMayRun && first.detail.empty());
+        VERIFY(h.running == 1 && h.isHeldAlive);
+        h.failAt = FailAt::kNone;
         for (int retry = 0; retry < 2; ++retry) {  // the connector's retries
             const auto r = simLaunch(o, h);
             VERIFY(!r.isLaunchSent && r.isAnswered());
@@ -303,21 +364,45 @@ void testPostSpawnFailureNoSecondProcess()
         VERIFY(h.running == 1);
         h.canKill = true;  // a later kill succeeds
         VERIFY(simLaunch(o, h).isStarted());
-        VERIFY(h.running == 1);
-        if (h.maxRunning != 1) {
-            std::printf("  case: %s\n", name);
+        VERIFY(h.running == 1 && h.maxRunning == 1);
+        VERIFY(h.launchesBlockedByHelper == 0);  // the engine asked for the kill first
+        if (g_failures != caseBefore) {
+            std::printf("  case: %s\n", c.name);
         }
-        VERIFY(h.maxRunning == 1);
     }
     {
-        // Ended after the failure (an early exit with a fatal line): no kill needed, the detail kept.
+        // The helper's own guard: a launch over a held process it cannot end starts nothing.
+        SimHelper h;
+        h.failAt = FailAt::kManagementPort;
+        h.termination = Termination::kRefused;
+        h.canKill = false;
+        h.launchOne();
+        h.failAt = FailAt::kNone;
+        const std::string blocked = h.launchOne();
+        VERIFY(h.launchesBlockedByHelper == 1 && h.running == 1 && h.maxRunning == 1);
+        LaunchOutcome o;
+        VERIFY(launch(o, kNone, blocked).launch == LaunchReply::kFailedProcessMayRun && o.needsKillBeforeLaunch());
+    }
+    {
+        // Ended: PID 0, no kill needed. The management port's early exit keeps its fatal line (no retry);
+        // the message channel's ended failure has none (retried).
         SimHelper h;
         LaunchOutcome o;
-        h.postSpawn = SimHelper::PostSpawn::kFailEnded;
+        h.failAt = FailAt::kManagementPort;
+        h.termination = Termination::kExitedEarly;
         const auto r = simLaunch(o, h);
         VERIFY(r.launch == LaunchReply::kFailed && r.detail == "Options error: x" && !o.needsKillBeforeLaunch());
         VERIFY(classifyLaunchFailure(false, r.isAnswered(), !r.detail.empty(), 0, 2) == LaunchFailure::kRejectedConfig);
         VERIFY(h.running == 0);
+
+        SimHelper m;
+        LaunchOutcome mo;
+        m.failAt = FailAt::kMessageChannel;
+        m.termination = Termination::kExits;
+        const auto mr = simLaunch(mo, m);
+        VERIFY(mr.launch == LaunchReply::kFailed && mr.detail.empty() && !mo.needsKillBeforeLaunch());
+        VERIFY(classifyLaunchFailure(false, mr.isAnswered(), !mr.detail.empty(), 0, 2) == LaunchFailure::kRetry);
+        VERIFY(m.running == 0);
     }
     std::printf("%s no second OpenVPN after a launch that failed after its process was created\n",
                 g_failures == before ? "ok  " : "FAIL");
@@ -333,6 +418,7 @@ struct LoopSim
     int launchesSent = 0;
     std::function<void()> duringKill;
     std::function<void()> duringWait;
+    std::function<void()> atDispatch;  // a stop while waiting for the backend's lock or during its probe
 
     LaunchEnd loop()
     {
@@ -346,7 +432,13 @@ struct LoopSim
                         if (duringKill) duringKill();
                         return reply;
                     },
-                    [&]() {
+                    [&](bool &isNotSent) {
+                        // The backend's last check, under its lock (protection_report::dispatchCommand).
+                        if (atDispatch) atDispatch();
+                        if (isStopping) {
+                            isNotSent = true;
+                            return std::string();
+                        }
                         ++launchesSent;
                         return h.launchOne();
                     });
@@ -388,9 +480,9 @@ void testStopPreventsLaunch()
     {
         // A stop during the retry delay after a failed launch: no second launch.
         LoopSim s;
-        s.h.postSpawn = SimHelper::PostSpawn::kFailEnded;
         // An ended failure without a fatal line: retried (a fatal line would end at once).
-        s.h.postSpawnDetail = false;
+        s.h.failAt = SimHelper::FailAt::kMessageChannel;
+        s.h.termination = SimHelper::Termination::kExits;
         s.duringWait = [&]() { s.isStopping = true; };
         VERIFY(s.loop() == LaunchEnd::kStopping);
         VERIFY(s.launchesSent == 1);
@@ -398,8 +490,8 @@ void testStopPreventsLaunch()
     {
         // Without a stop the same loop retries twice, then gives up (the bounded retries unchanged).
         LoopSim s;
-        s.h.postSpawn = SimHelper::PostSpawn::kFailEnded;
-        s.h.postSpawnDetail = false;
+        s.h.failAt = SimHelper::FailAt::kMessageChannel;
+        s.h.termination = SimHelper::Termination::kExits;
         VERIFY(s.loop() == LaunchEnd::kGiveUp);
         VERIFY(s.launchesSent == 3);
     }
@@ -410,7 +502,39 @@ void testStopPreventsLaunch()
         VERIFY(s.loop() == LaunchEnd::kStarted);
         VERIFY(s.launchesSent == 1 && s.h.running == 1);
     }
-    std::printf("%s a stop before the loop, during the cleanup or during the retry delay launches nothing\n",
+    {
+        // Review of 59c7e723: a stop seen at the backend's dispatch (while waiting for its lock, or during
+        // the probe of a reopened pipe). The launch is not written: no unknown outcome, no cleanup asked.
+        LoopSim s;
+        s.atDispatch = [&]() { s.isStopping = true; };
+        VERIFY(s.loop() == LaunchEnd::kStopping);
+        VERIFY(s.launchesSent == 0 && s.h.running == 0);
+        VERIFY(!s.o.needsKillBeforeLaunch());
+    }
+    {
+        // The same after an earlier unknown launch: the cleanup is sent and recorded, the launch is not.
+        LoopSim s;
+        s.h.isLaunchReplyLost = true;
+        simLaunch(s.o, s.h);
+        s.h.isLaunchReplyLost = false;
+        s.atDispatch = [&]() { s.isStopping = true; };
+        VERIFY(s.loop() == LaunchEnd::kStopping);
+        VERIFY(s.launchesSent == 0 && s.h.running == 0 && !s.o.needsKillBeforeLaunch());
+    }
+    {
+        // Not written is told apart from no reply: a launch written and not answered stays unknown.
+        LaunchOutcome o;
+        const auto notSent = openvpn_launch::run(
+            o, []() { return false; }, []() { return kNone; },
+            [](bool &isNotSent) {
+                isNotSent = true;
+                return std::string();
+            });
+        VERIFY(notSent.isCancelled && !notSent.isLaunchSent && notSent.isAnswered() && !o.needsKillBeforeLaunch());
+        const auto lost = launch(o, kNone, kNone);
+        VERIFY(!lost.isCancelled && lost.isLaunchSent && !lost.isAnswered() && o.needsKillBeforeLaunch());
+    }
+    std::printf("%s a stop before the loop, during the cleanup, the retry delay or the dispatch launches nothing\n",
                 g_failures == before ? "ok  " : "FAIL");
 }
 

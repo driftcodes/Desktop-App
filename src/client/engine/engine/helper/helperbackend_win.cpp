@@ -149,12 +149,20 @@ void HelperBackend_win::run()
 
 std::string HelperBackend_win::sendCmd(int cmdId, const std::string &data)
 {
+    bool isCancelled = false;
+    return sendCmdUnlessCancelled(cmdId, data, std::function<bool()>(), isCancelled);
+}
+
+std::string HelperBackend_win::sendCmdUnlessCancelled(int cmdId, const std::string &data,
+                                                      const std::function<bool()> &isCancelled, bool &outIsCancelled)
+{
     bool isLost = false;
     bool isReconnected = false;
     std::string answer;
+    outIsCancelled = false;
     {
         QMutexLocker locker(&mutex_);
-        answer = sendCmdLocked(cmdId, data, isLost, isReconnected);
+        answer = sendCmdLocked(cmdId, data, isCancelled, isLost, isReconnected, outIsCancelled);
     }
     // Outside the lock: a receiver that talks to the helper again must not find it held (the
     // signals are connected queued as well).
@@ -235,43 +243,33 @@ void HelperBackend_win::onProbeAnswer(const std::string &answer, bool isLost)
     }
 }
 
-std::string HelperBackend_win::sendCmdLocked(int cmdId, const std::string &data, bool &isLost, bool &isReconnected)
+std::string HelperBackend_win::sendCmdLocked(int cmdId, const std::string &data, const std::function<bool()> &isCancelled,
+                                             bool &isLost, bool &isReconnected, bool &outIsCancelled)
 {
-    if (!connectToHelper(&isReconnected)) {
-        isLost = true;
-        return std::string();
-    }
-    if (isFirstConnectionOpened_) {
-        // The handshake: the first command of this client waits for the instance it goes to.
-        isFirstConnectionOpened_ = false;
-        gate_.onFirstConnection();
-    }
-    if (isReconnected) {
-        gate_.onReconnected();
-    }
-    if (gate_.isProbeDue()) {
-        // A reopened pipe: which instance answers it is asked first, under this same lock, so no command
-        // built for the previous instance reaches another one.
-        if (cmdId == static_cast<int>(HelperCommand::getHelperInstanceId)) {
-            const std::string answer = exchangeLocked(cmdId, data, isLost);
-            onProbeAnswer(answer, isLost);
-            return answer;
-        }
-        const std::string probe = exchangeLocked(static_cast<int>(HelperCommand::getHelperInstanceId), std::string(), isLost);
-        onProbeAnswer(probe, isLost);
-        if (isLost) {
-            return std::string();
-        }
-    }
-    if (!gate_.allows(commandClass(cmdId))) {
+    // The decisions are protection_report::dispatchCommand (tested in scopedpermits): connect, the
+    // handshake or probe of a reopened pipe, the gate, and (review of 59c7e723) a caller's stop checked
+    // last, immediately before the command is written.
+    protection_report::Dispatch result = protection_report::Dispatch::kLost;
+    const std::string answer = protection_report::dispatchCommand(
+        gate_, isFirstConnectionOpened_, cmdId == static_cast<int>(HelperCommand::getHelperInstanceId), commandClass(cmdId),
+        [this](bool &reconnected) { return connectToHelper(&reconnected); },
+        [&](bool isProbe, bool &lost) {
+            return isProbe ? exchangeLocked(static_cast<int>(HelperCommand::getHelperInstanceId), std::string(), lost)
+                           : exchangeLocked(cmdId, data, lost);
+        },
+        [this](const std::string &probeAnswer, bool lost) { onProbeAnswer(probeAnswer, lost); },
+        [&]() { return isCancelled && isCancelled(); }, isLost, isReconnected, result);
+    if (result == protection_report::Dispatch::kRefused) {
         // An explicit refusal (logged; the caller gets no answer, as for a refusal by the helper): the
         // engine restores its state first, which carries this command's latest parameters if it is one
         // a restore replays.
         qCWarning(LOG_IPC) << "HelperBackend_win: command" << cmdId << "not sent: the helper restarted and this client's state "
                               "is not restored into it yet";
-        return std::string();
+    } else if (result == protection_report::Dispatch::kCancelled) {
+        outIsCancelled = true;
+        qCInfo(LOG_IPC) << "HelperBackend_win: command" << cmdId << "not sent: its caller stopped";
     }
-    return exchangeLocked(cmdId, data, isLost);
+    return answer;
 }
 
 std::string HelperBackend_win::exchangeLocked(int cmdId, const std::string &data, bool &isLost)

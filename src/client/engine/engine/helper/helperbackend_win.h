@@ -24,6 +24,8 @@ public:
     bool reinstallHelper() override;
 
     std::string sendCmd(int cmdId, const std::string &data) override;
+    std::string sendCmdUnlessCancelled(int cmdId, const std::string &data, const std::function<bool()> &isCancelled,
+                                       bool &outIsCancelled) override;
     bool onInstanceRestored(const std::string &instanceId) override;
     bool isRestoreRequired() const override;
     std::string restoredInstanceId() const override;
@@ -67,7 +69,8 @@ private:
     bool writeAllToPipe(HANDLE hPipe, const char *buf, DWORD len);
     // reconnected: set when this made a new connection after a broken one.
     bool connectToHelper(bool *reconnected = nullptr);
-    std::string sendCmdLocked(int cmdId, const std::string &data, bool &isLost, bool &isReconnected);
+    std::string sendCmdLocked(int cmdId, const std::string &data, const std::function<bool()> &isCancelled, bool &isLost,
+                              bool &isReconnected, bool &outIsCancelled);
     // One command and its answer over the connected pipe.
     std::string exchangeLocked(int cmdId, const std::string &data, bool &isLost);
     // The instance probe's answer (getHelperInstanceId) into the gate.
