@@ -1663,6 +1663,14 @@ void TestFirewallPolicy::testCliAlreadyDisconnectedExplainsFirewall()
     const QString onPending = alreadyDisconnectedMessage(false, false, true, false, confirmed);
     QVERIFY(onPending.contains(QStringLiteral("Firewall on was requested")));
     QVERIFY(!onPending.contains(QStringLiteral("still on")));
+    // Review of 65da80a1, finding 4: confirmed on, an unconfirmed off, then another on: the last
+    // established state is still on, but it is not claimed.
+    const QString onPendingAfterOn = alreadyDisconnectedMessage(true, false, true, false, confirmed);
+    QVERIFY(onPendingAfterOn.contains(QStringLiteral("Firewall on was requested")));
+    QVERIFY(onPendingAfterOn.contains(QStringLiteral("not confirmed")));
+    QVERIFY(!onPendingAfterOn.contains(QStringLiteral("still on")));
+    QVERIFY(!onPendingAfterOn.contains(QStringLiteral("stays blocked")));
+    QCOMPARE(alreadyDisconnectedMessage(true, false, true, true, confirmed), onPendingAfterOn);
 }
 
 void TestFirewallPolicy::testAlwaysOnAsksBeforeTurningOn()

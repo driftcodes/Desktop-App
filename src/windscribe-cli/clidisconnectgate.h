@@ -32,7 +32,9 @@ inline QString alreadyDisconnectedMessage(bool isFirewallOn, bool isFirewallOffP
     if (isFirewallOffPending)
         return QStringLiteral("Already disconnected. Firewall off was requested and the service has not confirmed it "
                               "yet: traffic outside the VPN may still be blocked. Run \"windscribe-cli status\" to check.");
-    if (!isFirewallOn && isFirewallOnPending)
+    // Whatever was established last (review of 65da80a1, finding 4: confirmed on, an unconfirmed off,
+    // then another on): until the service confirms it, the firewall's state is not claimed.
+    if (isFirewallOnPending)
         return QStringLiteral("Already disconnected. Firewall on was requested and the service has not confirmed it "
                               "yet. Run \"windscribe-cli status\" to check.");
     if (!isFirewallOn)
