@@ -1617,6 +1617,73 @@ void TestFirewallPolicy::testCustomRemoteExceptionFollowsProxyAndConfig()
     QVERIFY(isPermitted(QStringLiteral("198.51.100.4")));
 }
 
+void TestFirewallPolicy::testProxyChangePublishesNoObsoleteRemote()
+{
+    // Review of 65da80a1, F6 finding 2: Engine::applyEngineTrafficProxy goes through
+    // applyExceptionChanges. Every refresh it emits is recorded: none may combine the new proxy with
+    // the obsolete hostname exception.
+    using firewall_policy::CustomRemoteException;
+    using firewall_policy::customRemoteException;
+    const QString host = QStringLiteral("vpn.example.com");
+    const QString oldIp = QStringLiteral("203.0.113.7");
+    const QString literal = QStringLiteral("198.51.100.4");
+    const std::function<QString()> resolve = [&]() { return oldIp; };
+    FirewallExceptions exceptions = makeExceptions(false);
+    struct Snapshot
+    {
+        QSet<QString> all, connected, notConnected, notConnectedPlus;
+    };
+    QList<Snapshot> refreshes;
+    const auto refresh = [&]() {
+        refreshes << Snapshot{exceptions.getIPAddressesForFirewall(), exceptions.getIPAddressesForFirewallForConnectedState(),
+                              exceptions.getIPAddressesForNotConnectedState(false, true),
+                              exceptions.getIPAddressesForNotConnectedState(true, true)};
+    };
+    const auto contains = [](const Snapshot &s, const QString &ip) {
+        return s.all.contains(ip) || s.connected.contains(ip) || s.notConnected.contains(ip) || s.notConnectedPlus.contains(ip);
+    };
+
+    // Direct state: the resolved remote is permitted.
+    CustomRemoteException current = customRemoteException(host, false, true, false, {}, &resolve);
+    QVERIFY(firewall_policy::applyExceptionChanges(exceptions, nullptr, current.ip, refresh));
+    QCOMPARE(refreshes.size(), 1);
+    QVERIFY(contains(refreshes.last(), oldIp));
+
+    for (const PROXY_OPTION option : {PROXY_OPTION_HTTP, PROXY_OPTION_SOCKS}) {
+        // The proxy is selected: one refresh, already without the old remote, with the proxy.
+        refreshes.clear();
+        const types::ProxySettings proxy(option, "127.0.0.1", 2080, "", "");
+        current = customRemoteException(host, false, true, true, current, nullptr);
+        QVERIFY(firewall_policy::applyExceptionChanges(exceptions, &proxy, current.ip, refresh));
+        QCOMPARE(refreshes.size(), 1);
+        QVERIFY(!contains(refreshes.first(), oldIp));
+        QVERIFY(refreshes.first().notConnected.contains(QStringLiteral("127.0.0.1")));
+        // Nothing changed: no refresh.
+        QVERIFY(!firewall_policy::applyExceptionChanges(exceptions, nullptr, current.ip, refresh));
+        QCOMPARE(refreshes.size(), 1);
+        // Back to direct (the next direct connect resolves it again).
+        const types::ProxySettings none;
+        current = customRemoteException(host, false, true, false, current, nullptr);
+        QVERIFY(firewall_policy::applyExceptionChanges(exceptions, &none, current.ip, refresh));
+        QVERIFY(!contains(refreshes.last(), oldIp));
+        current = customRemoteException(host, false, true, false, current, &resolve);
+        QVERIFY(firewall_policy::applyExceptionChanges(exceptions, nullptr, current.ip, refresh));
+        QVERIFY(contains(refreshes.last(), oldIp));
+    }
+
+    // A literal IP remote is kept across the transition, as intended before.
+    refreshes.clear();
+    current = customRemoteException(literal, true, false, false, current, &resolve);
+    QVERIFY(firewall_policy::applyExceptionChanges(exceptions, nullptr, current.ip, refresh));
+    const types::ProxySettings proxy(PROXY_OPTION_SOCKS, "127.0.0.1", 2080, "", "");
+    current = customRemoteException(literal, true, false, true, current, nullptr);
+    QVERIFY(firewall_policy::applyExceptionChanges(exceptions, &proxy, current.ip, refresh));
+    for (const Snapshot &s : refreshes) {
+        QVERIFY(contains(s, literal));
+        QVERIFY(!contains(s, oldIp));
+    }
+}
+
 void TestFirewallPolicy::testCliDisconnectIgnoresLoginState()
 {
     // Before: refused with "not logged in" while a connection was up (run #29, invalid proxy).

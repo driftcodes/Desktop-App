@@ -9,6 +9,7 @@
 
 class FirewallController;
 class FirewallExceptions;
+namespace types { class ProxySettings; }
 
 // Firewall decisions the engine takes at connection-state changes, kept out of Engine so they can be
 // tested against a fake controller.
@@ -66,6 +67,14 @@ inline CustomRemoteException customRemoteException(const QString &host, bool isI
     }
     return {};
 }
+
+// Review of 65da80a1, F6 finding 2: a change of the engine traffic's proxy (newProxy; null: unchanged)
+// and the advanced-parameters remote's exception it implies (customRemoteIp, CustomRemoteException::ip)
+// are both put into the exceptions before the firewall is refreshed, once, so no refresh is published
+// with the new proxy and the obsolete remote. refreshFirewall runs only if something changed. Returns
+// whether it ran.
+bool applyExceptionChanges(FirewallExceptions &exceptions, const types::ProxySettings *newProxy,
+                           const QString &customRemoteIp, const std::function<void()> &refreshFirewall);
 
 // With the firewall wanted on, a connection (and each attempt, and reporting it connected) needs it
 // applied completely and actually on: on Windows that includes the DNS baseline, without which the

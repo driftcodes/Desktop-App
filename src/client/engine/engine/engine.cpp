@@ -3619,7 +3619,7 @@ void Engine::addCustomRemoteIpToFirewallIfNeed()
     reconcileCustomRemoteException(true);
 }
 
-void Engine::reconcileCustomRemoteException(bool isLookupAllowed)
+QString Engine::customRemoteExceptionIp(bool isLookupAllowed)
 {
     const QString host = ExtraConfig::instance().getRemoteIpFromExtraConfig();
     const bool isIp = !host.isEmpty() && NetworkingValidation::isIp(host);
@@ -3645,20 +3645,24 @@ void Engine::reconcileCustomRemoteException(bool isLookupAllowed)
     };
     const firewall_policy::CustomRemoteException wanted = firewall_policy::customRemoteException(
         host, isIp, isDomain, isProxySelected, customRemoteException_, isLookupAllowed ? &resolve : nullptr);
+    const bool isChanged = wanted.ip != customRemoteException_.ip;
     customRemoteException_ = wanted;
     if (!host.isEmpty() && !isIp) {
         ExtraConfig::instance().setDetectedIp(wanted.ip);
     }
+    if (isChanged) {
+        qCInfo(LOG_BASIC) << "The advanced-parameters remote's firewall exception is"
+                          << (wanted.ip.isEmpty() ? "removed" : "updated");
+    }
+    return wanted.ip;
+}
 
+void Engine::reconcileCustomRemoteException(bool isLookupAllowed)
+{
     // Review of a6ffaec0, F6 finding 2: an exception that is no longer needed (proxy selected, remote
     // removed or changed, failed lookup) is removed, not left in the lists.
-    bool isChanged = false;
-    firewallExceptions_.setCustomRemoteIp(wanted.ip, isChanged);
-    if (isChanged) {
-        qCInfo(LOG_BASIC) << "The advanced-parameters remote's firewall exception was"
-                          << (wanted.ip.isEmpty() ? "removed" : "updated");
-        updateFirewallSettings();
-    }
+    firewall_policy::applyExceptionChanges(firewallExceptions_, nullptr, customRemoteExceptionIp(isLookupAllowed),
+                                           [this]() { updateFirewallSettings(); });
 }
 
 void Engine::doConnect(bool bEmitAuthError)
@@ -4098,12 +4102,12 @@ void Engine::applyEngineTrafficProxy()
     const auto update = requestProxySettings_.engineTrafficUpdate(ProxyServerController::instance().getCurrentProxySettings());
     if (update) {
         WSNet::instance()->httpNetworkManager()->setProxySettings(update->curlAddress().toStdString(), update->getUsername().toStdString(), update->getPassword().toStdString());
-        firewallExceptions_.setProxyIP(*update);
-        updateFirewallSettings();
     }
-    // The advanced-parameters remote's exception follows the proxy (none for a hostname while one is
-    // selected); no lookup here.
-    reconcileCustomRemoteException(false);
+    // The new proxy and the advanced-parameters remote's exception that follows it (none for a hostname
+    // while a proxy is selected; no lookup here) go into the exceptions together, then the firewall is
+    // refreshed once (review of 65da80a1, F6 finding 2: no refresh with the proxy and the old remote).
+    firewall_policy::applyExceptionChanges(firewallExceptions_, update ? &*update : nullptr, customRemoteExceptionIp(false),
+                                           [this]() { updateFirewallSettings(); });
     // With a proxy set, imported VPN endpoints are reached only through it: no direct DNS lookups,
     // pings or firewall exceptions for them before connecting.
     if (locationsModel_) {

@@ -48,6 +48,7 @@ private slots:
     void testInvalidProxyKeepsProxiedExceptions();
     void testSocksProxyExceptions();
     void testCustomRemoteExceptionFollowsProxyAndConfig();
+    void testProxyChangePublishesNoObsoleteRemote();
     // Phase 2.1
     void testCliDisconnectIgnoresLoginState();
     void testCliAlreadyDisconnectedExplainsFirewall();

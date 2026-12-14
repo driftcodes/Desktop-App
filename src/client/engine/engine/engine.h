@@ -622,6 +622,8 @@ private:
     // Recomputes the advanced-parameters remote's firewall exception (firewall_policy::
     // customRemoteException); isLookupAllowed: at connect only. Refreshes the firewall when it changed.
     void reconcileCustomRemoteException(bool isLookupAllowed);
+    // The exception's address now (stores the decision; does not touch the firewall).
+    QString customRemoteExceptionIp(bool isLookupAllowed);
     firewall_policy::CustomRemoteException customRemoteException_;
     void doConnect(bool bEmitAuthError);
     void doDisconnectRestoreStuff();

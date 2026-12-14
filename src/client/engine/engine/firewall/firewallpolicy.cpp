@@ -306,3 +306,20 @@ void ProxiedDnsLeakFilter::send()
 }
 
 } // namespace firewall_policy
+
+bool firewall_policy::applyExceptionChanges(FirewallExceptions &exceptions, const types::ProxySettings *newProxy,
+                                            const QString &customRemoteIp, const std::function<void()> &refreshFirewall)
+{
+    bool isChanged = false;
+    if (newProxy != nullptr) {
+        exceptions.setProxyIP(*newProxy);
+        isChanged = true;
+    }
+    bool isRemoteChanged = false;
+    exceptions.setCustomRemoteIp(customRemoteIp, isRemoteChanged);
+    if (!isChanged && !isRemoteChanged) {
+        return false;
+    }
+    refreshFirewall();
+    return true;
+}
