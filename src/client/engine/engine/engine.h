@@ -447,6 +447,10 @@ private:
     void scheduleRestore(const std::string &instanceId, int delayMs);
     void restoreHelperState(const std::string &instanceId);
     void probeLostHelper();
+    // Phase 2.1 F1: asked by the connection manager at a tunnel loss and when the attempt gate refuses:
+    // the helper is probed at once; one that does not answer starts its recovery now. true: the helper
+    // is restarting (protection_report::isHelperRestarting).
+    bool checkHelperAfterTunnelLoss();
 
     void enableDohSettings();
     void sendVpnSessionStatusToHelper(const AdapterGatewayInfo &defaultAdapter);

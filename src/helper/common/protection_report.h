@@ -721,6 +721,38 @@ inline bool shouldDeferAutomaticAttempt(bool isAutomatic, bool isHelperLost, boo
 {
     return isAutomatic && (isHelperLost || isRestoreRequired || state != State::kConfirmed);
 }
+// Phase 2.1 F1. On Windows the engine learns of a broken helper pipe only when a command fails, and a
+// graceful stop of the helper closes the client pipe first and ends OpenVPN last. So the tunnel loss
+// usually arrives first, and the redial it caused failed at its DNS-leak step (the helper gone) and
+// ended the session. Now the engine checks the helper at the tunnel loss (EngineHook below) and:
+//  - the helper does not answer: its recovery starts at once (the same as a failed command);
+//  - a session (connected, connecting or reconnecting) whose tunnel ended while the helper restarts is
+//    held in reconnecting, its attempt deferred before anything reaches the network, and resumed once
+//    the restore is confirmed (DeferredAttempt): the same request, with its proxy;
+//  - an automatic attempt the attempt gate refused because the helper is gone (the other order: the
+//    gate is what found it) is held the same way instead of ending the session.
+// A disconnect, a new request or the shutdown cancels the held attempt (DeferredAttempt::cancel).
+inline bool shouldStartHelperRecoveryAfterTunnelLoss(bool isCleanup, bool isAlreadyRecovering, bool doesHelperAnswer)
+{
+    return !isCleanup && !isAlreadyRecovering && !doesHelperAnswer;
+}
+// The helper is restarting: its pipe was lost (and not answered since), or a new instance answers and
+// this client's restore is still required. Not the plain "protection not confirmed" state.
+inline bool isHelperRestarting(bool isHelperLost, bool isRestoreRequired)
+{
+    return isHelperLost || isRestoreRequired;
+}
+// The connection manager, at a tunnel loss no stop was requested for.
+inline bool shouldHoldSessionAfterTunnelLoss(bool isSessionActive, bool isHelperRestarting)
+{
+    return isSessionActive && isHelperRestarting;
+}
+// The connection manager, when the attempt gate refuses an attempt.
+inline bool shouldHoldAfterGateRefusal(bool isAutomatic, bool isRecoveryOutstanding)
+{
+    return isAutomatic && isRecoveryOutstanding;
+}
+
 class DeferredAttempt
 {
 public:

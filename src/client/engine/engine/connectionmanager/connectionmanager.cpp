@@ -332,6 +332,25 @@ void ConnectionManager::onConnectionDisconnected()
     timerWaitNetworkConnectivity_.stop();
     connectingTimer_.stop();
 
+    // Phase 2.1 F1: a tunnel that ended because the helper restarts (its graceful stop ends OpenVPN) is
+    // not redialed now (the redial would fail at its DNS-leak step) and does not end the session: it
+    // waits in reconnecting for the restore, then the same request is dialed again, once.
+    const bool isSessionActive = state_ == State::kConnected || state_ == State::kConnecting || state_ == State::kReconnecting;
+    if (isSessionActive && tunnelLossCheck_) {
+        const bool isHelperRestarting = tunnelLossCheck_();
+        if (protection_report::shouldHoldSessionAfterTunnelLoss(isSessionActive, isHelperRestarting)) {
+            qCWarning(LOG_CONNECTION) << "The tunnel ended while the helper restarts (state" << state_
+                                      << "); the session waits for the restore";
+            if (state_ != State::kReconnecting) {
+                enterReconnecting();
+            } else {
+                startReconnectionTimer();
+            }
+            startAttempt();  // held by the recovery hold; resumed by resumeDeferredAttempt()
+            return;
+        }
+    }
+
     switch (state_) {
         case State::kStopping:
             disconnect();
@@ -790,6 +809,14 @@ void ConnectionManager::startAttempt()
     // Before anything of the attempt reaches the network (hostname lookups included).
     const bool isProxiedAttempt = lastRequest_.proxySettings.isProxyEnabled() && !lastRequest_.openVpn.isEmergencyConnect;
     if (attemptGate_ && !attemptGate_(isProxiedAttempt)) {
+        // Phase 2.1 F1: refused because the helper is gone (the gate found it, the other order): an
+        // automatic attempt waits for the restore instead of ending the session.
+        if (protection_report::shouldHoldAfterGateRefusal(isAutomatic, recoveryHold_ && recoveryHold_())) {
+            deferredAttempt_.onAttempt(true);
+            qCWarning(LOG_CONNECTION) << "The helper's recovery is outstanding; the attempt waits for it";
+            connectingTimer_.stop();
+            return;
+        }
         qCCritical(LOG_CONNECTION) << "DNS leak protection is not in place for this attempt, stopping";
         failWithError(ConnectError::kDnsLeakProtectionFailed);
         return;

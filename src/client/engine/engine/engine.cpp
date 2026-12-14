@@ -773,9 +773,16 @@ void Engine::initPart2()
             });
         });
     connectionManager_->setAttemptGate([this](bool isProxied) {
-        return proxiedDnsLeakFilter_->mayStartAttempt(isProxied) && isFirewallDnsProtected();
+        if (proxiedDnsLeakFilter_->mayStartAttempt(isProxied) && isFirewallDnsProtected()) {
+            return true;
+        }
+        // Refused: if that is because the helper is gone, its recovery starts now, so that the
+        // connection manager holds an automatic attempt for it (Phase 2.1 F1).
+        checkHelperAfterTunnelLoss();
+        return false;
     });
     connectionManager_->setRecoveryHold([this]() { return isHelperRecoveryOutstanding(); });
+    connectionManager_->setTunnelLossCheck([this]() { return checkHelperAfterTunnelLoss(); });
     // A DNS leak filter kept after a proxied session ended goes off with the firewall.
     connect(this, &Engine::firewallStateChanged, this, [this](bool isEnabled) {
         if (!isEnabled) {
@@ -1037,6 +1044,24 @@ void Engine::confirmFirewallOnIfDone(bool hasReport, const ProtectionReport &rep
         emit firewallStateChanged(true);
     }
     updateFirewallPending();
+}
+
+bool Engine::checkHelperAfterTunnelLoss()
+{
+    // A graceful stop of the helper closes this client's pipe before it ends OpenVPN, so at the tunnel
+    // loss the pipe is already gone; the broken pipe would otherwise be noticed only at the next
+    // command (after the redial had failed). The probe returns at once while the service is down.
+    bool doesHelperAnswer = isRecoveringHelperConnection_;  // not probed again while it is recovered
+    if (!isCleanup_ && !isRecoveringHelperConnection_) {
+        std::string id;
+        bool isKeeping = false;
+        doesHelperAnswer = helper_->getHelperInstanceId(id, isKeeping);
+    }
+    if (protection_report::shouldStartHelperRecoveryAfterTunnelLoss(isCleanup_, isRecoveringHelperConnection_, doesHelperAnswer)) {
+        qCWarning(LOG_BASIC) << "The tunnel ended and the helper does not answer: it is restarting";
+        onLostConnectionToHelper();
+    }
+    return protection_report::isHelperRestarting(isRecoveringHelperConnection_, helper_->backend()->isRestoreRequired());
 }
 
 void Engine::confirmFirewallOnIfApplied()

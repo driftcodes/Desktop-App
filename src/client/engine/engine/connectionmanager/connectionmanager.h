@@ -53,6 +53,11 @@ public:
     // true holds it, before anything reaches the network, until resumeDeferredAttempt(). Engine uses it
     // on Windows while the helper's recovery after a restart is outstanding.
     void setRecoveryHold(std::function<bool()> hold) { recoveryHold_ = std::move(hold); }
+    // Phase 2.1 F1: called when the tunnel ends without a stop being requested (connected, connecting or
+    // reconnecting), before anything else is decided. true: the helper is restarting (Engine checks it
+    // at once, since the pipe loss is otherwise seen only at the next command); the session is then held
+    // in reconnecting and resumed by resumeDeferredAttempt() (protection_report::isHelperRestarting).
+    void setTunnelLossCheck(std::function<bool()> check) { tunnelLossCheck_ = std::move(check); }
     // Starts the held attempt, once; false if none is held (a disconnect or a new request cancels it).
     bool resumeDeferredAttempt();
 
@@ -155,6 +160,7 @@ private slots:
 private:
     std::function<bool(bool isProxied)> attemptGate_;
     std::function<bool()> recoveryHold_;
+    std::function<bool()> tunnelLossCheck_;
     protection_report::DeferredAttempt deferredAttempt_;
 #ifdef WINDSCRIBE_BUILD_TESTS
     // Tests use real QTimers: they read timer state directly and simulate expiry by invoking the

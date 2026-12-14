@@ -3727,8 +3727,11 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
         msg = tr("Split tunneling could not be started, so Windscribe disconnected: your proxy app (such as Throne) relies on its"
                  " exclusion to reach its server. Your split tunneling settings are kept; try connecting again.");
     } else if (connectState.connectError == ConnectError::kDnsLeakProtectionFailed) {
-        msg = tr("Windscribe could not set up its leak protection (its DNS or IPv6 firewall rules), so it did not connect. Windscribe keeps trying in the background;"
-                 " try connecting again in a moment. If this keeps happening, restart the computer or reinstall Windscribe.");
+        // Phase 2.1 F1: no promise of a background retry. A helper restart no longer ends here (the
+        // session waits for the restore and reconnects by itself); this error ends the attempt.
+        msg = tr("Windscribe could not set up its leak protection (its DNS or IPv6 firewall rules), so it did not connect."
+                 " Try connecting again in a moment. If this keeps happening, restart the computer"
+                 " or reinstall Windscribe.");
     } else {
         msg = tr("An unexpected error occurred establishing the VPN connection (Error %1).  If this error persists, try using a different protocol or contact support.").arg(static_cast<int>(connectState.connectError));
         if (!connectState.connectErrorDetail.isEmpty()) {

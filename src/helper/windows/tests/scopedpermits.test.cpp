@@ -2853,6 +2853,80 @@ void testOrdinaryRedialWaitsForRecovery()
     VERIFY(normal.onAttempt(protection_report::shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
 }
 
+// Phase 2.1 F1 (R1a, R6a, R6b): the helper's graceful stop closes the client pipe, then ends OpenVPN.
+// Both orders, for a connected, connecting or reconnecting session: the session is held (not redialed
+// into a missing helper, not ended), and resumed once after the confirmed restore.
+void testHelperRestartHoldsTheSessionUntilRestored()
+{
+    using namespace protection_report;
+    // The engine's probe at the tunnel loss: a helper that does not answer starts its recovery, once.
+    VERIFY(shouldStartHelperRecoveryAfterTunnelLoss(false, false, false));
+    VERIFY(!shouldStartHelperRecoveryAfterTunnelLoss(false, false, true));   // answers: an ordinary tunnel loss
+    VERIFY(!shouldStartHelperRecoveryAfterTunnelLoss(false, true, false));   // already being recovered
+    VERIFY(!shouldStartHelperRecoveryAfterTunnelLoss(true, false, false));   // shutting down
+    // "Restarting": the pipe lost, or a new instance whose restore is still required; not merely an
+    // unconfirmed protection state (that keeps its own handling).
+    VERIFY(isHelperRestarting(true, false));
+    VERIFY(isHelperRestarting(false, true));
+    VERIFY(!isHelperRestarting(false, false));
+    // Every active state is held; a stop that was requested is not this case.
+    VERIFY(shouldHoldSessionAfterTunnelLoss(true, true));
+    VERIFY(!shouldHoldSessionAfterTunnelLoss(true, false));
+    VERIFY(!shouldHoldSessionAfterTunnelLoss(false, true));
+    // The gate refused an automatic attempt because the helper is gone: held. A user's own request
+    // is not held (it fails and is reported, as before).
+    VERIFY(shouldHoldAfterGateRefusal(true, true));
+    VERIFY(!shouldHoldAfterGateRefusal(false, true));
+    VERIFY(!shouldHoldAfterGateRefusal(true, false));
+
+    // Order 1: the tunnel loss first (R1a). The probe finds the helper gone and the recovery starts
+    // before the redial is decided, so the redial is held.
+    {
+        HealthCheck health;
+        bool isLost = false;
+        const bool doesAnswer = false;
+        if (shouldStartHelperRecoveryAfterTunnelLoss(false, isLost, doesAnswer)) {
+            isLost = true;
+            health.onConnectionLost();
+        }
+        VERIFY(shouldHoldSessionAfterTunnelLoss(true, isHelperRestarting(isLost, false)));
+        DeferredAttempt held;
+        VERIFY(!held.onAttempt(shouldDeferAutomaticAttempt(true, isLost, false, health.state())));
+        // The new instance answers; its restore is required, then confirmed.
+        isLost = false;
+        VERIFY(!held.takeResume(!shouldDeferAutomaticAttempt(true, isLost, true, health.state())));
+        VERIFY(held.takeResume(!shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
+        VERIFY(!held.takeResume(true));  // exactly once
+    }
+    // Order 2: the helper loss first (a failed command noticed it). The probe is not repeated; the
+    // tunnel loss of a connecting session (R6a, or a switch: R6b) is held the same way.
+    {
+        const bool isLost = true;
+        VERIFY(!shouldStartHelperRecoveryAfterTunnelLoss(false, isLost, false));
+        VERIFY(shouldHoldSessionAfterTunnelLoss(true, isHelperRestarting(isLost, false)));
+        DeferredAttempt held;
+        VERIFY(!held.onAttempt(shouldDeferAutomaticAttempt(true, isLost, false, State::kRestoring)));
+        VERIFY(held.takeResume(!shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
+    }
+    // The redial was not held (the pipe still answered at the tunnel loss) and the gate is what found
+    // the helper gone: that automatic attempt is held instead of ending the session.
+    {
+        DeferredAttempt held;
+        VERIFY(held.onAttempt(shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
+        const bool isLostNow = true;  // the gate's refusal probed the helper
+        VERIFY(shouldHoldAfterGateRefusal(true, shouldDeferAutomaticAttempt(true, isLostNow, false, State::kRestoring)));
+        held.onAttempt(true);
+        VERIFY(held.takeResume(true));
+    }
+    // A disconnect or a newer request meanwhile: nothing resumes.
+    {
+        DeferredAttempt held;
+        held.onAttempt(true);
+        held.cancel();
+        VERIFY(!held.takeResume(true));
+    }
+}
+
 // Review round 3, C: A -> B -> C. C answers B's restore (refused there, C's report returned): it is
 // retargeted to C at once, not counted against B. A late acknowledgement for B after C was probed does
 // not reopen commands; C stays held until its own restore is taken.
@@ -3326,6 +3400,7 @@ int main()
     testFreshRemovalRestoresAheadOfBackoff();
     testFailedBaselineRemovalKeepsOffPending();
     testRemovedBaselineIsReadBack();
+    testHelperRestartHoldsTheSessionUntilRestored();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }
