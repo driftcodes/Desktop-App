@@ -3916,7 +3916,7 @@ void Engine::updateProxySettings()
     retryBlockedSessionLogin();
 }
 
-void Engine::retryBlockedSessionLogin(bool isProxyReachable)
+bool Engine::retryBlockedSessionLogin(bool isProxyReachable)
 {
     // A session login blocked by an invalid proxy, or failed because the proxy did not answer: made
     // again once, as soon as the proxy is usable (and, for the latter, answers or was changed). Checked
@@ -3928,7 +3928,7 @@ void Engine::retryBlockedSessionLogin(bool isProxyReachable)
     if (!sessionLoginRecovery_.takeRetry(!proxy.isProxyEnabled() || proxy.isValid(),
                                          !WSNet::instance()->apiResourcersManager()->authHash().empty(),
                                          sessionConfirmation_.isConfirmed(), isProxyReachable)) {
-        return;
+        return false;
     }
     qCInfo(LOG_BASIC) << "The proxy is usable again; logging in with the saved session (once)";
     // Once: if this one fails as well, it is not made again. It stays the retry until it is sent, also
@@ -3945,6 +3945,16 @@ void Engine::retryBlockedSessionLogin(bool isProxyReachable)
     } else {
         loginImpl(true, QString(), QString(), QString());
     }
+    return true;
+}
+
+login_proxy::InitialCheckTicket Engine::initialCheckTicket() const
+{
+    login_proxy::InitialCheckTicket ticket;
+    ticket.generation = loginWork_.generation();
+    ticket.lastAttempt = sessionLoginRecovery_.lastAttemptId();
+    ticket.proxyRevision = proxyRevision_;
+    return ticket;
 }
 
 login_proxy::ProxyCheckTicket Engine::proxyCheckTicket() const
@@ -3954,6 +3964,7 @@ login_proxy::ProxyCheckTicket Engine::proxyCheckTicket() const
     ticket.generation = loginWork_.generation();
     ticket.epoch = sessionLoginRecovery_.epoch();
     ticket.proxy = QStringLiteral("%1|%2|%3").arg(static_cast<int>(proxy.option())).arg(proxy.address()).arg(proxy.getPort()).toStdString();
+    ticket.proxyRevision = proxyRevision_;
     return ticket;
 }
 
@@ -3992,19 +4003,34 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
     }
     // Checked first: the result is reported when the check ends (within its time limit). A logout or a
     // newer login meanwhile makes it stale: it is then dropped (the newer one reports its own result).
-    const uint64_t generation = loginWork_.generation();
-    const uint64_t lastAttempt = sessionLoginRecovery_.lastAttemptId();
-    const std::string checkedProxy = proxyCheckTicket().proxy;
+    // Review of 65da80a1, F3 finding 3: bound to this login and to the effective proxy settings
+    // revision, and checked before either result is reported.
+    const login_proxy::InitialCheckTicket started = initialCheckTicket();
     checkProxyReachability(address, requestProxySettings().getPort(),
-                           [this, reportAsBefore, generation, lastAttempt, isResultTaken, attempt, isUnambiguous,
-                            checkedProxy](login_proxy::ProxyReachability reachability) {
-        if (loginWork_.generation() != generation || sessionLoginRecovery_.lastAttemptId() != lastAttempt) {
+                           [this, reportAsBefore, started, isResultTaken, attempt,
+                            isUnambiguous](login_proxy::ProxyReachability reachability) {
+        switch (login_proxy::initialCheckOutcome(started, initialCheckTicket(), reachability)) {
+        case login_proxy::InitialCheckOutcome::kIgnore:
             qCInfo(LOG_BASIC) << "A proxy check for a login that was cancelled or replaced; ignored";
             return;
-        }
-        if (!login_proxy::isProxyUnreachableConfirmed(reachability)) {
+        case login_proxy::InitialCheckOutcome::kSettingsChanged:
+            // Its result is about the old settings only: neither it nor the old proxy's error is
+            // reported, the old proxy is not polled, and the session login is tried once with the new
+            // settings (when usable; otherwise once they are).
+            qCInfo(LOG_BASIC) << "The proxy settings changed during the proxy check; the new settings are tried";
+            if (isResultTaken) {
+                sessionLoginRecovery_.onProxyChangedDuringCheck(attempt, isUnambiguous);
+            }
+            if (!retryBlockedSessionLogin()) {
+                emit loginError(LoginResult::kSomeError,
+                                "The proxy settings changed while Windscribe was checking the proxy. Try again.");
+            }
+            return;
+        case login_proxy::InitialCheckOutcome::kReportAsBefore:
             reportAsBefore();
             return;
+        case login_proxy::InitialCheckOutcome::kReportUnreachable:
+            break;
         }
         qCWarning(LOG_BASIC) << "Login failed: the proxy does not answer (attempt" << attempt.id << ", kind"
                              << static_cast<int>(attempt.kind) << ", unambiguous" << isUnambiguous << ")";
@@ -4015,15 +4041,6 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
                         "Windscribe cannot reach the proxy server set in Preferences > Connection > Proxy "
                         "Settings. Check that the proxy is running and its address and port are correct, or "
                         "turn the proxy off.");
-        if (proxyCheckTicket().proxy != checkedProxy) {
-            // Review of a6ffaec0, F3 finding 5: the settings changed during the check; its result is
-            // about the old proxy only. The retry is tried once with the new settings (when usable),
-            // as for any change, and the old proxy is not polled.
-            qCInfo(LOG_BASIC) << "The proxy settings changed during the proxy check; the new settings are tried";
-            sessionLoginRecovery_.onProxySettingsChanged();
-            retryBlockedSessionLogin();
-            return;
-        }
         if (sessionLoginRecovery_.isWaitingForReachable()) {
             if (!proxyReachabilityTimer_) {
                 proxyReachabilityTimer_ = new QTimer(this);
@@ -4102,6 +4119,7 @@ void Engine::applyEngineTrafficProxy()
     const auto update = requestProxySettings_.engineTrafficUpdate(ProxyServerController::instance().getCurrentProxySettings());
     if (update) {
         WSNet::instance()->httpNetworkManager()->setProxySettings(update->curlAddress().toStdString(), update->getUsername().toStdString(), update->getPassword().toStdString());
+        ++proxyRevision_;  // any change of the requests' proxy, credentials included (proxy checks are bound to it)
     }
     // The new proxy and the advanced-parameters remote's exception that follows it (none for a hostname
     // while a proxy is selected; no lookup here) go into the exceptions together, then the firewall is

@@ -1279,3 +1279,97 @@ void TestProxySettings::testStaleProxyCheckIsIgnored()
     QVERIFY(!login_proxy::isPollResultCurrent(ProxyCheckTicket{1, before, proxy}, ProxyCheckTicket{1, taken.epoch(), proxy},
                                               taken.isWaitingForReachable()));
 }
+
+void TestProxySettings::testInitialCheckBoundToLoginAndProxyRevision()
+{
+    // Review of 65da80a1, F3 finding 3: validity is decided before either result is reported.
+    using login_proxy::InitialCheckOutcome;
+    using login_proxy::InitialCheckTicket;
+    using login_proxy::ProxyReachability;
+    const InitialCheckTicket started{3, 7, 10};
+    for (const ProxyReachability r : {ProxyReachability::kReachable, ProxyReachability::kUnreachable}) {
+        // 127.0.0.1:2080 -> 127.0.0.1:2090 during the check, a credentials-only change, or away and back
+        // (each change moves the revision): neither the stale error nor the stale SSL report.
+        for (const uint64_t revision : {uint64_t(11), uint64_t(12)}) {
+            QVERIFY(login_proxy::initialCheckOutcome(started, InitialCheckTicket{3, 7, revision}, r) ==
+                    InitialCheckOutcome::kSettingsChanged);
+        }
+        // A logout (new generation) or a newer login (new attempt) meanwhile: ignored.
+        QVERIFY(login_proxy::initialCheckOutcome(started, InitialCheckTicket{4, 7, 10}, r) == InitialCheckOutcome::kIgnore);
+        QVERIFY(login_proxy::initialCheckOutcome(started, InitialCheckTicket{3, 8, 10}, r) == InitialCheckOutcome::kIgnore);
+        QVERIFY(login_proxy::initialCheckOutcome(started, InitialCheckTicket{3, 8, 11}, r) == InitialCheckOutcome::kIgnore);
+    }
+    // The periodic check too: a credentials-only change (same option, address and port) makes it stale.
+    login_proxy::ProxyCheckTicket poll{3, 5, "2|127.0.0.1|2080", 10};
+    login_proxy::ProxyCheckTicket afterCredentials = poll;
+    afterCredentials.proxyRevision = 11;
+    QVERIFY(!login_proxy::isPollResultCurrent(poll, afterCredentials, true));
+    QVERIFY(login_proxy::isPollResultCurrent(poll, poll, true));
+    // Unchanged: reported as before.
+    QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kUnreachable) ==
+            InitialCheckOutcome::kReportUnreachable);
+    QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kReachable) ==
+            InitialCheckOutcome::kReportAsBefore);
+}
+
+void TestProxySettings::testSettingsChangedDuringInitialCheckRetriesOnce()
+{
+    // The engine's handling of kSettingsChanged: one eligible saved-session retry at most, with the new
+    // settings, whichever result the old proxy's check had.
+    const auto failSession = [](login_proxy::SessionLoginRecovery &recovery, login_proxy::LoginKind kind, bool isRetry,
+                                login_proxy::LoginAttempt &attempt, bool &isUnambiguous) {
+        recovery.onLoginStarted(kind, false, isRetry);
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+    };
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    {
+        // The settings changed and are usable: one retry, then no more (another change, the proxy
+        // answering, another failure of the retry).
+        login_proxy::SessionLoginRecovery recovery;
+        failSession(recovery, login_proxy::LoginKind::kSession, false, attempt, isUnambiguous);
+        QVERIFY(!recovery.takeRetry(true, true, false));  // the change itself found nothing pending yet
+        recovery.onProxyChangedDuringCheck(attempt, isUnambiguous);
+        QVERIFY(!recovery.isWaitingForReachable());  // the old proxy is not polled
+        QVERIFY(recovery.takeRetry(true, true, false));
+        QVERIFY(!recovery.takeRetry(true, true, false));
+        recovery.onProxySettingsChanged();
+        QVERIFY(!recovery.takeRetry(true, true, false, true));
+        const login_proxy::LoginAttempt retry = recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
+        QVERIFY(retry.isRetry);
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+        recovery.onProxyChangedDuringCheck(attempt, isUnambiguous);
+        recovery.onProxyUnreachable(attempt, isUnambiguous);
+        QVERIFY(!recovery.takeRetry(true, true, false, true));
+    }
+    {
+        // The new settings are invalid: kept, made once they are usable.
+        login_proxy::SessionLoginRecovery recovery;
+        failSession(recovery, login_proxy::LoginKind::kSession, false, attempt, isUnambiguous);
+        recovery.onProxyChangedDuringCheck(attempt, isUnambiguous);
+        QVERIFY(!recovery.takeRetry(false, true, false));
+        QVERIFY(recovery.takeRetry(true, true, false));
+    }
+    // Never for a credentials login (no password replay), a retry, an ambiguous result, or a session the
+    // server confirmed.
+    {
+        login_proxy::SessionLoginRecovery recovery;
+        failSession(recovery, login_proxy::LoginKind::kCredentials, false, attempt, isUnambiguous);
+        recovery.onProxyChangedDuringCheck(attempt, isUnambiguous);
+        QVERIFY(!recovery.takeRetry(true, true, false));
+    }
+    {
+        login_proxy::SessionLoginRecovery recovery;
+        failSession(recovery, login_proxy::LoginKind::kSession, true, attempt, isUnambiguous);
+        recovery.onProxyChangedDuringCheck(attempt, isUnambiguous);
+        QVERIFY(!recovery.takeRetry(true, true, false));
+    }
+    {
+        login_proxy::SessionLoginRecovery recovery;
+        failSession(recovery, login_proxy::LoginKind::kSession, false, attempt, isUnambiguous);
+        recovery.onProxyChangedDuringCheck(attempt, false);
+        QVERIFY(!recovery.takeRetry(true, true, false));
+        recovery.onProxyChangedDuringCheck(attempt, true);
+        QVERIFY(!recovery.takeRetry(true, true, true));
+    }
+}

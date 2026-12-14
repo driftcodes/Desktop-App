@@ -79,16 +79,49 @@ private:
 // Review of a6ffaec0, F3 finding 5: what a proxy reachability check was started for. Its result is
 // used only for that: the same login generation, the same retry state (SessionLoginRecovery::epoch)
 // and the same proxy (option, address and port of the requests' proxy).
+// proxyRevision: the engine's count of effective proxy changes (option, address, port or credentials;
+// changing away and back counts twice). proxy: option, address and port only, never credentials.
 struct ProxyCheckTicket
 {
     uint64_t generation = 0;
     uint64_t epoch = 0;
     std::string proxy;
+    uint64_t proxyRevision = 0;
     bool operator==(const ProxyCheckTicket &o) const
     {
-        return generation == o.generation && epoch == o.epoch && proxy == o.proxy;
+        return generation == o.generation && epoch == o.epoch && proxy == o.proxy && proxyRevision == o.proxyRevision;
     }
 };
+
+// Review of 65da80a1, F3 finding 3: what the result of the initial check (made before a no-API login
+// failure is reported) leads to. It is bound to the login (generation, last attempt) and to the
+// effective proxy settings revision it was made for, and its validity is decided before either result
+// is reported.
+struct InitialCheckTicket
+{
+    uint64_t generation = 0;
+    uint64_t lastAttempt = 0;
+    uint64_t proxyRevision = 0;
+};
+enum class InitialCheckOutcome {
+    kIgnore,             // a logout or a newer login meanwhile: it reports its own result
+    kSettingsChanged,    // the proxy settings changed during the check: nothing about the old proxy
+                         // is reported; the session login is tried once with the new settings
+    kReportUnreachable,  // the proxy did not answer
+    kReportAsBefore      // the proxy answers (or the check could not tell): the usual no-API report
+};
+inline InitialCheckOutcome initialCheckOutcome(const InitialCheckTicket &started, const InitialCheckTicket &now,
+                                               ProxyReachability reachability)
+{
+    if (started.generation != now.generation || started.lastAttempt != now.lastAttempt) {
+        return InitialCheckOutcome::kIgnore;
+    }
+    if (started.proxyRevision != now.proxyRevision) {
+        return InitialCheckOutcome::kSettingsChanged;
+    }
+    return isProxyUnreachableConfirmed(reachability) ? InitialCheckOutcome::kReportUnreachable
+                                                     : InitialCheckOutcome::kReportAsBefore;
+}
 // A periodic check's result may make the waiting retry now only when it is the current wait's.
 inline bool isPollResultCurrent(const ProxyCheckTicket &started, const ProxyCheckTicket &now, bool isWaitingForReachable)
 {
@@ -178,6 +211,18 @@ public:
         }
         isPending_ = true;
         isWaitingForReachable_ = true;
+        ++epoch_;
+    }
+    // Review of 65da80a1, F3 finding 3: the attributed attempt's failure was being checked when the
+    // proxy settings changed. The same rule (a session login only, once, unambiguous, not a retry):
+    // it is made again with the new settings as soon as they are usable, not waiting for an answer.
+    void onProxyChangedDuringCheck(const LoginAttempt &attempt, bool isUnambiguous)
+    {
+        if (!isUnambiguous || attempt.kind != LoginKind::kSession || attempt.isRetry) {
+            return;
+        }
+        isPending_ = true;
+        isWaitingForReachable_ = false;
         ++epoch_;
     }
     // The proxy settings changed (really changed): a retry waiting for the old proxy to answer waits

@@ -379,7 +379,8 @@ private:
     void initPart2();
     void updateProxySettings();
     // isProxyReachable: the proxy check just found it answering (a retry waiting for that).
-    void retryBlockedSessionLogin(bool isProxyReachable = false);
+    // true: the one session retry was made now (sent, or deferred until online).
+    bool retryBlockedSessionLogin(bool isProxyReachable = false);
     // firewallController_->firewallOff() and the state it came to (Windows: "off" only once removed).
     void turnFirewallOff();
     // The connected state's firewall request (firewall_policy::applyConnectedState).
@@ -599,6 +600,8 @@ private:
     void onProxyReachabilityPoll();
     // What a proxy check is made for (login_proxy::ProxyCheckTicket).
     login_proxy::ProxyCheckTicket proxyCheckTicket() const;
+    login_proxy::InitialCheckTicket initialCheckTicket() const;
+    uint64_t proxyRevision_ = 0;
     QTimer *proxyReachabilityTimer_ = nullptr;
     bool isProxyCheckInFlight_ = false;
     // Phase 2.1 F3: the session confirmed by the server in this run (not just shown from the saved one).

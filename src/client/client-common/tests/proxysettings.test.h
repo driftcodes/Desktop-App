@@ -55,4 +55,6 @@ private slots:
     void testRetryKeepsItsIdentityWhileOffline();
     void testRetryIdentityCancelledByLogoutOrNewerLogin();
     void testStaleProxyCheckIsIgnored();
+    void testInitialCheckBoundToLoginAndProxyRevision();
+    void testSettingsChangedDuringInitialCheckRetriesOnce();
 };
