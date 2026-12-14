@@ -1630,15 +1630,39 @@ void TestFirewallPolicy::testCliAlreadyDisconnectedExplainsFirewall()
 {
     // Phase 2.1 F4: after a connection error the firewall stays on; "disconnect" must not imply
     // that direct connectivity is back, and says how to get it (it never turns the firewall off).
-    QCOMPARE(cli_disconnect::alreadyDisconnectedMessage(false, false, false), QStringLiteral("Already disconnected"));
-    QCOMPARE(cli_disconnect::alreadyDisconnectedMessage(true, true, false), QStringLiteral("Already disconnected"));
-    const QString on = cli_disconnect::alreadyDisconnectedMessage(true, false, false);
+    using cli_disconnect::alreadyDisconnectedMessage;
+    const QString confirmed;  // protectionStateString(0)
+    QCOMPARE(alreadyDisconnectedMessage(false, false, false, false, confirmed), QStringLiteral("Already disconnected"));
+    const QString on = alreadyDisconnectedMessage(true, false, false, false, confirmed);
     QVERIFY(on.contains(QStringLiteral("firewall is still on")));
     QVERIFY(on.contains(QStringLiteral("windscribe-cli firewall off")));
-    const QString alwaysOn = cli_disconnect::alreadyDisconnectedMessage(true, false, true);
+    const QString alwaysOn = alreadyDisconnectedMessage(true, false, false, true, confirmed);
     QVERIFY(alwaysOn.contains(QStringLiteral("firewall is still on")));
     QVERIFY(alwaysOn.contains(QStringLiteral("Always On")));
     QVERIFY(!alwaysOn.contains(QStringLiteral("firewall off\"")));  // the CLI refuses that while always on
+
+    // Review of a6ffaec0, finding 7: the same semantics as "status". While the helper's protection is
+    // restoring or not confirmed after a service restart, nothing is claimed about the firewall.
+    for (const QString &protection : {QStringLiteral("Restoring after a service restart (not confirmed)"),
+                                      QStringLiteral("Not confirmed after a service restart")}) {
+        for (const bool isOn : {true, false}) {
+            const QString m = alreadyDisconnectedMessage(isOn, false, false, false, protection);
+            QVERIFY(m.contains(QStringLiteral("not confirmed")));
+            QVERIFY(m.contains(protection));
+            QVERIFY(!m.contains(QStringLiteral("still on")));
+            QVERIFY(!m.contains(QStringLiteral("stays blocked")));
+            QVERIFY(!m.contains(QStringLiteral("firewall off")));
+        }
+    }
+    // An off requested, not confirmed: not reported as done (before: plain "Already disconnected").
+    const QString offPending = alreadyDisconnectedMessage(true, true, false, false, confirmed);
+    QVERIFY(offPending.contains(QStringLiteral("Firewall off was requested")));
+    QVERIFY(offPending.contains(QStringLiteral("not confirmed")));
+    QVERIFY(offPending.contains(QStringLiteral("may still be blocked")));
+    // An on requested, not confirmed: not claimed as on, nor as plain off.
+    const QString onPending = alreadyDisconnectedMessage(false, false, true, false, confirmed);
+    QVERIFY(onPending.contains(QStringLiteral("Firewall on was requested")));
+    QVERIFY(!onPending.contains(QStringLiteral("still on")));
 }
 
 void TestFirewallPolicy::testAlwaysOnAsksBeforeTurningOn()

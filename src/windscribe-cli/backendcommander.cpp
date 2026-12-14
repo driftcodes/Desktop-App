@@ -181,8 +181,9 @@ void BackendCommander::sendCommand(IPC::CliCommands::State *state)
         if (cli_disconnect::decide(state->loginState_ == LOGIN_STATE_LOGGED_IN,
                                    state->connectState_.connectState == CONNECT_STATE_DISCONNECTED) ==
             cli_disconnect::Action::kAlreadyDisconnected) {
-            emit finished(0, cli_disconnect::alreadyDisconnectedMessage(state->isFirewallOn_, state->isFirewallOffPending_,
-                                                                        state->isFirewallAlwaysOn_));
+            emit finished(0, cli_disconnect::alreadyDisconnectedMessage(
+                                 state->isFirewallOn_, state->isFirewallOffPending_, state->isFirewallOnPending_,
+                                 state->isFirewallAlwaysOn_, protectionStateString(state->helperProtectionState_)));
             return;
         }
         IPC::CliCommands::Disconnect cmd;

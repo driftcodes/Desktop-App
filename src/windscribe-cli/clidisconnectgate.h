@@ -19,10 +19,23 @@ inline Action decide(bool isLoggedIn, bool isDisconnected)
 
 // What "disconnect" says when there is nothing to disconnect (Phase 2.1 F4). After a connection error
 // the firewall stays on by design (no traffic leaves outside the VPN): the command does not release it,
-// it says so and how to. A firewall-off request already sent counts as off.
-inline QString alreadyDisconnectedMessage(bool isFirewallOn, bool isFirewallOffPending, bool isFirewallAlwaysOn)
+// it says so and how to. It claims what "status" claims, no more (review of a6ffaec0, finding 7):
+// - protectionNotConfirmed: the status command's Protection text (protectionStateString), empty once
+//   the helper's protection is confirmed. Until then the firewall's state is not claimed either way;
+// - a firewall change requested and not confirmed yet is reported as such, not as done.
+inline QString alreadyDisconnectedMessage(bool isFirewallOn, bool isFirewallOffPending, bool isFirewallOnPending,
+                                          bool isFirewallAlwaysOn, const QString &protectionNotConfirmed)
 {
-    if (!isFirewallOn || isFirewallOffPending)
+    if (!protectionNotConfirmed.isEmpty())
+        return QStringLiteral("Already disconnected. The firewall's state is not confirmed (%1). Run \"windscribe-cli "
+                              "status\" to check.").arg(protectionNotConfirmed);
+    if (isFirewallOffPending)
+        return QStringLiteral("Already disconnected. Firewall off was requested and the service has not confirmed it "
+                              "yet: traffic outside the VPN may still be blocked. Run \"windscribe-cli status\" to check.");
+    if (!isFirewallOn && isFirewallOnPending)
+        return QStringLiteral("Already disconnected. Firewall on was requested and the service has not confirmed it "
+                              "yet. Run \"windscribe-cli status\" to check.");
+    if (!isFirewallOn)
         return QStringLiteral("Already disconnected");
     if (isFirewallAlwaysOn)
         return QStringLiteral("Already disconnected. The firewall is still on (set to always on): traffic outside the VPN "
