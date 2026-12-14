@@ -3907,13 +3907,26 @@ void Engine::applyConnectedFirewall()
 
 void Engine::updateProxySettings()
 {
-    if (ProxyServerController::instance().updateProxySettings(engineSettings_.proxySettings())) {
-        // A retry waiting for the old proxy to answer: the new settings are tried (once) instead.
-        sessionLoginRecovery_.onProxySettingsChanged();
-    }
+    ProxyServerController::instance().updateProxySettings(engineSettings_.proxySettings());
+    // Review of cfbcb240 (F3): a saved-session retry follows the proxy the requests use. While a
+    // connection request keeps its proxy, the change waits for the session to end (no retry through the
+    // old proxy); otherwise it takes effect now, and applyEngineTrafficProxy schedules the retry.
     applyEngineTrafficProxy();
+}
 
-    retryBlockedSessionLogin();
+void Engine::scheduleSessionRetry()
+{
+    // From the event loop: applyEngineTrafficProxy runs inside connection-state changes and connect
+    // requests, where a login must not start re-entrantly. takeRetry is decided when it runs (a logout,
+    // a newer login or a further change meanwhile is taken into account); several changes, one call.
+    if (isSessionRetryScheduled_) {
+        return;
+    }
+    isSessionRetryScheduled_ = true;
+    QTimer::singleShot(0, this, [this]() {
+        isSessionRetryScheduled_ = false;
+        retryBlockedSessionLogin();
+    });
 }
 
 bool Engine::retryBlockedSessionLogin(bool isProxyReachable)
@@ -4116,7 +4129,8 @@ void Engine::applyEngineTrafficProxy()
 {
     // While a request is in progress the engine's own traffic keeps that request's proxy (see
     // RequestProxySettings); a preference change reaches it when the session ends.
-    const auto update = requestProxySettings_.engineTrafficUpdate(ProxyServerController::instance().getCurrentProxySettings());
+    const auto update = login_proxy::applyEffectiveProxy(requestProxySettings_, sessionLoginRecovery_,
+                                                         ProxyServerController::instance().getCurrentProxySettings());
     if (update) {
         WSNet::instance()->httpNetworkManager()->setProxySettings(update->curlAddress().toStdString(), update->getUsername().toStdString(), update->getPassword().toStdString());
         ++proxyRevision_;  // any change of the requests' proxy, credentials included (proxy checks are bound to it)
@@ -4132,6 +4146,11 @@ void Engine::applyEngineTrafficProxy()
         locationsModel_->setCustomConfigDirectProbesAllowed(!requestProxySettings().isProxyEnabled());
     }
     updateDiagnosticProxyState();
+    if (update) {
+        // The requests' proxy changed (preference with no request in progress, session end, new
+        // request): a saved-session retry kept for the proxy is made once, with this proxy.
+        scheduleSessionRetry();
+    }
 }
 
 bool Engine::isAnyProxySelected() const

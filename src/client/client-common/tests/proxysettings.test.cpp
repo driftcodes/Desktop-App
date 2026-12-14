@@ -8,6 +8,7 @@
 
 #include "types/proxysettings.h"
 #include "../../engine/engine/loginproxypolicy.h"
+#include "../../engine/engine/effectiveproxy.h"
 
 namespace {
 // One login alone in flight, its result "blocked by the proxy".
@@ -1371,5 +1372,187 @@ void TestProxySettings::testSettingsChangedDuringInitialCheckRetriesOnce()
         QVERIFY(!recovery.takeRetry(true, true, false));
         recovery.onProxyChangedDuringCheck(attempt, true);
         QVERIFY(!recovery.takeRetry(true, true, true));
+    }
+}
+
+namespace {
+// The engine's wiring (review of cfbcb240, F3): every preference change, request and session end goes
+// through applyEngineTrafficProxy -> login_proxy::applyEffectiveProxy; an effective change schedules
+// retryBlockedSessionLogin, which takes the retry with the effective proxy's validity. Records the proxy
+// each retry is sent through.
+struct PinnedFlow
+{
+    RequestProxySettings request;
+    login_proxy::SessionLoginRecovery recovery;
+    types::ProxySettings preference;
+    bool isSessionConfirmed = false;
+    std::vector<types::ProxySettings> retriesSentVia;
+
+    explicit PinnedFlow(const types::ProxySettings &initial) : preference(initial) { applyEngineTrafficProxy(); }
+    void applyEngineTrafficProxy()
+    {
+        if (login_proxy::applyEffectiveProxy(request, recovery, preference)) {
+            retryBlockedSessionLogin();
+        }
+    }
+    void retryBlockedSessionLogin(bool isReachable = false)
+    {
+        const types::ProxySettings effective = request.get(preference);
+        if (recovery.takeRetry(!effective.isProxyEnabled() || effective.isValid(), true, isSessionConfirmed, isReachable)) {
+            retriesSentVia.push_back(effective);
+        }
+    }
+    void changePreference(const types::ProxySettings &p) { preference = p; applyEngineTrafficProxy(); }
+    void connectRequest() { request.onRequest(preference); applyEngineTrafficProxy(); }
+    void sessionEnded() { request.onSessionEnded(); applyEngineTrafficProxy(); }
+    // A session login (or the retry) whose initial proxy check found the proxy not answering.
+    void sessionLoginFailsUnreachable(login_proxy::LoginKind kind = login_proxy::LoginKind::kSession)
+    {
+        recovery.onLoginStarted(kind, false);
+        login_proxy::LoginAttempt attempt;
+        bool isUnambiguous = false;
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+        recovery.onProxyUnreachable(attempt, isUnambiguous);
+    }
+};
+} // namespace
+
+void TestProxySettings::testPinnedRequestKeepsTheRetryForTheEffectiveProxy()
+{
+    const types::ProxySettings old(PROXY_OPTION_HTTP, "127.0.0.1", 2080, "", "");
+    const QList<types::ProxySettings> corrected = {
+        types::ProxySettings(PROXY_OPTION_HTTP, "127.0.0.1", 2090, "", ""),        // port
+        types::ProxySettings(PROXY_OPTION_HTTP, "127.0.0.1", 2080, "secret", "u"), // credentials only
+        types::ProxySettings(PROXY_OPTION_SOCKS, "127.0.0.1", 2080, "", "")};      // HTTP to SOCKS5
+    for (const types::ProxySettings &fixed : corrected) {
+        // The reviewer's sequence, ended by the session's end and by a new request (replacement).
+        for (const bool isEndedByReplacement : {false, true}) {
+            PinnedFlow flow(old);
+            flow.sessionLoginFailsUnreachable();
+            QVERIFY(flow.recovery.isWaitingForReachable());
+            flow.connectRequest();  // a VPN request keeps 2080
+            flow.changePreference(fixed);
+            // Nothing for the API changed: no retry through 2080, and the wait for 2080 continues.
+            QVERIFY(flow.retriesSentVia.empty());
+            QVERIFY(flow.recovery.isWaitingForReachable());
+            if (isEndedByReplacement) {
+                flow.connectRequest();
+            } else {
+                flow.sessionEnded();
+            }
+            // The corrected proxy is effective: the one retry goes through it.
+            QCOMPARE(flow.retriesSentVia.size(), size_t(1));
+            QVERIFY(flow.retriesSentVia.front() == fixed);
+            // That retry fails as well: no further one (any later change).
+            flow.sessionLoginFailsUnreachable();
+            flow.changePreference(old);
+            if (!isEndedByReplacement) {
+                flow.connectRequest();
+                flow.changePreference(fixed);
+                flow.sessionEnded();
+            }
+            QCOMPARE(flow.retriesSentVia.size(), size_t(1));
+        }
+    }
+    {
+        // Without a request in progress the change is effective at once: one retry with it.
+        PinnedFlow flow(old);
+        flow.sessionLoginFailsUnreachable();
+        flow.changePreference(corrected.first());
+        QCOMPARE(flow.retriesSentVia.size(), size_t(1));
+        QVERIFY(flow.retriesSentVia.front() == corrected.first());
+    }
+    {
+        // Changed and changed back while pinned: the effective proxy never changed, nothing is used up,
+        // and the wait for the old proxy continues (it answering still releases the retry).
+        PinnedFlow flow(old);
+        flow.sessionLoginFailsUnreachable();
+        flow.connectRequest();
+        flow.changePreference(corrected.first());
+        flow.changePreference(old);
+        flow.sessionEnded();
+        QVERIFY(flow.retriesSentVia.empty());
+        QVERIFY(flow.recovery.isWaitingForReachable());
+        flow.retryBlockedSessionLogin(true);
+        QCOMPARE(flow.retriesSentVia.size(), size_t(1));
+        QVERIFY(flow.retriesSentVia.front() == old);
+    }
+    {
+        // The new settings are invalid when they become effective: blocked, kept, made once they are
+        // corrected.
+        PinnedFlow flow(old);
+        flow.sessionLoginFailsUnreachable();
+        flow.connectRequest();
+        flow.changePreference(types::ProxySettings(PROXY_OPTION_HTTP, "", 0, "", ""));
+        flow.sessionEnded();
+        QVERIFY(flow.retriesSentVia.empty());
+        flow.changePreference(corrected.first());
+        QCOMPARE(flow.retriesSentVia.size(), size_t(1));
+        QVERIFY(flow.retriesSentVia.front() == corrected.first());
+    }
+}
+
+void TestProxySettings::testPinnedRequestRetryRespectsLoginState()
+{
+    const types::ProxySettings old(PROXY_OPTION_HTTP, "127.0.0.1", 2080, "", "");
+    const types::ProxySettings fixed(PROXY_OPTION_HTTP, "127.0.0.1", 2090, "", "");
+    {
+        // Logout while pinned: nothing when the proxy becomes effective.
+        PinnedFlow flow(old);
+        flow.sessionLoginFailsUnreachable();
+        flow.connectRequest();
+        flow.changePreference(fixed);
+        flow.recovery.onLogout();
+        flow.sessionEnded();
+        QVERIFY(flow.retriesSentVia.empty());
+    }
+    {
+        // A newer login (the user signs in with credentials) replaces the kept retry.
+        PinnedFlow flow(old);
+        flow.sessionLoginFailsUnreachable();
+        flow.connectRequest();
+        flow.changePreference(fixed);
+        flow.recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
+        flow.sessionEnded();
+        QVERIFY(flow.retriesSentVia.empty());
+    }
+    {
+        // Never for a credentials login (no password, 2FA or signup replay).
+        PinnedFlow flow(old);
+        flow.sessionLoginFailsUnreachable(login_proxy::LoginKind::kCredentials);
+        flow.connectRequest();
+        flow.changePreference(fixed);
+        flow.sessionEnded();
+        QVERIFY(flow.retriesSentVia.empty());
+    }
+    {
+        // The server confirmed the session meanwhile: no retry.
+        PinnedFlow flow(old);
+        flow.sessionLoginFailsUnreachable();
+        flow.connectRequest();
+        flow.changePreference(fixed);
+        flow.isSessionConfirmed = true;
+        flow.sessionEnded();
+        QVERIFY(flow.retriesSentVia.empty());
+    }
+    {
+        // A proxy check made for the pinned proxy stays current across a pinned preference change (the
+        // revision follows the effective proxy), and is stale once the new one is effective.
+        PinnedFlow flow(old);
+        uint64_t revision = 1;
+        flow.sessionLoginFailsUnreachable();
+        flow.connectRequest();
+        const login_proxy::InitialCheckTicket started{1, 1, revision};
+        if (login_proxy::applyEffectiveProxy(flow.request, flow.recovery, fixed)) {
+            ++revision;
+        }
+        QVERIFY(login_proxy::initialCheckOutcome(started, {1, 1, revision}, login_proxy::ProxyReachability::kUnreachable) ==
+                login_proxy::InitialCheckOutcome::kReportUnreachable);
+        flow.request.onSessionEnded();
+        if (login_proxy::applyEffectiveProxy(flow.request, flow.recovery, fixed)) {
+            ++revision;
+        }
+        QVERIFY(login_proxy::initialCheckOutcome(started, {1, 1, revision}, login_proxy::ProxyReachability::kUnreachable) ==
+                login_proxy::InitialCheckOutcome::kSettingsChanged);
     }
 }

@@ -57,4 +57,6 @@ private slots:
     void testStaleProxyCheckIsIgnored();
     void testInitialCheckBoundToLoginAndProxyRevision();
     void testSettingsChangedDuringInitialCheckRetriesOnce();
+    void testPinnedRequestKeepsTheRetryForTheEffectiveProxy();
+    void testPinnedRequestRetryRespectsLoginState();
 };
