@@ -1548,6 +1548,21 @@ void TestFirewallPolicy::testCliDisconnectIgnoresLoginState()
     QVERIFY(cli_disconnect::decide(true, true) == cli_disconnect::Action::kAlreadyDisconnected);
 }
 
+void TestFirewallPolicy::testCliAlreadyDisconnectedExplainsFirewall()
+{
+    // Phase 2.1 F4: after a connection error the firewall stays on; "disconnect" must not imply
+    // that direct connectivity is back, and says how to get it (it never turns the firewall off).
+    QCOMPARE(cli_disconnect::alreadyDisconnectedMessage(false, false, false), QStringLiteral("Already disconnected"));
+    QCOMPARE(cli_disconnect::alreadyDisconnectedMessage(true, true, false), QStringLiteral("Already disconnected"));
+    const QString on = cli_disconnect::alreadyDisconnectedMessage(true, false, false);
+    QVERIFY(on.contains(QStringLiteral("firewall is still on")));
+    QVERIFY(on.contains(QStringLiteral("windscribe-cli firewall off")));
+    const QString alwaysOn = cli_disconnect::alreadyDisconnectedMessage(true, false, true);
+    QVERIFY(alwaysOn.contains(QStringLiteral("firewall is still on")));
+    QVERIFY(alwaysOn.contains(QStringLiteral("Always On")));
+    QVERIFY(!alwaysOn.contains(QStringLiteral("firewall off\"")));  // the CLI refuses that while always on
+}
+
 void TestFirewallPolicy::testHelperRestartIsRestoredOnClient()
 {
     // The engine's health check (Engine::checkHelperProtection) with the client's wanted state: a
