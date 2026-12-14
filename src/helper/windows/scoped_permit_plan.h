@@ -723,6 +723,31 @@ inline ClientPresence classifyClientPresence(bool isSnapshotRead, const std::vec
     return isUndecided ? ClientPresence::kUnknown : ClientPresence::kAbsent;
 }
 
+// Phase 2.1 F2: the OpenVPN adapter a previous helper instance created (that instance was killed, its
+// tunnel adopted by the client) keeps the routes OpenVPN could not delete through the dead instance's
+// message channel (0.0.0.0/1, 128.0.0.0/1, the tunnel network). When the client removes the adapter
+// after that tunnel ended, the new instance deletes it too, and its routes with it (only the routes
+// bound to that adapter: no route of another interface is touched). Only when that ownership is
+// verified: the adapter is Windscribe's OpenVPN adapter (by its name, as createAdapter replaces it), this
+// instance did not create one since (a newer connection would have), and no Windscribe OpenVPN process
+// runs (read completely). Otherwise it is kept, as before (the next connect replaces it).
+enum class LeftoverAdapterAction {
+    kNotLeftover,  // this instance created the adapter: the normal removal applies
+    kDelete,
+    kKeep
+};
+inline LeftoverAdapterAction leftoverOpenVpnAdapterAction(bool isCreatedByThisInstance, bool isProcessListComplete,
+                                                          bool isOpenVpnRunning)
+{
+    if (isCreatedByThisInstance) {
+        return LeftoverAdapterAction::kNotLeftover;
+    }
+    if (!isProcessListComplete || isOpenVpnRunning) {
+        return LeftoverAdapterAction::kKeep;
+    }
+    return LeftoverAdapterAction::kDelete;
+}
+
 // A process list read to its end: Process32Next stopped because the list ended (ERROR_NO_MORE_FILES),
 // not because of an error partway through it, which leaves the rest unread (taken as unknown: a
 // client may be among the processes not read).

@@ -134,9 +134,24 @@ void OpenVPNController::removeAdapter()
     // The OpenVPN process has been (or is being) torn down; release the retained handle.
     openVpnProcess_.closeHandle();
 
-    if (adapterCreated_) {
+    bool isProcessListComplete = false;
+    const bool isOpenVpnRunning =
+        !adapterCreated_ && Utils::isAnyProcessNamed(WS_PRODUCT_NAME_LOWER_W L"openvpn.exe", isProcessListComplete);
+    switch (scoped_permits::leftoverOpenVpnAdapterAction(adapterCreated_, isProcessListComplete, isOpenVpnRunning)) {
+    case scoped_permits::LeftoverAdapterAction::kNotLeftover:
         adapterCreated_ = false;
         deleteAdapter();
+        break;
+    case scoped_permits::LeftoverAdapterAction::kDelete:
+        // Phase 2.1 F2: left by a previous instance (its tunnel was adopted and has ended): deleted with
+        // the routes OpenVPN could not remove through that instance's message channel.
+        spdlog::info("removeAdapter: deleting the OpenVPN adapter a previous helper instance created, with its routes");
+        deleteAdapter(true);
+        break;
+    case scoped_permits::LeftoverAdapterAction::kKeep:
+        spdlog::warn("removeAdapter: an adapter from a previous helper instance is kept: an OpenVPN process runs, or the "
+                     "process list could not be read");
+        break;
     }
 }
 
