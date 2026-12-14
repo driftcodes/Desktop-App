@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14): the Phase 2.1 VPS test is done (report: `udp-socks-test/PHASE2.1-RESULTS.md`,
+**Latest (2026-12-14, later): the review of `a6ffaec0` is answered** (section 11.6, "Corrections
+after the review of a6ffaec0"): F5, F6 (two findings), F3 (two), F4 corrected; F2's adapter deletion
+reverted and F2 deferred (no safe ownership proof yet); the Linux runner's connector link fixed and the
+F1 connection-manager tests added. Pushed, not built. **Next: the reviewer's review of these
+commits.** No GitHub build, no live VPS test, no PR, merge or Phase 3 until the user says so.
+
+**Earlier (2026-12-14): the Phase 2.1 VPS test is done (report: `udp-socks-test/PHASE2.1-RESULTS.md`,
 outside the repo) and the fixes the reviewer decided after it are committed and pushed, not built.**
 F6 (diagnostic DNS bypassing the proxy), F4, F5, F3 (plus the unreachable-proxy label), F1 and F2,
 one commit each; O6 and O7 investigated, D1 accepted. Details, test results, limits and the proposed
@@ -1054,6 +1060,11 @@ Roughly in order, each review's findings were verified and fixed with tests:
 22. Phase 2.1 VPS test of run #31 (2026-12-13) and the reviewer's decisions on it (2026-12-14): F6,
     F4, F5 (option B only), F3 with the unreachable-proxy label, F1 and F2 fixed; O6 investigated (not
     a defect), O7 analysed (kept, upstream), D1 accepted. Section 11.6.
+23. Review of `a6ffaec0` (the reviewer ran 495 Qt checks and the Linux suites; F1 accepted for Windows
+    verification): F6 queued DNS workers and deferred cancellation, F6 stale custom-remote exception,
+    F5 requested mode lost by reference, F3 retry identity lost offline, F3 stale proxy poll, F2
+    ownership not proven (reverted, deferred), F4 protection claim, Linux runner link. Section 11.6,
+    "Corrections after the review of a6ffaec0".
 
 ---
 
@@ -1341,7 +1352,7 @@ out in these commits on `claude/adoring-fermi-qyxwb9` (after `2a775bd9`):
 | `a7fcd180` | F5 (option B) | Turning an Always On mode on asks first (loss of remote access) |
 | `472f5392` | F3 + unreachable proxy | Saved-session retry once; a confirmed unreachable proxy is reported as such |
 | `5d82c160` | F1 | The session is held through a helper restart and resumed once |
-| `9e923d77` | F2 | The adapter (and its routes) a killed helper left is deleted only when verified |
+| `9e923d77` | F2 | (reverted in `0216b16b`, F2 deferred: see below) |
 
 **F6, `5278e70f`.** `ConnectivityDiagnostic` (on `kNoApiConnectivity`, from both the login-failed
 and the auth-token paths) resolved Windscribe hosts with wsnet's resolver and `getaddrinfo` and
@@ -1449,7 +1460,7 @@ test in `firewallpolicy`).
 - Tests: decision helpers in `protection_report.h`, with both orders tested in `scopedpermits`.
 - Not tested locally: the connection manager change itself (its Qt suite is Linux-only; see "Limits").
 
-**F2, `9e923d77`.**
+**F2, `9e923d77` (reverted by `0216b16b`; deferred, see "Corrections after the review of a6ffaec0").**
 - Cause: after the helper is killed, the client adopts the running tunnel. When that tunnel is
   disconnected, OpenVPN cannot delete its routes (its message channel goes to the dead instance),
   and the new instance did not remove the adapter because it had not created it. 0.0.0.0/1,
@@ -1517,8 +1528,8 @@ Other checks:
   should confirm them: the connection-manager, OpenVPN-connector and attempt-strategy Qt suites (their
   harness is Linux-only), and the new `connectivitydiagnostic` entry in `run_all.sh` (it ran on Windows
   through the local runner).
-- The F1 connection-manager change is covered by the decision-helper tests and the compile check only.
-  A `connectionmanager.test.cpp` case for both orders is a recommended addition.
+- The F1 connection-manager change was covered by the decision-helper tests and the compile check
+  only (the reviewer's Linux run then passed 16 connection-manager tests; seven are now permanent).
 - F3's proxy check is skipped for a proxy given by host name (no direct lookup), which keeps the
   previous label.
 - **Local build incident (2026-12-14):** a `cmake -DBUILD_TESTS=ON .` in `build/` made vcpkg remove the
@@ -1537,8 +1548,120 @@ Other checks:
 - R1a and R1b (restart while connected), R3 (two restarts), R6a and R6b (during connect and switch):
   expect "reconnecting", then connected after the restore, and no unexplained packet.
 - G5, then CLI disconnect (F4): expect the new message, the firewall still on.
-- R2 and R2b (kill, adopt, disconnect; F2): expect no 0.0.0.0/1 or 128.0.0.0/1 route left.
-- AO switch in the GUI (F5): expect the dialog; Cancel keeps the previous mode.
+- R2 and R2b (kill, adopt, disconnect; F2): F2 is deferred, so the routes still stay until the next
+  OpenVPN connect replaces the adapter (record, do not expect a fix).
+- AO switch in the GUI (F5): expect the dialog; "Turn On" applies Always On (or Always On+), Cancel
+  and closing the dialog keep the previous mode.
+
+**Corrections after the review of a6ffaec0 (2026-12-14).** Every finding was checked against the code
+and confirmed; no disagreement. One commit each:
+
+| Commit | Finding | Change |
+|---|---|---|
+| `97b1346f` | 3, F5 | The requested mode is copied before the control is reset |
+| `5846a2ec` | 1, F6 | Probes are cancelled synchronously; queued DNS workers never start after it |
+| `c745954d` | 2, F6 | The advanced-parameters remote's firewall exception is reconciled |
+| `d22f7933` | 4 and 5, F3 | Retry identity survives offline deferral; proxy checks bound to their wait |
+| `064aaa3b` | 7, F4 | "disconnect" claims only what "status" claims |
+| `0216b16b` | 6, F2 | The leftover-adapter deletion is reverted; F2 deferred |
+| `a6489cd6` | 8 | Linux runner: connector suite links; F1 connection-manager tests added |
+
+- **F5 (3).** `FirewallGroup` emits its own `settings_` by reference, and showing the saved mode
+  again overwrote it before the dialog's callback copied it, so "Turn On" applied the old mode.
+  - Fix: `always_on_confirmation::onUserChange` (`client-common/types/alwaysonconfirmation.h`) takes
+    the requested settings by value first, then resets the control. The handler uses it.
+  - Test: a real Qt signal emitting a member by reference, for Automatic/Manual to Always On and
+    Always On+, with accept, cancel and dismissal, plus the Always On+ text and caution. The
+    by-reference parameter fails it.
+- **F6 (1).** A system-DNS worker thread called `getaddrinfo` without checking for cancellation. wsnet
+  work was cancelled only at the deferred deletion.
+  - The worker now decides under the channel lock, right before the resolver, whether the run is
+    still live. `DnsProbes::cancel()` clears it under the same lock and counts the lookups already
+    running.
+  - `ConnectivityDiagnostic::finish()` calls `DnsProbes::cancel()` and `HttpProbes::cancel()`
+    synchronously, then `deleteLater()`.
+  - Results already queued are dropped. A `getaddrinfo` already running cannot be stopped. It is
+    not waited for (the engine never blocks), and its count is recorded and logged as
+    `systemDnsAlreadyRunningAtCancel`.
+  - Seam: `diagnostic_probe_backend::systemDnsWorkerStarting()`, a no-op in production.
+  - Tests:
+    - workers held before the resolver, then proxy, deletion and release: no call (10 rounds);
+    - workers already in the resolver: counted as 2, nothing after them;
+    - wsnet DNS and HTTP cancelled before any event is processed.
+- **F6 (2).** `addCustomRemoteIpToFirewallIfNeed` never cleared an obsolete exception.
+  - `firewall_policy::customRemoteException` decides what the exception should be.
+    `Engine::reconcileCustomRemoteException` applies it, an empty one included, and refreshes the
+    firewall when it changed.
+  - It runs at connect (the only lookup, never with a proxy), on proxy changes and on
+    advanced-parameter changes (no lookup).
+  - A literal-IP remote is kept as before.
+  - Test: with the real `FirewallExceptions`, through direct mode, HTTP, SOCKS5, proxy off, remote
+    removed or changed, a failed lookup and a literal IP.
+- **F3 (4).** The retry's identity now lives in `SessionLoginRecovery`.
+  - `takeRetry` leaves it outstanding, and the next session login that is actually sent is the retry.
+  - A user login started first replaces it; a logout cancels it.
+  - The engine flag `isNextLoginRetry_` is removed.
+- **F3 (5).** Each proxy check carries a `ProxyCheckTicket`:
+  - the login generation;
+  - `SessionLoginRecovery::epoch()`, which moves on every change of the retry's state;
+  - the request proxy's option, address and port.
+
+  A poll's result is used only while the ticket still matches. If the settings change during the
+  initial 3 s check, the old proxy is not polled; the retry is tried once with the new settings.
+  - F3 tests: the offline sequence, with network return, VPN connect and VPN disconnect as
+    triggers, then another failure; logout and a newer login while deferred; stale results across
+    logout plus a newer session, a newer wait, a settings change, another proxy, another generation
+    and a taken retry; each epoch move on its own.
+  - Equivalent mutation: the `isWaitingForReachable` guard in `isPollResultCurrent` is a second
+    layer, because a wait never ends without the epoch moving.
+- **F4 (7).** `cli_disconnect::alreadyDisconnectedMessage` takes the status command's Protection text
+  (`protectionStateString` of the same `helperProtectionState_`) and both pending flags.
+  - While protection is not confirmed it claims nothing about the firewall and points to `status`.
+  - Off or on requested but not confirmed: it says so.
+  - Nothing is released.
+- **F2 (6), deferred.** `9e923d77` could delete an adapter with no proof that this helper adopted a
+  previous tunnel, and `release()` at a normal service stop reaches the same code. The helper keeps no
+  adoption record and no stable adapter identity, so the deletion is reverted: only an adapter this
+  instance created is removed, and `createAdapter` replaces a leftover at the next OpenVPN connect.
+  Design for later:
+  - When the client adopts a tunnel after a restore, it sends the helper an adoption record: the
+    adapter's GUID or LUID and interface index, read by the client from the adapter it verified
+    (`shouldReplayAsDisconnected`).
+  - The helper stores the record in memory (a new instance starts with none).
+  - `removeAdapter` from the client's disconnect deletes only when all of these hold:
+    - there is a record;
+    - this instance created no adapter;
+    - the adapter named "Windscribe OpenVPN" still has the recorded GUID/LUID, checked right before
+      the deletion;
+    - no Windscribe OpenVPN process runs (process list read completely).
+  - `release()` at service stop never uses the record.
+  - Tests needed: no adoption, changed identity, a newer session, an incomplete process list, a valid
+    adoption.
+  - Needs a helper command (protocol change) and a Windows test, so it waits for the user's go-ahead.
+- **Runner (8).** `run_all.sh` step 7 now builds `firewallcontroller.cpp`, with its moc header and a
+  `StaticIpPortsVector::getAsStringWithDelimiters` stand-in in `ovc_stubs.cpp`.
+  - Seven F1 tests are added to `connectionmanager.test.cpp`:
+    - connected and connecting are held, then resumed once;
+    - an ordinary loss reconnects at once;
+    - a disconnect and a new request cancel the hold;
+    - in the other order, a gate refusal is held and resumed;
+    - a gate refusal without a restart still fails closed.
+  - Checked here: `/Zs` with the engine's flags and moc. **Not run here**: no Linux, WSL or Docker on
+    this machine, and the suite needs `Helper_win` stubs to build on Windows.
+  - `run_all.sh` (steps 5 and 7) has not run since this change; the reviewer's harness or CI should
+    run it.
+
+Local results after these corrections (MSVC, static Qt):
+- scopedpermits, openvpnproxyargs, proxyowner, shutdownawarewait: pass.
+- firewallpolicy 50/50, firewallcontrollerwin 6/6.
+- proxysettings 41/41, CLI build 48/48.
+- connectivitydiagnostic 27/27.
+- Every new rule was mutation-checked; the misses are the equivalent ones named above, plus the
+  empty-host check in `customRemoteException` (an empty host is neither an IP nor a domain).
+- `/Zs` clean: `engine.cpp`, the diagnostic sources (`diagnosticprobebackend.cpp` with
+  `dnsprobes.cpp`'s flags, since it is not in the stale compile database), `connectionwindowitem.cpp`,
+  `backendcommander.cpp`, `connectionmanager.cpp` and its test, `openvpncontroller.cpp`, `utils.cpp`.
+- moc clean: `engine.h`, `firewallpolicy.test.h`, `connectionmanager.test.h`.
 
 ### 11.3 VM results, run #28 build (2026-12-12)
 
@@ -1599,7 +1722,8 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ## 13. First steps for the new session
 
 **Current (2026-12-14, supersedes the paragraphs below where they differ):** read section 4's first
-"Latest" paragraph and section 11.6. The Phase 2.1 fixes are pushed, not built. Wait for the
+"Latest" paragraph and section 11.6 (including "Corrections after the review of a6ffaec0"). The Phase
+2.1 fixes and their corrections are pushed, not built; F2 is deferred. Wait for the
 reviewer and the user. Never run cmake or ninja in the local `build/` (section 11.6, "Local build
 incident").
 
