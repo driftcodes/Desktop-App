@@ -44,7 +44,7 @@ openvpn_launch::Result launch(LaunchOutcome &outcome, const std::string &kill, c
                               int *launchesSent = nullptr)
 {
     return openvpn_launch::run(
-        outcome,
+        outcome, []() { return false; },
         [&]() {
             if (killsSent) ++*killsSent;
             return kill;
@@ -211,6 +211,7 @@ struct SimHelper
     // Review of d0b6d0ab, finding 1: the launch fails after the process was created (message channel or
     // management port) and the helper's end of it is confirmed (PID 0 reported) or not (its PID).
     enum class PostSpawn { kNone, kFailEnded, kFailNotEnded } postSpawn = PostSpawn::kNone;
+    bool postSpawnDetail = true;  // kFailEnded: an early exit with a fatal line
 
     std::string kill()
     {
@@ -226,7 +227,7 @@ struct SimHelper
         if (running > maxRunning) maxRunning = running;
         if (postSpawn == PostSpawn::kFailEnded) {
             --running;
-            return launchReply(false, 0, 0, "Options error: x");
+            return launchReply(false, 0, 0, postSpawnDetail ? "Options error: x" : "");
         }
         if (postSpawn == PostSpawn::kFailNotEnded) {
             return launchReply(false, 0, 1000 + running);
@@ -240,7 +241,7 @@ struct SimHelper
 
 openvpn_launch::Result simLaunch(LaunchOutcome &o, SimHelper &h)
 {
-    return openvpn_launch::run(o, [&]() { return h.kill(); }, [&]() { return h.launchOne(); });
+    return openvpn_launch::run(o, []() { return false; }, [&]() { return h.kill(); }, [&]() { return h.launchOne(); });
 }
 
 void testNoSecondProcess()
@@ -322,6 +323,97 @@ void testPostSpawnFailureNoSecondProcess()
                 g_failures == before ? "ok  " : "FAIL");
 }
 
+// Review of d0b6d0ab, finding 2: the connector's loop (protection_report::runLaunchAttempts, which
+// OpenVPNConnection::funcRunOpenVPN runs) with the sequence above. A stop prevents every further launch.
+struct LoopSim
+{
+    SimHelper h;
+    LaunchOutcome o;
+    bool isStopping = false;
+    int launchesSent = 0;
+    std::function<void()> duringKill;
+    std::function<void()> duringWait;
+
+    LaunchEnd loop()
+    {
+        return runLaunchAttempts(
+            [&]() { return isStopping; },
+            [&]() {
+                const auto r = openvpn_launch::run(
+                    o, [&]() { return isStopping; },
+                    [&]() {
+                        std::string reply = h.kill();
+                        if (duringKill) duringKill();
+                        return reply;
+                    },
+                    [&]() {
+                        ++launchesSent;
+                        return h.launchOne();
+                    });
+                LaunchTry attempt;
+                attempt.isStarted = r.isStarted();
+                attempt.isAnswered = r.isAnswered();
+                attempt.hasFatalDetail = !r.detail.empty();
+                return attempt;
+            },
+            [&]() {
+                if (duringWait) duringWait();
+            },
+            2);
+    }
+};
+
+void testStopPreventsLaunch()
+{
+    const int before = g_failures;
+    {
+        // A stop before the loop: nothing is sent.
+        LoopSim s;
+        s.isStopping = true;
+        VERIFY(s.loop() == LaunchEnd::kStopping);
+        VERIFY(s.launchesSent == 0 && s.h.running == 0);
+    }
+    {
+        // A stop during the cleanup of an earlier unknown launch: the kill is done, no launch follows.
+        LoopSim s;
+        s.h.isLaunchReplyLost = true;
+        simLaunch(s.o, s.h);  // the earlier launch's outcome is unknown; its process runs
+        s.h.isLaunchReplyLost = false;
+        s.duringKill = [&]() { s.isStopping = true; };
+        VERIFY(s.loop() == LaunchEnd::kStopping);
+        VERIFY(s.launchesSent == 0);
+        VERIFY(s.h.running == 0);           // the old one was ended
+        VERIFY(!s.o.needsKillBeforeLaunch());  // and that is recorded
+    }
+    {
+        // A stop during the retry delay after a failed launch: no second launch.
+        LoopSim s;
+        s.h.postSpawn = SimHelper::PostSpawn::kFailEnded;
+        // An ended failure without a fatal line: retried (a fatal line would end at once).
+        s.h.postSpawnDetail = false;
+        s.duringWait = [&]() { s.isStopping = true; };
+        VERIFY(s.loop() == LaunchEnd::kStopping);
+        VERIFY(s.launchesSent == 1);
+    }
+    {
+        // Without a stop the same loop retries twice, then gives up (the bounded retries unchanged).
+        LoopSim s;
+        s.h.postSpawn = SimHelper::PostSpawn::kFailEnded;
+        s.h.postSpawnDetail = false;
+        VERIFY(s.loop() == LaunchEnd::kGiveUp);
+        VERIFY(s.launchesSent == 3);
+    }
+    {
+        // A launch already sent and started keeps its outcome (the connector's teardown owns it).
+        LoopSim s;
+        s.duringWait = [&]() { s.isStopping = true; };
+        VERIFY(s.loop() == LaunchEnd::kStarted);
+        VERIFY(s.launchesSent == 1 && s.h.running == 1);
+    }
+    std::printf("%s a stop before the loop, during the cleanup or during the retry delay launches nothing\n",
+                g_failures == before ? "ok  " : "FAIL");
+}
+
 // The connector's loop (OpenVPNConnection::funcRunOpenVPN): a cleanup the healthy helper answers and does
 // not confirm is an answered failure: retried twice, then an error; never held as the helper's recovery.
 void testFailedCleanupIsBounded()
@@ -375,6 +467,7 @@ int main()
     testNoSecondProcess();
     testPostSpawnFailureNoSecondProcess();
     testFailedCleanupIsBounded();
+    testStopPreventsLaunch();
     testAdapterReplies();
     if (g_failures) {
         std::printf("%d check(s) failed.\n", g_failures);

@@ -823,6 +823,45 @@ inline KillReply classifyKillReply(bool isAnswered, bool isComplete, bool isSucc
     }
     return isComplete && isSuccess ? KillReply::kDone : KillReply::kNotDone;
 }
+// Review of d0b6d0ab, finding 2: OpenVPNConnection::funcRunOpenVPN's launch attempts. A stop requested
+// at any point prevents another launch: it is checked before the first, after a failed one, and after the
+// retry delay (waitRetry returns early on a stop); the launch itself checks again between its cleanup and
+// the launch command (openvpn_launch::run). A launch already sent keeps its outcome: started, it belongs
+// to the connector's teardown as before. The retries are bounded as before (maxRetries).
+struct LaunchTry
+{
+    bool isStarted = false;
+    bool isAnswered = true;
+    bool hasFatalDetail = false;
+};
+enum class LaunchEnd { kStarted, kStopping, kHelperRecovering, kRejectedConfig, kGiveUp };
+template <typename IsStopping, typename TryLaunch, typename WaitRetry>
+LaunchEnd runLaunchAttempts(IsStopping &&isStopping, TryLaunch &&tryLaunch, WaitRetry &&waitRetry, int maxRetries)
+{
+    for (int retries = 0;; ++retries) {
+        if (isStopping()) {
+            return LaunchEnd::kStopping;
+        }
+        const LaunchTry attempt = tryLaunch();
+        if (attempt.isStarted) {
+            return LaunchEnd::kStarted;
+        }
+        switch (classifyLaunchFailure(isStopping(), attempt.isAnswered, attempt.hasFatalDetail, retries, maxRetries)) {
+        case LaunchFailure::kStopping:
+            return LaunchEnd::kStopping;
+        case LaunchFailure::kHelperRecovering:
+            return LaunchEnd::kHelperRecovering;
+        case LaunchFailure::kRejectedConfig:
+            return LaunchEnd::kRejectedConfig;
+        case LaunchFailure::kGiveUp:
+            return LaunchEnd::kGiveUp;
+        case LaunchFailure::kRetry:
+            break;
+        }
+        waitRetry();
+    }
+}
+
 // A launch whose outcome is not known (no answer, or a reply that could not be read) may have started
 // OpenVPN, in a helper instance that then went away (a crash leaves it running; a graceful stop ends it)
 // or in this one. That process is ended before the next launch, so no second OpenVPN runs next to it.

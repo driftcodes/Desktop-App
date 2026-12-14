@@ -515,8 +515,9 @@ bool OpenVPNConnection::runOpenVPN()
     // PID so we can verify the management peer once connected.
     unsigned int port = 0;
     unsigned long pid = 0;
+    // Review of d0b6d0ab, finding 2: a stop seen after the helper's cleanup sends no launch.
     const bool ok = helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, socksAuth, port, pid,
-                                            connectErrorDetail_, isLaunchAnswered_);
+                                            connectErrorDetail_, isLaunchAnswered_, [this]() { return bStopThread_.load(); });
     if (ok) {
         stateVariables_.openVpnPort = port;
         stateVariables_.openVpnPid = pid;
@@ -601,47 +602,56 @@ void OpenVPNConnection::funcRunOpenVPN()
 {
     stateVariables_.elapsedTimer.start();
 
-    int retries = 0;
-
     // run openvpn process. On Windows this also populates stateVariables_.openVpnPort/openVpnPid
     // (OpenVPN picks its own management port and the helper reports it back).
-    isLaunchAnswered_ = true;
-    while(!runOpenVPN()) {
-        qCDebug(LOG_CONNECTION) << "Can't run OpenVPN";
-
-        // The helper sets the detail only when OpenVPN exited before binding its management
-        // socket and the log has a fatal line (rejected directive, Options error). The same
-        // config fails the same way, so skip the remaining attempts. An empty detail is a
-        // launch failure that may be transient, and keeps the retries below.
-        // Run #32, N2: a launch the helper did not answer (its pipe lost, or a restarted helper
-        // refusing it before this client's restore) is not retried here: the connector ends as a
-        // tunnel loss, which the connection manager holds while the helper restarts and resumes
-        // once after the confirmed restore (R3, R6a at 0.2 s).
-        switch (protection_report::classifyLaunchFailure(bStopThread_, isLaunchAnswered_, !connectErrorDetail_.isEmpty(),
-                                                         retries, 2)) {
-        case protection_report::LaunchFailure::kStopping:
-            setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
-            return;
-        case protection_report::LaunchFailure::kHelperRecovering:
-            qCWarning(LOG_CONNECTION) << "The OpenVPN launch got no answer from the helper (restarting or not restored yet); "
-                                         "ending this attempt as a tunnel loss";
-            isEndedByHelperRecovery_ = true;  // read with the disconnected event (review of 2a44341b, finding 2)
-            setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
-            return;
-        case protection_report::LaunchFailure::kRejectedConfig:
-            qCCritical(LOG_CONNECTION) << "OpenVPN failed to start due to a rejected directive or options error";
-            setCurrentStateAndEmitError(STATUS_DISCONNECTED, launchFailureError());
-            return;
-        case protection_report::LaunchFailure::kGiveUp:
-            qCCritical(LOG_CONNECTION) << "Can't run openvpn process";
-            setCurrentStateAndEmitError(STATUS_DISCONNECTED, launchFailureError());
-            return;
-        case protection_report::LaunchFailure::kRetry:
-            break;
-        }
-        retries++;
-
-        msleep(1000);
+    // The helper sets the detail only when OpenVPN exited before binding its management socket and the
+    // log has a fatal line (rejected directive, Options error). The same config fails the same way, so
+    // the remaining attempts are skipped. An empty detail is a launch failure that may be transient, and
+    // keeps two retries, 1 s apart.
+    // Run #32, N2: a launch the helper did not answer is not retried here: the connector ends as a tunnel
+    // loss, which the connection manager holds while the helper restarts and resumes once after the
+    // confirmed restore (R3, R6a at 0.2 s).
+    // Review of d0b6d0ab, finding 2: a stop is checked before every launch, including after the retry
+    // delay, which a stop cuts short (protection_report::runLaunchAttempts).
+    const auto end = protection_report::runLaunchAttempts(
+        [this]() { return bStopThread_.load(); },
+        [this]() {
+            isLaunchAnswered_ = true;
+            protection_report::LaunchTry attempt;
+            attempt.isStarted = runOpenVPN();
+            if (!attempt.isStarted) {
+                qCDebug(LOG_CONNECTION) << "Can't run OpenVPN";
+            }
+            attempt.isAnswered = isLaunchAnswered_;
+            attempt.hasFatalDetail = !connectErrorDetail_.isEmpty();
+            return attempt;
+        },
+        [this]() {
+            for (int waited = 0; waited < 1000 && !bStopThread_; waited += 50) {
+                msleep(50);
+            }
+        },
+        2);
+    switch (end) {
+    case protection_report::LaunchEnd::kStarted:
+        break;
+    case protection_report::LaunchEnd::kStopping:
+        setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
+        return;
+    case protection_report::LaunchEnd::kHelperRecovering:
+        qCWarning(LOG_CONNECTION) << "The OpenVPN launch got no answer from the helper (restarting or not restored yet); "
+                                     "ending this attempt as a tunnel loss";
+        isEndedByHelperRecovery_ = true;  // read with the disconnected event (review of 2a44341b, finding 2)
+        setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
+        return;
+    case protection_report::LaunchEnd::kRejectedConfig:
+        qCCritical(LOG_CONNECTION) << "OpenVPN failed to start due to a rejected directive or options error";
+        setCurrentStateAndEmitError(STATUS_DISCONNECTED, launchFailureError());
+        return;
+    case protection_report::LaunchEnd::kGiveUp:
+        qCCritical(LOG_CONNECTION) << "Can't run openvpn process";
+        setCurrentStateAndEmitError(STATUS_DISCONNECTED, launchFailureError());
+        return;
     }
 
 #ifdef Q_OS_WIN

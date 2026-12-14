@@ -4,6 +4,7 @@
 #include <ws2def.h>
 
 #include <map>
+#include <functional>
 #include <mutex>
 
 #include "helper_base.h"
@@ -50,7 +51,8 @@ public:
     // of 2a44341b, finding 1). Cleanup, launch and recording the outcome run under one lock.
     bool executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
                         const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
-                        unsigned long &outPid, QString &outDetail, bool &outIsAnswered);
+                        unsigned long &outPid, QString &outDetail, bool &outIsAnswered,
+                        const std::function<bool()> &isCancelled);
 
     bool executeTaskKill(CmdKillTarget target);
 

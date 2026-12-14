@@ -43,6 +43,8 @@ struct Result
     bool isKillNeeded = false;
     protection_report::KillReply kill = protection_report::KillReply::kNoAnswer;
     bool isLaunchSent = false;
+    // Review of d0b6d0ab, finding 2: a stop was seen before the launch command; none was sent.
+    bool isCancelled = false;
     protection_report::LaunchReply launch = protection_report::LaunchReply::kNoAnswer;
     unsigned int port = 0;
     unsigned long pid = 0;
@@ -53,17 +55,26 @@ struct Result
     // false: the helper gave no answer to the step that stopped the sequence (its recovery).
     bool isAnswered() const
     {
+        if (isCancelled) {
+            return true;  // not the helper's recovery: the connector is stopping
+        }
         return isLaunchSent ? launch != protection_report::LaunchReply::kNoAnswer
                             : kill != protection_report::KillReply::kNoAnswer;
     }
 };
 
 // sendKill() and sendLaunch() return the helper's raw reply (empty: no answer). The kill reply's output
-// field is the helper's std::wstring (ExecuteCmdResult::output); it is read, not used.
-template <typename SendKill, typename SendLaunch>
-Result run(protection_report::LaunchOutcome &outcome, SendKill &&sendKill, SendLaunch &&sendLaunch)
+// field is the helper's std::wstring (ExecuteCmdResult::output); it is read, not used. isCancelled() is the
+// connector's stop (review of d0b6d0ab, finding 2): checked before anything is sent and again after the
+// (blocking) cleanup, so a stop during either sends no launch.
+template <typename IsCancelled, typename SendKill, typename SendLaunch>
+Result run(protection_report::LaunchOutcome &outcome, IsCancelled &&isCancelled, SendKill &&sendKill, SendLaunch &&sendLaunch)
 {
     Result r;
+    if (isCancelled()) {
+        r.isCancelled = true;
+        return r;
+    }
     if (outcome.needsKillBeforeLaunch()) {
         r.isKillNeeded = true;
         unsigned char killedByte = 0;
@@ -76,6 +87,10 @@ Result run(protection_report::LaunchOutcome &outcome, SendKill &&sendKill, SendL
                                                       read == helper_answer::Read::kComplete && isFlagValid, isKilled);
         outcome.onKillReply(r.kill);
         if (outcome.needsKillBeforeLaunch()) {
+            return r;
+        }
+        if (isCancelled()) {
+            r.isCancelled = true;  // the cleanup is done and recorded; no launch after a stop
             return r;
         }
     }

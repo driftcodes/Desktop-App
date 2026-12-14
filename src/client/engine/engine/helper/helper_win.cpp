@@ -176,7 +176,8 @@ bool Helper_win::executeTaskKill(CmdKillTarget target)
 
 bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
                                 const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
-                                unsigned long &outPid, QString &outDetail, bool &outIsAnswered)
+                                unsigned long &outPid, QString &outDetail, bool &outIsAnswered,
+                                const std::function<bool()> &isCancelled)
 {
     using protection_report::KillReply;
     using protection_report::LaunchReply;
@@ -186,7 +187,8 @@ bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy,
     // this one's.
     std::lock_guard<std::mutex> locker(launchOutcomeMutex_);
     const openvpn_launch::Result r = openvpn_launch::run(
-        launchOutcome_, [this]() { return sendCommand(HelperCommand::executeTaskKill, (int)kTargetOpenVpn); },
+        launchOutcome_, [&]() { return isCancelled && isCancelled(); },
+        [this]() { return sendCommand(HelperCommand::executeTaskKill, (int)kTargetOpenVpn); },
         [&]() {
             return sendCommand(HelperCommand::executeOpenVPN, config.toStdWString(), httpProxy.toStdWString(), httpPort,
                                socksProxy.toStdWString(), socksPort, socksAuth);
@@ -194,6 +196,10 @@ bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy,
     // The helper answers every command; an empty reply is a lost pipe or a refusal before the restore
     // (HelperBackend_win::sendCmdLocked): the helper's recovery.
     outIsAnswered = r.isAnswered();
+    if (r.isCancelled) {
+        qCInfo(LOG_BASIC) << "The connection is stopping; no OpenVPN is launched";
+        return false;
+    }
     if (r.isKillNeeded) {
         if (r.kill == KillReply::kDone) {
             qCInfo(LOG_BASIC) << "An earlier OpenVPN launch's outcome was unknown; the helper confirmed ending any OpenVPN it left";
