@@ -413,7 +413,12 @@ desktop session. In this fork:
   `windscribe-cli firewall on` / `off` do not wait for the result; check `windscribe-cli status`.
 
 The protection part was checked on a Windows Server VPS (Phase 2.1 test). The automatic reconnect
-above was added after that test and has not been checked on Windows yet.
+was checked on the same VPS with build #33: a service restart while connected, one or two restarts
+while connecting (including during the OpenVPN launch), and a disconnect while the reconnect waits.
+It was checked with a built-in Windscribe location and with an imported TCP profile, through HTTP and
+SOCKS5. Each time the app reconnected to the same location through the same proxy, the firewall kept
+blocking direct traffic until then, and only one OpenVPN process was left; after a disconnect it
+stayed disconnected.
 
 ## Checking for DNS leaks (Windows)
 

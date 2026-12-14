@@ -100,7 +100,14 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, evening): build #33 (`92007504`, dev-mode) succeeded, and the VPS retest of
+**Latest (2026-12-14, late evening): two more VPS rounds on build #33 passed** (sections 11.14 and
+11.15): the remaining N1 paths (R11 recovery, proxy changed while connected, proxy changed during the
+login's proxy check) all log in after one retry, so N1 is closed; and imported OpenVPN profiles
+(TorGuard TCP, mixed, UDP) pass ten regression tests through HTTP and SOCKS5, including helper
+restarts. Build #33 is fit for everyday imported OpenVPN TCP use. No new regression. **Next: Phase 3,
+on the user's word.** No PR or merge.
+
+**Earlier (2026-12-14, evening): build #33 (`92007504`, dev-mode) succeeded, and the VPS retest of
 N1, N2 and N3 passed** (section 11.13): the saved-session retry logs in, a helper restart in the
 OpenVPN launch or adapter-creation window is held and resumed, and rapid CLI firewall commands end in
 the requested state with honest messages. **Next: Phase 3, on the user's word.** No PR or merge.
@@ -2247,6 +2254,62 @@ next round:
 State after the retest: SOCKS5 127.0.0.1:2080, logged in, disconnected, firewall Off (Auto), Throne
 ws-tls running; the selected location is Toronto (it was torguard-udp before the CLI connects).
 
+### 11.14 Remaining N1 tests on run #33: R11, items 4 and 5 (2026-12-14)
+
+Report: `udp-socks-test/RUN33-REMAINING-TESTS.md` (local, not committed); logs and scripts in
+`udp-socks-test/run33-remaining/`.
+
+| Test | Result | Run #32 |
+|---|---|---|
+| R11: `proxy.invalid` written with `swc.py`, fixed in the GUI | Pass: blocked with the warning, then one retry with `resetFailover`, "Logged in"; no DNS for Windscribe names, nothing direct | recovery failed (N1) |
+| Item 4 A: HTTP 2081 -> 2080 while connected | Pass: no retry while connected; one at disconnect; logged in | fail (N1) |
+| Item 4 B: credentials only (temporary `tmpuser1`) while connected | Pass (4th attempt): one retry at disconnect, the new credentials sent | no login |
+| Item 4 C: HTTP 2081 -> SOCKS5 2080 while connected | Pass | fail (N1) |
+| Item 5: change during the login's ~3 s proxy check, at 1.66, 2.21 and 2.75 s | Pass all three: "The proxy settings changed during the proxy check; the new settings are tried", one retry, logged in | login failed (N1) |
+
+Method notes for any later round:
+- Item 4 uses `relay.py` on 127.0.0.1:2081 at the GUI connect click. The reachability poll ticks every
+  5 s from the "proxy does not answer" failure and keeps retrying a closed loopback port for up to
+  ~3 s, so the relay must open 3.1-3.2 s after a tick and close within 1.7 s, or the poll uses up the
+  retry (three such collisions were recorded as inconclusive).
+- Item 5 cannot be tested earlier than ~1.6 s into the check through the GUI: the check starts ~0.5 s
+  after the window appears and opening Proxy Settings takes ~1.4 s. Clicks before the window settles
+  hit the location list (one stray connect to torguard-mixed); after a restart the window can stay
+  hidden, so a script must restore and focus it and abort if it is not in front (`item5.ps1`). Type
+  the port just before Enter; a value typed 1.2 s earlier was once not committed.
+- Each fallback connect asks "Set TCP as preferred protocol?"; answer Cancel to keep the mode Auto.
+
+### 11.15 Imported OpenVPN regression on run #33 (2026-12-14)
+
+Report: `udp-socks-test/RUN33-IMPORTED-OPENVPN-RESULTS.md` (local); evidence in
+`udp-socks-test/run33-imported/`. TorGuard imports: torguard-tcp (`remote 67.200.108.113 995`),
+torguard-mixed (`us-nj.torguard.com 1195` udp and tcp), torguard-udp.
+
+| # | Test | Result |
+|---|---|---|
+| 1-2 | torguard-tcp via HTTP, then SOCKS5 | Pass: `Send to HTTP proxy: 'CONNECT 67.200.108.113:995'` / SOCKS5 handshake; exit 67.200.108.107; OpenVPN talks only to 127.0.0.1:2080 |
+| 3 | Helper restart while connected | Pass: held, restored, reconnected to torguard-tcp via 2080 in 10.5 s; direct TCP blocked meanwhile; one OpenVPN |
+| 4 | Restart 0.4 s into a connect | Pass: adapter creation interrupted, held, resumed, connected |
+| 5 | Two restarts 2.2 s apart | Pass: "Can't run OpenVPN" (launch window), held, reconnected, one OpenVPN |
+| 6 | Disconnect during the recovery hold | Pass: no launch after it, no OpenVPN, firewall Off after the restore |
+| 7 | torguard-mixed via SOCKS5 and HTTP | Pass: TCP remote used, no UDP attempt; the hostname is resolved by system DNS first (known limit, `docs/fork-windows-build.md`, "Still direct") |
+| 8 | torguard-udp with a proxy | Pass: "refusing to connect directly; the proxy cannot carry it", nothing started |
+| 9 | Built-in TCP -> torguard-tcp -> built-in | Pass on the 2nd attempt; the 1st failed on a slow built-in node ("Tunnel test ... DNS never resolved"), which left the firewall On while disconnected (Auto) |
+| 10 | SOCKS5 -> HTTP while connected | Pass: same OpenVPN kept 20 s, the reconnect used HTTP |
+
+Monitoring: no packet to the TorGuard server's own address, no non-tunnel TCP from Windscribe or
+OpenVPN, never two OpenVPN processes, no Windscribe API name in DNS outside the tunnel.
+Observations, not regressions: the service logged "OpenVPNController: the OpenVPN process has not
+exited; its handle is kept" at two torguard-mixed disconnects (no leftover process seen); "Blocked
+non-whitelisted OpenVPN directive: setenv / tun-mtu-extra" (the import's own lines, as in run #32).
+The CLI cannot pick an imported profile, but `windscribe-cli connect` with no location reconnects to
+the last one, so select it once in the GUI.
+
+State after both rounds: SOCKS5 127.0.0.1:2080, no credentials (the saved `engineSettings` decode to
+the same proxy as before), logged in from the saved session, disconnected, firewall Auto / Before
+Connection and Off, connection mode Auto, location torguard-udp, Throne ws-tls running; registry
+backups `windscribe2-before.reg` in both folders; watchdogs stopped.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2305,7 +2368,13 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after the run #33 retest; supersedes the paragraphs below):** read section 1,
+**Current (2026-12-14, after the remaining N1 tests and the imported OpenVPN round; supersedes the
+paragraphs below):** read section 1, section 4's first "Latest" paragraph and sections 11.13-11.15.
+Build #33 passes everything tested; N1-N3 are closed. Wait for the user: Phase 3 (or anything else)
+starts only on their word; no PR or merge, no new build unless they say "start the build", F2 stays
+deferred, never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after the run #33 retest):** read section 1,
 section 4's first "Latest" paragraph and section 11.13. N1-N3 are fixed and pass on the VPS. Phase 3
 starts only on the user's word; no PR or merge, never cmake or ninja in the local `build/`.
 
