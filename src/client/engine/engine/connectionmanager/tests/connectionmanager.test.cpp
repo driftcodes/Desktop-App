@@ -4515,6 +4515,53 @@ void TestConnectionManager::testRepeatedUnansweredAttemptsBothOrders()
     QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
 }
 
+// Review of 2a44341b, finding 3: an adapter creation the restarting helper did not answer ends the
+// attempt with the same reason (OpenVPNConnection::funcFailAdapterSetup). Held while the restore is
+// outstanding; a disconnect before the restore ends it and nothing resumes.
+void TestConnectionManager::testUnansweredAdapterCreationHeldThenCancelled()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = startOpenVpnTcpViaProxy(cm_, attemptStrategyFactory_, connectionFactory_, PROXY_OPTION_HTTP);
+    QVERIFY(conn);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+    sim.isRestarting = true;
+    conn->setEndedByHelperRecovery(true);
+    conn->driveDisconnected();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    QCOMPARE(errorSpy.count(), 0);  // before: ConnectError::kAdapterNotInstalled
+    cm_->clickDisconnect();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    sim.isRestarting = false;
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+// A genuine adapter failure (the helper answered "not created") keeps its error and is not held.
+void TestConnectionManager::testGenuineAdapterErrorStillEnds()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    sim.isLossCheckFinds = false;
+    FakeConnection *conn = startOpenVpnTcpViaProxy(cm_, attemptStrategyFactory_, connectionFactory_, PROXY_OPTION_SOCKS);
+    QVERIFY(conn);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    const int createdBefore = connectionFactory_->createdCount();
+    conn->driveError(ConnectError::kAdapterNotInstalled);
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kAdapterNotInstalled);
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+}
+
 // The user disconnects after the unanswered attempt ended and before the event is handled: the
 // disconnect wins; nothing is started or resumed.
 void TestConnectionManager::testUnansweredAttemptCancelledByDisconnect()

@@ -190,6 +190,8 @@ private slots:
     void testBareEndAfterCompletedRestoreStillEnds();
     void testRepeatedUnansweredAttemptsBothOrders();
     void testUnansweredAttemptCancelledByDisconnect();
+    void testUnansweredAdapterCreationHeldThenCancelled();
+    void testGenuineAdapterErrorStillEnds();
     void testEmptyWalkFailsWithLocationUnavailable();
     void testEmptyWalkUnderProxyFailsWithProxyRequiresTcp();
     void testProxyWithNonTcpProtocolRefusesDirectConnection();

@@ -845,6 +845,22 @@ private:
     bool isUnknown_ = false;
 };
 
+// Review of 2a44341b, finding 3: the helper's reply to createOpenVpnAdapter (success), read completely.
+// No reply (pipe lost, or a restarted helper refusing it before this client's restore) is the helper's
+// recovery: the attempt ends as a helper-recovery loss (held, resumed once after the confirmed restore),
+// not as "adapter not installed". A complete reply that says it failed, or a reply that cannot be read,
+// is the adapter error as before. Whatever a creation cut short left behind is removed by the attempt's
+// own teardown and, at the latest, by the next creation (the helper deletes a leftover adapter by name
+// before it creates one).
+enum class AdapterSetup { kCreated, kFailed, kHelperRecovering };
+inline AdapterSetup classifyAdapterSetup(bool isAnswered, bool isComplete, bool isSuccess)
+{
+    if (!isAnswered) {
+        return AdapterSetup::kHelperRecovering;
+    }
+    return isComplete && isSuccess ? AdapterSetup::kCreated : AdapterSetup::kFailed;
+}
+
 // Review of 2a44341b, finding 1: OpenVPNController::terminateProcess on the process handle it holds.
 // Ended only when the process had exited already or exited after TerminateProcess within the wait; a
 // failed TerminateProcess, a wait that timed out or failed is not ended (the handle is kept, so its PID

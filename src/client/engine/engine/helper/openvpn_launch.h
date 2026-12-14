@@ -26,6 +26,18 @@ inline bool readFlag(unsigned char byte, bool &isValid)
     return byte == 1;
 }
 
+// The helper's reply to createOpenVpnAdapter (review of 2a44341b, finding 3): no reply is the helper's
+// recovery; only a complete reply with a valid flag that says success is a created adapter.
+inline protection_report::AdapterSetup readAdapterSetup(const std::string &reply)
+{
+    unsigned char successByte = 0;
+    const auto read = helper_answer::readComplete(reply, successByte);
+    bool isFlagValid = false;
+    const bool isSuccess = readFlag(successByte, isFlagValid);
+    return protection_report::classifyAdapterSetup(read != helper_answer::Read::kEmpty,
+                                                   read == helper_answer::Read::kComplete && isFlagValid, isSuccess);
+}
+
 struct Result
 {
     bool isKillNeeded = false;

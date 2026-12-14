@@ -76,6 +76,8 @@ private:
     // Review of 2a44341b, finding 2: this attempt ended because the helper did not answer a step of it
     // (IConnection::isEndedByHelperRecovery). Written on the connector's thread before disconnected().
     std::atomic<bool> isEndedByHelperRecovery_{false};
+    // Review of 2a44341b, finding 3: the adapter creation got no answer from the helper (Windows).
+    bool isAdapterSetupUnanswered_ = false;
     // Set once startConnect() runs; teardown() must not issue the mac route delete for a connector
     // that never dialed (the helper would be hit with another session's ip).
     bool isDialed_ = false;

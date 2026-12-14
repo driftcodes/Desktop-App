@@ -3076,6 +3076,11 @@ void testUnansweredReasonSurvivesDelivery()
     VERIFY(shouldHoldSessionAfterTunnelLoss(true, true, false));   // F1's tunnel loss
     VERIFY(!shouldHoldSessionAfterTunnelLoss(true, false, false)); // a genuine end
     VERIFY(!shouldHoldSessionAfterTunnelLoss(false, true, true));  // disconnecting or disconnected
+    // Finding 3: adapter creation. No answer is the helper's recovery; an answered failure stays an error.
+    VERIFY(classifyAdapterSetup(false, false, false) == AdapterSetup::kHelperRecovering);
+    VERIFY(classifyAdapterSetup(true, true, false) == AdapterSetup::kFailed);
+    VERIFY(classifyAdapterSetup(true, false, true) == AdapterSetup::kFailed);
+    VERIFY(classifyAdapterSetup(true, true, true) == AdapterSetup::kCreated);
     // Restore completed first: the attempt is not deferred (the recovery is confirmed) and starts once.
     DeferredAttempt held;
     VERIFY(held.onAttempt(shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));

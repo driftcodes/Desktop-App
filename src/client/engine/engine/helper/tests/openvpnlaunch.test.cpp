@@ -289,6 +289,20 @@ void testFailedCleanupIsBounded()
                 g_failures == before ? "ok  " : "FAIL");
 }
 
+// Review of 2a44341b, finding 3: createOpenVpnAdapter's reply. Before, no reply read as "not created" and
+// the attempt ended with "adapter not installed" even while the helper restarted.
+void testAdapterReplies()
+{
+    const int before = g_failures;
+    const std::string created = serializeResult(true);
+    VERIFY(openvpn_launch::readAdapterSetup(created) == AdapterSetup::kCreated);
+    VERIFY(openvpn_launch::readAdapterSetup(kNone) == AdapterSetup::kHelperRecovering);
+    VERIFY(openvpn_launch::readAdapterSetup(serializeResult(false)) == AdapterSetup::kFailed);  // a genuine error
+    VERIFY(openvpn_launch::readAdapterSetup(std::string(1, '\x02')) == AdapterSetup::kFailed);
+    VERIFY(openvpn_launch::readAdapterSetup(created + "x") == AdapterSetup::kFailed);
+    std::printf("%s adapter replies (created, no answer, failed, malformed)\n", g_failures == before ? "ok  " : "FAIL");
+}
+
 } // namespace
 
 int main()
@@ -297,6 +311,7 @@ int main()
     testCleanupReplies();
     testNoSecondProcess();
     testFailedCleanupIsBounded();
+    testAdapterReplies();
     if (g_failures) {
         std::printf("%d check(s) failed.\n", g_failures);
         return 1;

@@ -592,12 +592,9 @@ void Helper_win::setCustomDnsIps(const QStringList &ips)
     customDnsIp_ = ips;
 }
 
-bool Helper_win::createOpenVpnAdapter(bool useDCODriver)
+protection_report::AdapterSetup Helper_win::createOpenVpnAdapter(bool useDCODriver)
 {
-    auto result = sendCommand(HelperCommand::createOpenVpnAdapter, useDCODriver);
-    bool success = false;
-    deserializeAnswer(result, success);
-    return success;
+    return openvpn_launch::readAdapterSetup(sendCommand(HelperCommand::createOpenVpnAdapter, useDCODriver));
 }
 
 void Helper_win::removeOpenVpnAdapter()

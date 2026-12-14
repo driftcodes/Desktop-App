@@ -125,7 +125,10 @@ public:
 
     void setCustomDnsIps(const QStringList& ips);
 
-    bool createOpenVpnAdapter(bool useDCODriver);
+    // Review of 2a44341b, finding 3: kHelperRecovering when the helper gave no answer (its pipe lost, or
+    // a refusal before this client's restore); kFailed for a failure it reported or a reply that cannot
+    // be read.
+    protection_report::AdapterSetup createOpenVpnAdapter(bool useDCODriver);
     void removeOpenVpnAdapter();
 
     void disableDohSettings();

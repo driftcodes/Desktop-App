@@ -536,7 +536,9 @@ void OpenVPNConnection::run()
     // NOTE: The emergency connect OpenVPN server is old-old and generates data packets not supported by the DCO driver.
     // DCO cannot carry OpenVPN's proxy support, so a proxied attempt always uses the regular adapter.
     const bool useDCODriver = !isCustomConfig_ && !sessionParams_.isEmergencyConnect && ExtraConfig::instance().useOpenVpnDCO() && !isProxyForwarded();
-    const bool adapterCreated = helper_->createOpenVpnAdapter(useDCODriver);
+    const auto adapterSetup = helper_->createOpenVpnAdapter(useDCODriver);
+    const bool adapterCreated = adapterSetup == protection_report::AdapterSetup::kCreated;
+    isAdapterSetupUnanswered_ = adapterSetup == protection_report::AdapterSetup::kHelperRecovering;
     // A proxied session's DNS leak filter is owned by the engine (Engine::updateProxiedDnsLeakProtection),
     // which keeps it on from connect to final disconnect, including between OpenVPN processes.
     // Without a proxy this connection installs its own and does not start without it: the rules left
@@ -660,6 +662,16 @@ void OpenVPNConnection::funcFailAdapterSetup()
         return;
     }
 
+    if (isAdapterSetupUnanswered_) {
+        // Review of 2a44341b, finding 3: the helper did not answer (restarting, or refusing before this
+        // client's restore): not a missing adapter. Ended as a helper-recovery loss, which the connection
+        // manager holds and resumes once after the confirmed restore (as an unanswered launch).
+        qCWarning(LOG_CONNECTION) << "The OpenVPN adapter creation got no answer from the helper (restarting or not "
+                                     "restored yet); ending this attempt as a tunnel loss";
+        isEndedByHelperRecovery_ = true;
+        setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
+        return;
+    }
     qCCritical(LOG_CONNECTION) << "Could not create the OpenVPN adapter";
     setCurrentStateAndEmitError(STATUS_DISCONNECTED, ConnectError::kAdapterNotInstalled);
 }
