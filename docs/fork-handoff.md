@@ -100,6 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
+**Latest (2026-12-14): the Phase 2.1 VPS test is done (report: `udp-socks-test/PHASE2.1-RESULTS.md`,
+outside the repo) and the fixes the reviewer decided after it are committed and pushed, not built.**
+F6 (diagnostic DNS bypassing the proxy), F4, F5, F3 (plus the unreachable-proxy label), F1 and F2,
+one commit each; O6 and O7 investigated, D1 accepted. Details, test results, limits and the proposed
+retests: section 11.6. **Next: the reviewer's review of these commits.** No GitHub build, no further
+disruptive VPS test, no PR, merge or Phase 3 until the user says so.
+
 **Latest (2026-12-13, night): Phase 2.1 is built: run #31 succeeded. Next: the VPS test, only when the
 user says so.** The seventh independent review (of `31ec4f13`) passed. Run #30 of it failed at moc
 (`mainwindow.h`: the data member `isProtectionWarningShown_` sat under `private slots:`, from
@@ -1044,6 +1051,9 @@ Roughly in order, each review's findings were verified and fixed with tests:
     confirm, a second off was answered from the stale committed off without reaching the helper
     (rules kept, the replay still on, the app showing off). Fixed (5.6a, "Correction after the sixth
     review"), with a suite that runs the real Windows controller.
+22. Phase 2.1 VPS test of run #31 (2026-12-13) and the reviewer's decisions on it (2026-12-14): F6,
+    F4, F5 (option B only), F3 with the unreachable-proxy label, F1 and F2 fixed; O6 investigated (not
+    a defect), O7 analysed (kept, upstream), D1 accepted. Section 11.6.
 
 ---
 
@@ -1318,6 +1328,218 @@ Not run (console access or a LAN needed): invalid saved settings across a restar
 LAN DNS, adapter IPv6, network pull, sleep/wake, helper restart, follow-up 1. No multi-remote import.
 Note: `client.log` is overwritten at every app start (one `client.1.log` kept); copy it first.
 
+### 11.6 Phase 2.1 VPS results (run #31) and the fixes after them (2026-12-14)
+
+The test report is `udp-socks-test/PHASE2.1-RESULTS.md` (findings F1-F6, observations O1-O8,
+deviation D1). The reviewer's decisions were verified against the code (no disagreement) and carried
+out in these commits on `claude/adoring-fermi-qyxwb9` (after `2a775bd9`):
+
+| Commit | Finding | Change |
+|---|---|---|
+| `5278e70f` | F6 (highest) | The connectivity diagnostic sends nothing while a proxy is selected |
+| `a6cdc95d` | F4 | CLI "disconnect" says the firewall is still on and how to restore connectivity |
+| `a7fcd180` | F5 (option B) | Turning an Always On mode on asks first (loss of remote access) |
+| `472f5392` | F3 + unreachable proxy | Saved-session retry once; a confirmed unreachable proxy is reported as such |
+| `5d82c160` | F1 | The session is held through a helper restart and resumed once |
+| `9e923d77` | F2 | The adapter (and its routes) a killed helper left is deleted only when verified |
+
+**F6, `5278e70f`.** `ConnectivityDiagnostic` (on `kNoApiConnectivity`, from both the login-failed
+and the auth-token paths) resolved Windscribe hosts with wsnet's resolver and `getaddrinfo` and
+fetched them with wsnet HTTP, bypassing any proxy. Now:
+- `connectivitydiagnostic/diagnosticprobepolicy.h`: a gate, closed until the engine reports the proxy
+  state and while any proxy (preference, the request's, or the effective one; Auto-detect included)
+  is selected. HTTP and SOCKS5, valid, invalid or unreachable, are all "selected".
+- Gate closed: only the local snapshot is collected and logged (the system-proxy query, which can
+  involve WPAD, is skipped as well), every probe is marked skipped, and a hint says why. Such a run
+  does not start the probe cooldown.
+- A proxy selected during a run ends it: wsnet lookups and requests are cancelled, a running
+  `getaddrinfo` (not cancellable) has its late result dropped, and no HTTP probe starts.
+- The network calls moved to `diagnosticprobebackend.cpp`, so a test can replace them.
+- The engine reports the state at start, on every proxy change and before each run.
+- Audit of other direct DNS paths:
+  - `addCustomRemoteIpToFirewallIfNeed` (the extra-config `remote` hostname) no longer resolves it
+    directly while a proxy is selected.
+  - Imported OpenVPN profiles: see "Design: imported profiles" below (not changed).
+  - Folder-load lookups for imported profiles: already gated (`setCustomConfigDirectProbesAllowed`).
+  - `KeepAliveManager`: connected only.
+  - `vpnshare/proxydestinationfilter`: the proxy-sharing feature, out of scope.
+  - `DnsChecker`: the local Connected-DNS type only.
+- Tests: new Qt suite `connectivitydiagnostic` (24 cases: HTTP and SOCKS5, valid, invalid and
+  unreachable, Auto-detect, unknown state, the no-proxy control, both DNS paths, mid-run changes with
+  queued results and in-flight requests, late `getaddrinfo`). It builds the real orchestrator and
+  probes against a recording fake backend and is added to `run_all.sh`. Mutation check: every rule
+  caught. The two `mayLaunch` lambdas in the orchestrator are a second layer behind checks that are
+  tested, so breaking one alone changes nothing; the probes' own checks are tested directly.
+
+**Design: imported profiles (report only, nothing changed).**
+- Today `CustomConfigLocationInfo::resolveHostnames*` resolves an imported profile's `remote`
+  hostnames directly right before connecting, also with a proxy selected.
+- Proposal for TCP through a proxy (HTTP CONNECT, SOCKS5 TCP): skip the local lookup and give OpenVPN
+  the hostname. OpenVPN then sends the name to the proxy (`CONNECT host:port`; SOCKS5 address type 3,
+  domain), so the proxy resolves it. Only the proxy's address needs a firewall exception.
+- To check before implementing:
+  - the code that needs the remote's IP: the connecting-IP permit, `getLastConnectedIp`, the attempt
+    strategy's endpoint list and multi-remote handling;
+  - that OpenVPN 2.7 really does not resolve a proxied remote locally (verify with a capture).
+- Limitation: UDP through SOCKS5 (phase 3) needs an IP address for the UDP ASSOCIATE datagrams, so
+  OpenVPN resolves the name locally. Options:
+  - require IP-address remotes for that mode;
+  - resolve through the proxy with DNS over HTTPS (wsnet already reaches its API through the proxy);
+    this sends the hostname to a DoH provider instead of the local resolver;
+  - keep the current local lookup and document it.
+- This changes connection behaviour for imported profiles, so it needs the user's decision.
+
+**F4, `a6cdc95d`.** After a connection error the app is already disconnected and the firewall stays on
+by design. `windscribe-cli disconnect` said only "Already disconnected". It now says the firewall is
+still on, that traffic outside the VPN stays blocked, and how to restore direct connectivity:
+`windscribe-cli firewall off`, or, in Always On, the app's preferences. Nothing is released
+automatically, and a normal disconnect is unchanged (`cli_disconnect::alreadyDisconnectedMessage`;
+test in `firewallpolicy`).
+
+**F5, `a7fcd180` (option B only).**
+- Switching into Always On or Always On+ from another mode now asks first ("Turn On" / "Cancel").
+  Always On blocks everything outside the VPN while disconnected, before the app runs and after a
+  restart, and split tunneling exclusions do not apply then, so a remotely reached computer can
+  become unreachable (seen in AO-boot).
+- The mode is saved only on "Turn On". The control shows the saved mode meanwhile, so a dialog closed
+  without an answer changes nothing.
+- Moving between the two Always On modes asks nothing new; Always On+ keeps its existing caution.
+- No exclusion becomes persistent and no firewall exception is added.
+- Decision: `FirewallSettings::needsAlwaysOnConfirmation`, tested in `firewallpolicy`.
+
+**F3 and the unreachable proxy, `472f5392`.**
+- Cause: `loginImpl(true)` shows the saved session (`isLoggedIn_ = true`) before the server answers,
+  so the one retry after an invalid proxy was fixed was refused (R11).
+- The retry is now refused only once the server confirmed the session in this run
+  (`login_proxy::SessionConfirmation`: set on `kLoginOk`, cleared on logout). When the saved session
+  is already shown, the retry sends only the session request.
+- Unreachable proxy (Throne stopped at boot): it was reported as "SSL error".
+  - Before a `kNoApiConnectivity` result through a valid proxy given by IP address (or `localhost`) is
+    reported, the engine tries one TCP connection to the proxy: 3 s, no data, no DNS.
+  - Only a confirmed failure is reported as the proxy's ("cannot reach the proxy server"). A proxy that
+    answers, or one given by host name (not checked: that would need a direct lookup), keeps the
+    result as before. So certificate errors still reach the SSL prompt and certificate validation is
+    unchanged.
+- A session login that failed this way is made again once, either when the proxy answers (checked
+  every 5 s, TCP only, no API request) or when the proxy settings change.
+- Never replayed automatically: credentials, 2FA and signup.
+- Never retried: ambiguous results, a retry that fails again, after a logout, after a newer login, or
+  on a stale check result.
+- Tests: four cases in `proxysettings` (default and CLI builds).
+- Mutation check: every rule caught except one equivalent mutation (the "waiting" flag's reset on
+  logout, which is only read together with the pending flag that logout clears).
+
+**F1, `5d82c160`.**
+- Cause: the helper's graceful stop closes the client pipe first and ends OpenVPN last. The engine
+  noticed the broken pipe only at its next command, so the immediate redial failed at the DNS-leak
+  step and ended the session. A connect or a server switch in progress was dropped
+  (R1a, R1b, R3, R6a, R6b).
+- Fix, at a tunnel loss no stop was requested for (connected, connecting or reconnecting):
+  - The connection manager asks the engine (`setTunnelLossCheck`), which probes the helper at once
+    (the probe fails immediately while the service is down) and starts its recovery if the helper
+    does not answer.
+  - While the helper restarts, the session is held in reconnecting. Its attempt is deferred before
+    anything reaches the network, then resumed once, with the same request and proxy, when the
+    restore is confirmed (restore or health check).
+  - The other order: an automatic attempt the DNS-leak gate refuses because the helper is gone is
+    held the same way instead of ending the session.
+  - A disconnect, a new request or the shutdown cancels the hold. The firewall and leak rules are
+    untouched, and the reconnection cap still bounds the hold.
+- The leak-protection error dialog no longer promises a background retry.
+- Tests: decision helpers in `protection_report.h`, with both orders tested in `scopedpermits`.
+- Not tested locally: the connection manager change itself (its Qt suite is Linux-only; see "Limits").
+
+**F2, `9e923d77`.**
+- Cause: after the helper is killed, the client adopts the running tunnel. When that tunnel is
+  disconnected, OpenVPN cannot delete its routes (its message channel goes to the dead instance),
+  and the new instance did not remove the adapter because it had not created it. 0.0.0.0/1,
+  128.0.0.0/1 and the tunnel network stayed on the disconnected adapter.
+- `removeAdapter` now also deletes such a leftover adapter, and the routes bound to it, only with
+  ownership verified:
+  - it is Windscribe's OpenVPN adapter, identified by name (as `createAdapter` already replaces it);
+  - this instance did not create one since (a newer connection would have);
+  - no Windscribe OpenVPN process runs, with the process list read completely.
+- Otherwise the adapter is kept and the reason logged. No route of another interface is touched.
+- Tests: `scopedpermits`.
+
+**O6 (investigated: not a defect, a sampling artefact).** In FP-pending2, "Off" appeared in the
+sample stamped 20:35:36.326 together with 11 + 9 filters. However:
+- `rules.ps1` takes the WFP dump (`netsh wfp show filters`, slow), then the service status, then
+  `windscribe-cli status`, and stamps the line only after all three.
+- The helper logged "all filters deleted" at 35.779 and "firewallOff: off = true" at 35.951. The client
+  confirmed "off" at 35.992, from `isFirewallRemovalVerified`, which reads the sublayer and rules back
+  from Windows.
+- So the filter dump in that line was taken before 35.78, while removal was in progress.
+- Proposed tool fix (no code change): stamp the rule capture itself, or take the CLI status first.
+
+**O7 (analysed, kept: upstream behaviour, low).**
+- `FirewallFilter::addPermitFilterForVpnAndSystemServices` permits the last connecting IP (the VPN
+  node) for svchost.exe, System and Windscribe's VPN programs. The permit stays after the attempt
+  ends, until the next firewall change.
+- Exposure: those processes can reach that one address outside the tunnel while disconnected.
+  - Every other destination stays blocked, including DNS to resolvers.
+  - The address is a Windscribe node, or the user's own server for an imported profile, whose
+    connection the network has already seen.
+  - A local program can use it only by running code inside svchost or System, which needs
+    administrator rights.
+- Possible change, if wanted: clear the connecting IP when an attempt ends in disconnected or error
+  (`Engine`, `firewallExceptions_.setConnectingIp("")`).
+
+**D1 (accepted).** A tunnel that survives a helper kill is adopted only when:
+- the restore replays it as connected (`protection_report::shouldReplayAsDisconnected`: its adapter is
+  present and has the same index);
+- the engine's management link to that OpenVPN is alive;
+- the helper's report is complete and current (`HealthCheck` confirmed).
+Otherwise the session is replayed as not connected and reconnects (now held as in F1).
+
+**Local test results (2026-12-14, MSVC, static Qt; `run_all.sh` not run on Linux here):**
+| Suite | Result |
+|---|---|
+| scopedpermits | pass (incl. the F1 and F2 tests) |
+| openvpnproxyargs | pass |
+| proxyowner | pass |
+| shutdownawarewait | pass |
+| firewallpolicy | 48/48 |
+| firewallcontrollerwin | 6/6 |
+| proxysettings | 38/38 |
+| proxysettings (CLI) | 45/45 |
+| connectivitydiagnostic (new) | 24/24 |
+
+Other checks:
+- `/Zs` (compile check with the real build flags) clean on every changed Windows source: `engine.cpp`,
+  `connectionmanager.cpp`, the diagnostic sources, `backendcommander.cpp`, `connectionwindowitem.cpp`,
+  `mainwindow.cpp`, `openvpncontroller.cpp`, `utils.cpp`.
+- moc clean on the changed Q_OBJECT headers: `engine.h`, `connectionmanager.h`, `connectionwindowitem.h`.
+- The new suite's other Q_OBJECT headers went through moc in its build.
+
+**Limits of this round.**
+- Not built or run locally, so a Linux run of `tools/fork-linux-tests/run_all.sh` (or a CI build)
+  should confirm them: the connection-manager, OpenVPN-connector and attempt-strategy Qt suites (their
+  harness is Linux-only), and the new `connectivitydiagnostic` entry in `run_all.sh` (it ran on Windows
+  through the local runner).
+- The F1 connection-manager change is covered by the decision-helper tests and the compile check only.
+  A `connectionmanager.test.cpp` case for both orders is a recommended addition.
+- F3's proxy check is skipped for a proxy given by host name (no direct lookup), which keeps the
+  previous label.
+- **Local build incident (2026-12-14):** a `cmake -DBUILD_TESTS=ON .` in `build/` made vcpkg remove the
+  installed Qt and wstunnel packages and start rebuilding Qt (the registry baseline resolves a newer
+  port version). It was stopped and the packages were restored from the local binary cache
+  (`%LOCALAPPDATA%\vcpkg\archives`, by the ABI hashes in the status file). `build/CMakeCache.txt` is
+  unchanged. **Do not run cmake or ninja in `build/` locally**; use `/Zs` with the compile database and
+  direct MSVC test builds.
+
+**Proposed retests (when the user says to build and test; no disruptive VPS test before that).**
+- F6 with the firewall off and on: Throne stopped, app restart. Expect no Windscribe name in DNS and
+  the log line "a proxy is selected ... no network probe is sent".
+- R11 (invalid saved proxy, then corrected): expect one session retry and "Logged in".
+- The Throne-down login: expect "cannot reach the proxy server" (no SSL prompt), then Throne started:
+  one retry and logged in.
+- R1a and R1b (restart while connected), R3 (two restarts), R6a and R6b (during connect and switch):
+  expect "reconnecting", then connected after the restore, and no unexplained packet.
+- G5, then CLI disconnect (F4): expect the new message, the firewall still on.
+- R2 and R2b (kill, adopt, disconnect; F2): expect no 0.0.0.0/1 or 128.0.0.0/1 route left.
+- AO switch in the GUI (F5): expect the dialog; Cancel keeps the previous mode.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -1375,6 +1597,11 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ---
 
 ## 13. First steps for the new session
+
+**Current (2026-12-14, supersedes the paragraphs below where they differ):** read section 4's first
+"Latest" paragraph and section 11.6. The Phase 2.1 fixes are pushed, not built. Wait for the
+reviewer and the user. Never run cmake or ninja in the local `build/` (section 11.6, "Local build
+incident").
 
 **Current (2026-12-13, supersedes the list below where they differ):** read section 4's "Latest"
 paragraph. Phase 2.1 is built (run #31, `cb890419`, everything passed). Wait for the user: the next

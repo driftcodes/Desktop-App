@@ -53,6 +53,17 @@ by Windscribe's own servers.
   route 0.0.0.0 128.0.0.0 vpn_gateway
   route 128.0.0.0 128.0.0.0 vpn_gateway
   ```
+- **No diagnostic lookups while a proxy is set.** When the app cannot reach Windscribe's servers it
+  runs a short connection diagnostic. With a proxy selected (HTTP or SOCKS5, working or not, or
+  Auto-detect) it now only records local information (adapter, routes, firewall state) and sends
+  nothing over the network; before, it looked up Windscribe's names with your normal DNS and contacted
+  them directly, bypassing the proxy.
+- **A proxy that does not answer is reported as such.** If Throne (or another proxy set by IP address
+  or `localhost`) is not running, the login error now says Windscribe cannot reach the proxy, instead
+  of offering to ignore SSL errors. Once the proxy answers again (the app checks every few seconds),
+  or after you change the proxy settings, the app logs in again once with your saved session. It never
+  sends your password again on its own. The same one retry now also happens when the app started from
+  a saved session with invalid proxy settings that you then corrected.
 - **No direct contact with imported servers before connecting.** While a proxy is set, the app does not
   look up imported hostnames when it loads the folder, does not ping imported servers to show their
   latency, and does not add them to the firewall's allowed list. Their latency is therefore not shown.
@@ -365,6 +376,15 @@ Connection switch the firewall off once connected. A profile that really only ro
 still switches it off, because blocking everything else would cut your internet. **Always On** never
 switches the firewall off.
 
+**Turning Always On on asks first.** Always On blocks everything outside the VPN whenever it is not
+connected, also while the app is closed and after a restart, and split tunneling exclusions do not
+apply then. If you reach this computer remotely (Remote Desktop, say), you can lose access until the
+VPN connects or the mode is changed, so the app now asks before switching to Always On or Always On+.
+
+**`windscribe-cli disconnect` after a connection error** answers that the app is already disconnected
+and that the firewall is still on, blocking traffic outside the VPN. To get direct internet back, run
+`windscribe-cli firewall off` (with Always On, change the firewall mode in the app's preferences).
+
 ### If the Windscribe service restarts
 
 The helper service (`WindscribeService`) runs the firewall. In the official app, a service restart
@@ -382,13 +402,18 @@ desktop session. In this fork:
   restart (not confirmed)"). Connection and Firewall are marked "not confirmed" and the IP is hidden.
   If the restore cannot be confirmed after several tries the notice says so and the rules in place
   stay. When it is confirmed, a "Protection confirmed" notice follows.
+- **The VPN comes back by itself.** If the tunnel ends because the service restarts (including while
+  connecting or switching servers), the app shows "reconnecting", waits until its protection is
+  restored and confirmed, and then connects again to the same location with the same proxy. If you
+  disconnect or pick another location meanwhile, that wins.
 - **Firewall on and off are shown only once done.** If the service does not confirm a firewall change
   (it failed, only part of it was applied, or the answer was lost), the app keeps showing the last
   confirmed state and `windscribe-cli status` adds "(on requested, not confirmed yet)" or "(off
   requested, not confirmed yet)". The app keeps checking, and asking again sends the request again.
   `windscribe-cli firewall on` / `off` do not wait for the result; check `windscribe-cli status`.
 
-None of this has been checked on a real Windows machine yet (the next test run covers it).
+The protection part was checked on a Windows Server VPS (Phase 2.1 test). The automatic reconnect
+above was added after that test and has not been checked on Windows yet.
 
 ## Checking for DNS leaks (Windows)
 
