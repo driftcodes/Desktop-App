@@ -775,22 +775,58 @@ inline LaunchFailure classifyLaunchFailure(bool isStopping, bool isAnswered, boo
     }
     return retriesDone >= maxRetries ? LaunchFailure::kGiveUp : LaunchFailure::kRetry;
 }
-// An unanswered launch may have started OpenVPN in a helper instance that then went away (a crash
-// leaves it running; a graceful stop ends it). That process is ended before the next launch, so no
-// second OpenVPN runs next to it. Kept until a kill was answered; a launch is not sent before.
+// Review of 2a44341b, finding 1: the helper's reply to executeOpenVPN (success, management port, PID,
+// detail), read completely (helper_answer::readComplete) or not.
+//  - kNoAnswer: no reply (pipe lost, or refused before this client's restore): the helper's recovery;
+//  - kUnknown: a reply that could not be read completely, or "started" without a usable port or PID:
+//    OpenVPN may or may not run;
+//  - kFailed: a complete reply that says it did not start (the helper ended what it had spawned);
+//  - kStarted: a complete reply with the port and PID.
+enum class LaunchReply { kNoAnswer, kUnknown, kFailed, kStarted };
+inline LaunchReply classifyLaunchReply(bool isAnswered, bool isComplete, bool isSuccess, unsigned int port,
+                                       unsigned long pid)
+{
+    if (!isAnswered) {
+        return LaunchReply::kNoAnswer;
+    }
+    if (!isComplete) {
+        return LaunchReply::kUnknown;
+    }
+    if (!isSuccess) {
+        return LaunchReply::kFailed;
+    }
+    return port == 0 || port > 65535 || pid == 0 ? LaunchReply::kUnknown : LaunchReply::kStarted;
+}
+// The helper's reply to executeTaskKill(OpenVPN) (success, exit code, output). Only a complete reply that
+// says it succeeded is a confirmed cleanup; an explicit failure (the process could not be opened, ended
+// or did not exit in time) and a reply that cannot be read are not.
+enum class KillReply { kNoAnswer, kNotDone, kDone };
+inline KillReply classifyKillReply(bool isAnswered, bool isComplete, bool isSuccess)
+{
+    if (!isAnswered) {
+        return KillReply::kNoAnswer;
+    }
+    return isComplete && isSuccess ? KillReply::kDone : KillReply::kNotDone;
+}
+// A launch whose outcome is not known (no answer, or a reply that could not be read) may have started
+// OpenVPN, in a helper instance that then went away (a crash leaves it running; a graceful stop ends it)
+// or in this one. That process is ended before the next launch, so no second OpenVPN runs next to it.
+// Kept until a kill is confirmed (kDone); no launch is sent before. A kill the helper answered and did
+// not confirm fails the launch as an answered failure (bounded by the connector's retries, then an
+// error), not as the helper's recovery, so a healthy helper that cannot end the process does not loop.
 class LaunchOutcome
 {
 public:
-    void onLaunchAnswered(bool isAnswered)
+    void onLaunchReply(LaunchReply reply)
     {
-        if (!isAnswered) {
+        if (reply == LaunchReply::kNoAnswer || reply == LaunchReply::kUnknown) {
             isUnknown_ = true;
         }
     }
     bool needsKillBeforeLaunch() const { return isUnknown_; }
-    void onKillAnswered(bool isAnswered)
+    void onKillReply(KillReply reply)
     {
-        if (isAnswered) {
+        if (reply == KillReply::kDone) {
             isUnknown_ = false;
         }
     }
@@ -798,6 +834,22 @@ public:
 private:
     bool isUnknown_ = false;
 };
+
+// Review of 2a44341b, finding 1: OpenVPNController::terminateProcess on the process handle it holds.
+// Ended only when the process had exited already or exited after TerminateProcess within the wait; a
+// failed TerminateProcess, a wait that timed out or failed is not ended (the handle is kept, so its PID
+// cannot be reused, and executeTaskKill falls back to the installed-path check).
+enum class ProcessEnd { kNoProcess, kEnded, kNotEnded };
+inline ProcessEnd classifyProcessEnd(bool hasHandle, bool hadExited, bool isTerminateOk, bool hasExitedInWait)
+{
+    if (!hasHandle) {
+        return ProcessEnd::kNoProcess;
+    }
+    if (hadExited) {
+        return ProcessEnd::kEnded;
+    }
+    return isTerminateOk && hasExitedInWait ? ProcessEnd::kEnded : ProcessEnd::kNotEnded;
+}
 
 class DeferredAttempt
 {

@@ -26,6 +26,7 @@
 #include "../../common/ovpn_directive_whitelist.h"
 #include "../../common/ovpn_early_exit_log.h"
 #include "../../common/openvpn_proxy_args.h"
+#include "../../common/protection_report.h"
 #include "../network_validation.h"
 
 namespace {
@@ -142,26 +143,36 @@ void OpenVPNController::removeAdapter()
 
 bool OpenVPNController::terminateProcess()
 {
-    bool hadProcess = false;
-    if (openVpnProcess_.isValid()) {
-        hadProcess = true;
-        if (!openVpnProcess_.isSignaled()) {
-            if (!::TerminateProcess(openVpnProcess_.getHandle(), 1)) {
-                spdlog::error("OpenVPNController::terminateProcess TerminateProcess failed: {}", ::GetLastError());
-                msgChannel_.stop();
-                return false;
-            }
+    // Review of 2a44341b, finding 1: true only when the process this handle refers to has ended. A failed
+    // TerminateProcess or a wait that timed out or failed is not an end: false, and the handle is kept
+    // (its PID cannot be reused while it is open; a later call, or the installed-path fallback of
+    // executeTaskKill, tries again). No handle: false, as before (the fallback looks for an orphan).
+    const bool hasHandle = openVpnProcess_.isValid();
+    const bool hadExited = hasHandle && openVpnProcess_.isSignaled();
+    bool isTerminateOk = false;
+    bool hasExitedInWait = false;
+    if (hasHandle && !hadExited) {
+        isTerminateOk = ::TerminateProcess(openVpnProcess_.getHandle(), 1) != FALSE;
+        if (!isTerminateOk) {
+            spdlog::error("OpenVPNController::terminateProcess TerminateProcess failed: {}", ::GetLastError());
+        } else {
             const DWORD waitResult = openVpnProcess_.wait(5000);
-            if (waitResult != WAIT_OBJECT_0) {
+            hasExitedInWait = waitResult == WAIT_OBJECT_0;
+            if (!hasExitedInWait) {
                 const DWORD waitErr = (waitResult == WAIT_FAILED) ? ::GetLastError() : NO_ERROR;
-                spdlog::warn("OpenVPNController::terminateProcess process did not exit after TerminateProcess (wait result {}, error {})",
-                             waitResult, waitErr);
+                spdlog::error("OpenVPNController::terminateProcess process did not exit after TerminateProcess (wait result {}, "
+                              "error {}); not ended",
+                              waitResult, waitErr);
             }
         }
     }
     msgChannel_.stop();
+    const auto end = protection_report::classifyProcessEnd(hasHandle, hadExited, isTerminateOk, hasExitedInWait);
+    if (end == protection_report::ProcessEnd::kNotEnded) {
+        return false;  // the handle stays: the process may still run
+    }
     openVpnProcess_.closeHandle();
-    return hadProcess;
+    return end == protection_report::ProcessEnd::kEnded;
 }
 
 void OpenVPNController::deleteAdapter(bool bestEffort)

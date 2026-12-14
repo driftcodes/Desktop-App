@@ -2954,7 +2954,7 @@ void testLaunchDuringHelperRestartIsHeld()
         held.onAttempt(true);
         VERIFY(held.takeResume(!shouldDeferAutomaticAttempt(true, isLost, isRestoreRequired, State::kConfirmed)));
         // Its launch: the pipe breaks under it (the second restart).
-        outcome.onLaunchAnswered(false);
+        outcome.onLaunchReply(LaunchReply::kNoAnswer);
         isLost = true;
         VERIFY(classifyLaunchFailure(false, false, false, 0, 2) == LaunchFailure::kHelperRecovering);
         // The connector ended as a tunnel loss: held again (state reconnecting).
@@ -2970,9 +2970,9 @@ void testLaunchDuringHelperRestartIsHeld()
         VERIFY(!held.takeResume(true));
         // The resumed launch first ends whatever the lost launch may have started, then launches.
         VERIFY(outcome.needsKillBeforeLaunch());
-        outcome.onKillAnswered(true);
+        outcome.onKillReply(KillReply::kDone);
         VERIFY(!outcome.needsKillBeforeLaunch());
-        outcome.onLaunchAnswered(true);
+        outcome.onLaunchReply(LaunchReply::kStarted);
         VERIFY(!outcome.needsKillBeforeLaunch());
     }
     // R6a at 0.2 s: the user's own connect (connecting, not automatic). The gate refusal before the
@@ -3012,16 +3012,58 @@ void testLaunchDuringHelperRestartIsHeld()
     // the kill is asked again next time.
     {
         LaunchOutcome outcome;
-        outcome.onLaunchAnswered(false);
-        outcome.onKillAnswered(false);
+        outcome.onLaunchReply(LaunchReply::kNoAnswer);
+        outcome.onKillReply(KillReply::kNoAnswer);
         VERIFY(outcome.needsKillBeforeLaunch());
-        outcome.onKillAnswered(true);
+        outcome.onKillReply(KillReply::kDone);
         VERIFY(!outcome.needsKillBeforeLaunch());
-        // An answered launch never asks for a kill.
+        // A launch with a known outcome (started, or an explicit failure) never asks for a kill.
         LaunchOutcome answered;
-        answered.onLaunchAnswered(true);
+        answered.onLaunchReply(LaunchReply::kStarted);
+        answered.onLaunchReply(LaunchReply::kFailed);
         VERIFY(!answered.needsKillBeforeLaunch());
     }
+}
+
+// Review of 2a44341b, finding 1: only a confirmed cleanup permits a launch; replies that cannot be read
+// or say "not done" do not; a termination that did not end the process is not success.
+void testLaunchCleanupIsConfirmed()
+{
+    using namespace protection_report;
+    // Replies (the read itself, with real serialized replies, is openvpnlaunch.test.cpp).
+    VERIFY(classifyKillReply(false, false, false) == KillReply::kNoAnswer);
+    VERIFY(classifyKillReply(true, true, false) == KillReply::kNotDone);   // explicit failure
+    VERIFY(classifyKillReply(true, false, true) == KillReply::kNotDone);   // malformed or truncated
+    VERIFY(classifyKillReply(true, true, true) == KillReply::kDone);
+    VERIFY(classifyLaunchReply(false, false, false, 0, 0) == LaunchReply::kNoAnswer);
+    VERIFY(classifyLaunchReply(true, false, true, 50000, 42) == LaunchReply::kUnknown);  // truncated
+    VERIFY(classifyLaunchReply(true, true, true, 0, 0) == LaunchReply::kUnknown);        // no port or PID
+    VERIFY(classifyLaunchReply(true, true, true, 50000, 0) == LaunchReply::kUnknown);
+    VERIFY(classifyLaunchReply(true, true, true, 0, 42) == LaunchReply::kUnknown);
+    VERIFY(classifyLaunchReply(true, true, true, 65536, 42) == LaunchReply::kUnknown);
+    VERIFY(classifyLaunchReply(true, true, false, 0, 42) == LaunchReply::kFailed);
+    VERIFY(classifyLaunchReply(true, true, true, 50000, 42) == LaunchReply::kStarted);
+    // An unknown launch outcome is kept through every cleanup that is not confirmed.
+    LaunchOutcome outcome;
+    outcome.onLaunchReply(LaunchReply::kUnknown);
+    for (KillReply kill : {KillReply::kNoAnswer, KillReply::kNotDone, KillReply::kNotDone}) {
+        outcome.onKillReply(kill);
+        VERIFY(outcome.needsKillBeforeLaunch());
+    }
+    outcome.onKillReply(KillReply::kDone);
+    VERIFY(!outcome.needsKillBeforeLaunch());
+    // A cleanup the healthy helper answers and does not confirm is an answered failure: retried twice,
+    // then an error; never classified as the helper's recovery (no endless hold).
+    VERIFY(classifyLaunchFailure(false, true, false, 0, 2) == LaunchFailure::kRetry);
+    VERIFY(classifyLaunchFailure(false, true, false, 1, 2) == LaunchFailure::kRetry);
+    VERIFY(classifyLaunchFailure(false, true, false, 2, 2) == LaunchFailure::kGiveUp);
+    // OpenVPNController::terminateProcess: a timed-out or failed wait, or a failed TerminateProcess, is
+    // not an end (before: a timed-out wait returned success).
+    VERIFY(classifyProcessEnd(false, false, false, false) == ProcessEnd::kNoProcess);
+    VERIFY(classifyProcessEnd(true, true, false, false) == ProcessEnd::kEnded);    // had exited already
+    VERIFY(classifyProcessEnd(true, false, true, true) == ProcessEnd::kEnded);
+    VERIFY(classifyProcessEnd(true, false, true, false) == ProcessEnd::kNotEnded); // wait timed out or failed
+    VERIFY(classifyProcessEnd(true, false, false, false) == ProcessEnd::kNotEnded); // TerminateProcess failed
 }
 
 // Review round 3, C: A -> B -> C. C answers B's restore (refused there, C's report returned): it is
@@ -3499,6 +3541,7 @@ int main()
     testRemovedBaselineIsReadBack();
     testHelperRestartHoldsTheSessionUntilRestored();
     testLaunchDuringHelperRestartIsHeld();
+    testLaunchCleanupIsConfirmed();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

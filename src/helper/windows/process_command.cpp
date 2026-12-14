@@ -282,7 +282,8 @@ std::string executeTaskKill(const std::string &pars)
             return serializeResult(res.success, res.exitCode, res.output);
         }
         // Fallback for an orphaned daemon whose handle we no longer hold (e.g. after a helper restart
-        // or crash: nothing ends OpenVPN with the helper). Only Windscribe's own OpenVPN, by its full
+        // or crash: nothing ends OpenVPN with the helper), and for one that did not end in time on the
+        // handle (terminateProcess false; success here only once every such process has exited). Only Windscribe's own OpenVPN, by its full
         // path in the install directory; a process of the same name elsewhere is not ours.
         res.success = Utils::terminateInstalledProcesses(WS_PRODUCT_NAME_LOWER_W L"openvpn.exe");
     }

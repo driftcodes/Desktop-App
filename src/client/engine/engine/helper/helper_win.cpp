@@ -8,6 +8,7 @@
 
 #include "../../../../helper/common/helper_commands.h"
 #include "convert_utils.h"
+#include "openvpn_launch.h"
 #include "engine/adaptergatewayinfo.h"
 #include "engine/wireguardconfig/wireguardconfig.h"
 #include "types/wireguardtypes.h"
@@ -177,44 +178,45 @@ bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy,
                                 const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
                                 unsigned long &outPid, QString &outDetail, bool &outIsAnswered)
 {
+    using protection_report::KillReply;
+    using protection_report::LaunchReply;
     outDetail.clear();
-    outIsAnswered = false;
-    {
-        // Run #32, N2: an earlier launch got no answer; the OpenVPN it may have started (in an instance
-        // that is gone) is ended first. Without an answer to the kill, no launch is sent.
-        std::lock_guard<std::mutex> locker(launchOutcomeMutex_);
-        if (launchOutcome_.needsKillBeforeLaunch()) {
-            const std::string killAnswer = sendCommand(HelperCommand::executeTaskKill, (int)kTargetOpenVpn);
-            qCInfo(LOG_BASIC) << "An earlier OpenVPN launch got no answer; ending any OpenVPN it may have left first (answered:"
-                              << !killAnswer.empty() << ")";
-            launchOutcome_.onKillAnswered(!killAnswer.empty());
-            if (launchOutcome_.needsKillBeforeLaunch()) {
-                return false;  // still unanswered: the helper's recovery (outIsAnswered false)
-            }
+    // One lock over the cleanup, the launch and recording its outcome (review of 2a44341b, finding 1):
+    // no other launch can run between a confirmed cleanup and this launch, or record its outcome over
+    // this one's.
+    std::lock_guard<std::mutex> locker(launchOutcomeMutex_);
+    const openvpn_launch::Result r = openvpn_launch::run(
+        launchOutcome_, [this]() { return sendCommand(HelperCommand::executeTaskKill, (int)kTargetOpenVpn); },
+        [&]() {
+            return sendCommand(HelperCommand::executeOpenVPN, config.toStdWString(), httpProxy.toStdWString(), httpPort,
+                               socksProxy.toStdWString(), socksPort, socksAuth);
+        });
+    // The helper answers every command; an empty reply is a lost pipe or a refusal before the restore
+    // (HelperBackend_win::sendCmdLocked): the helper's recovery.
+    outIsAnswered = r.isAnswered();
+    if (r.isKillNeeded) {
+        if (r.kill == KillReply::kDone) {
+            qCInfo(LOG_BASIC) << "An earlier OpenVPN launch's outcome was unknown; the helper confirmed ending any OpenVPN it left";
+        } else {
+            // Answered and not confirmed: an answered failure (the connector's bounded retries, then an
+            // error), so a healthy helper that cannot end the process does not hold the session forever.
+            qCWarning(LOG_BASIC) << "An earlier OpenVPN launch's outcome is unknown and ending any OpenVPN it left is"
+                                 << (r.kill == KillReply::kNoAnswer ? "not answered" : "not confirmed (answered: not done)")
+                                 << "; no OpenVPN is launched";
         }
     }
-    auto result = sendCommand(HelperCommand::executeOpenVPN, config.toStdWString(), httpProxy.toStdWString(), httpPort,
-                              socksProxy.toStdWString(), socksPort, socksAuth);
-    // The helper answers every executeOpenVPN; an empty result is a lost pipe or a refusal before the
-    // restore (HelperBackend_win::sendCmdLocked).
-    outIsAnswered = !result.empty();
-    {
-        std::lock_guard<std::mutex> locker(launchOutcomeMutex_);
-        launchOutcome_.onLaunchAnswered(outIsAnswered);
+    if (r.isStarted()) {
+        outPort = r.port;
+        outPid = r.pid;
+        return true;
     }
-    bool success = false;
-    unsigned int port = 0;
-    unsigned long pid = 0;
-    std::string detail;
-    deserializeAnswer(result, success, port, pid, detail);
-    outDetail = QString::fromStdString(detail);
-    // Only surface the port/pid on success; on failure the helper may still return a non-zero pid
-    // (e.g. a process it spawned then killed), which must not be treated as a live OpenVPN.
-    if (success) {
-        outPort = port;
-        outPid = pid;
+    if (r.isLaunchSent && r.launch == LaunchReply::kFailed) {
+        outDetail = QString::fromStdString(r.detail);
+    } else if (r.isLaunchSent && r.launch == LaunchReply::kUnknown) {
+        qCWarning(LOG_BASIC) << "The helper's reply to the OpenVPN launch could not be read completely or has no port or PID ("
+                             << r.launchReplySize << "bytes); a failure whose outcome is unknown";
     }
-    return success;
+    return false;
 }
 
 bool Helper_win::startWireGuard(bool useAmneziaWG)

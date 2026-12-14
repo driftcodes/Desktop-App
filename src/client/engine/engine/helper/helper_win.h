@@ -45,6 +45,9 @@ public:
     // socksAuth: a SOCKS username is set; OpenVPN gets "stdin" and asks the engine for the credentials.
     // outIsAnswered: false when the helper gave no answer (its pipe lost, or a refusal before this
     // client's restore): the launch's outcome is unknown (run #32, N2; protection_report::LaunchOutcome).
+    // A reply that cannot be read completely, or "started" without a port or PID, is an answered failure
+    // whose outcome is unknown; so is a required cleanup the helper answered and did not confirm (review
+    // of 2a44341b, finding 1). Cleanup, launch and recording the outcome run under one lock.
     bool executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
                         const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
                         unsigned long &outPid, QString &outDetail, bool &outIsAnswered);

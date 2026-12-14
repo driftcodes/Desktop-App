@@ -1,0 +1,95 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+#include "helper_answer.h"
+#include "../../../../helper/common/protection_report.h"
+
+// Helper_win::executeOpenVPN's sequence (run #32, N2; review of 2a44341b, finding 1), separate from the
+// pipe so the tests drive it with the helper's own serialized replies. The caller holds the lock that
+// covers the whole sequence.
+//  1. An earlier launch's outcome is unknown: executeTaskKill(OpenVPN) first. Only a complete reply that
+//     says it succeeded permits the launch; no reply, an explicit failure or a reply that cannot be read
+//     stops here (no launch is sent).
+//  2. executeOpenVPN, its reply read completely (success, management port, PID, detail). A reply that
+//     cannot be read, or "started" without a port or PID, is a failure whose outcome is unknown: the next
+//     launch ends whatever it may have started first.
+namespace openvpn_launch {
+
+// The success flag is a bool on the wire: one byte, 0 or 1. It is read as that byte, so a reply whose
+// byte is anything else is malformed (read as a bool it would assert in Boost's debug check and be an
+// invalid bool in a release build).
+inline bool readFlag(unsigned char byte, bool &isValid)
+{
+    isValid = byte == 0 || byte == 1;
+    return byte == 1;
+}
+
+struct Result
+{
+    bool isKillNeeded = false;
+    protection_report::KillReply kill = protection_report::KillReply::kNoAnswer;
+    bool isLaunchSent = false;
+    protection_report::LaunchReply launch = protection_report::LaunchReply::kNoAnswer;
+    unsigned int port = 0;
+    unsigned long pid = 0;
+    std::string detail;  // the daemon's fatal text, kFailed only
+    std::size_t launchReplySize = 0;
+
+    bool isStarted() const { return isLaunchSent && launch == protection_report::LaunchReply::kStarted; }
+    // false: the helper gave no answer to the step that stopped the sequence (its recovery).
+    bool isAnswered() const
+    {
+        return isLaunchSent ? launch != protection_report::LaunchReply::kNoAnswer
+                            : kill != protection_report::KillReply::kNoAnswer;
+    }
+};
+
+// sendKill() and sendLaunch() return the helper's raw reply (empty: no answer). The kill reply's output
+// field is the helper's std::wstring (ExecuteCmdResult::output); it is read, not used.
+template <typename SendKill, typename SendLaunch>
+Result run(protection_report::LaunchOutcome &outcome, SendKill &&sendKill, SendLaunch &&sendLaunch)
+{
+    Result r;
+    if (outcome.needsKillBeforeLaunch()) {
+        r.isKillNeeded = true;
+        unsigned char killedByte = 0;
+        unsigned long exitCode = 0;
+        std::wstring output;
+        const auto read = helper_answer::readComplete(sendKill(), killedByte, exitCode, output);
+        bool isFlagValid = false;
+        const bool isKilled = readFlag(killedByte, isFlagValid);
+        r.kill = protection_report::classifyKillReply(read != helper_answer::Read::kEmpty,
+                                                      read == helper_answer::Read::kComplete && isFlagValid, isKilled);
+        outcome.onKillReply(r.kill);
+        if (outcome.needsKillBeforeLaunch()) {
+            return r;
+        }
+    }
+    const std::string reply = sendLaunch();
+    r.isLaunchSent = true;
+    r.launchReplySize = reply.size();
+    unsigned char successByte = 0;
+    unsigned int port = 0;
+    unsigned long pid = 0;
+    std::string detail;
+    const auto read = helper_answer::readComplete(reply, successByte, port, pid, detail);
+    bool isFlagValid = false;
+    const bool isSuccess = readFlag(successByte, isFlagValid);
+    r.launch = protection_report::classifyLaunchReply(read != helper_answer::Read::kEmpty,
+                                                      read == helper_answer::Read::kComplete && isFlagValid, isSuccess,
+                                                      port, pid);
+    outcome.onLaunchReply(r.launch);
+    if (r.launch == protection_report::LaunchReply::kStarted) {
+        r.port = port;
+        r.pid = pid;
+    } else if (r.launch == protection_report::LaunchReply::kFailed) {
+        // On failure the helper may still return a non-zero pid (a process it spawned then ended): not
+        // surfaced, never taken for a live OpenVPN.
+        r.detail = detail;
+    }
+    return r;
+}
+
+} // namespace openvpn_launch
