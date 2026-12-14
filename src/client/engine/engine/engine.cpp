@@ -1265,6 +1265,12 @@ void Engine::cleanupImpl(bool isUpdating)
     qCDebug(LOG_BASIC) << "Cleanup started";
 
     isCleanup_ = true;
+    // Review of d12099f7, finding 1: WSNet is destroyed below and events are pumped while the tunnel
+    // disconnects; no saved-session retry or proxy check may run then.
+    sessionRetryScheduler_.shutdown();
+    if (proxyReachabilityTimer_ != nullptr) {
+        proxyReachabilityTimer_->stop();
+    }
 #ifdef Q_OS_WIN
     if (protectionCheckTimer_ != nullptr) {
         protectionCheckTimer_->stop();
@@ -3364,8 +3370,9 @@ bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::Lo
     emit loginError(LoginResult::kSomeError,
                     "The proxy settings are invalid, so Windscribe cannot reach its servers. Fix them in "
                     "Preferences > Connection > Proxy Settings, or turn the proxy off.");
-    // Fixed already (before this result arrived): the one retry goes now, from the event loop.
-    QTimer::singleShot(0, this, [this]() { retryBlockedSessionLogin(); });
+    // Fixed already (before this result arrived): the one retry goes now, from the event loop (dropped
+    // once cleanup has started).
+    scheduleSessionRetry();
     return true;
 }
 
@@ -3919,18 +3926,18 @@ void Engine::scheduleSessionRetry()
     // From the event loop: applyEngineTrafficProxy runs inside connection-state changes and connect
     // requests, where a login must not start re-entrantly. takeRetry is decided when it runs (a logout,
     // a newer login or a further change meanwhile is taken into account); several changes, one call.
-    if (isSessionRetryScheduled_) {
-        return;
-    }
-    isSessionRetryScheduled_ = true;
-    QTimer::singleShot(0, this, [this]() {
-        isSessionRetryScheduled_ = false;
-        retryBlockedSessionLogin();
-    });
+    // Dropped once cleanup has started (review of d12099f7, finding 1).
+    sessionRetryScheduler_.schedule(this, [this]() { retryBlockedSessionLogin(); });
 }
 
 bool Engine::retryBlockedSessionLogin(bool isProxyReachable)
 {
+    // Review of d12099f7, finding 1: first, before any dependency is read. From cleanup on, WSNet may
+    // be destroyed while events are still pumped (the blocking disconnect); the argument evaluation
+    // below would reach it even with no retry pending.
+    if (isCleanup_) {
+        return false;
+    }
     // A session login blocked by an invalid proxy, or failed because the proxy did not answer: made
     // again once, as soon as the proxy is usable (and, for the latter, answers or was changed). Checked
     // when the proxy changes, when the proxy check finds it answering, and when the blocked result
@@ -4074,13 +4081,17 @@ void Engine::checkProxyReachability(const QString &address, uint port,
     auto *timer = new QTimer(socket);
     timer->setSingleShot(true);
     auto isDone = std::make_shared<bool>(false);
-    const auto complete = [socket, isDone, done](login_proxy::ProxyReachability reachability) {
+    const auto complete = [this, socket, isDone, done](login_proxy::ProxyReachability reachability) {
         if (*isDone) {
             return;
         }
         *isDone = true;
         socket->abort();
         socket->deleteLater();
+        // During cleanup a result is not reported or acted on (no login error, retry or poll).
+        if (isCleanup_) {
+            return;
+        }
         done(reachability);
     };
     connect(socket, &QTcpSocket::connected, this, [complete]() { complete(login_proxy::ProxyReachability::kReachable); });
@@ -4093,6 +4104,10 @@ void Engine::checkProxyReachability(const QString &address, uint port,
 
 void Engine::onProxyReachabilityPoll()
 {
+    if (isCleanup_) {
+        proxyReachabilityTimer_->stop();
+        return;
+    }
     if (!sessionLoginRecovery_.isWaitingForReachable()) {
         proxyReachabilityTimer_->stop();  // retried, replaced, logged out, or the settings changed
         return;

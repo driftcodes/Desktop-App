@@ -19,6 +19,7 @@
 #include "firewall/firewallpolicy.h"
 #include "loginproxypolicy.h"
 #include "effectiveproxy.h"
+#include "sessionretryscheduler.h"
 #include "requestproxysettings.h"
 #include "proxy/proxyowner.h"
 #include "shutdownawarewait.h"
@@ -383,7 +384,7 @@ private:
     // true: the one session retry was made now (sent, or deferred until online).
     bool retryBlockedSessionLogin(bool isProxyReachable = false);
     void scheduleSessionRetry();
-    bool isSessionRetryScheduled_ = false;
+    SessionRetryScheduler sessionRetryScheduler_;
     // firewallController_->firewallOff() and the state it came to (Windows: "off" only once removed).
     void turnFirewallOff();
     // The connected state's firewall request (firewall_policy::applyConnectedState).

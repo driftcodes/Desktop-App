@@ -9,6 +9,7 @@
 #include "types/proxysettings.h"
 #include "../../engine/engine/loginproxypolicy.h"
 #include "../../engine/engine/effectiveproxy.h"
+#include "../../engine/engine/sessionretryscheduler.h"
 
 namespace {
 // One login alone in flight, its result "blocked by the proxy".
@@ -1554,5 +1555,59 @@ void TestProxySettings::testPinnedRequestRetryRespectsLoginState()
         }
         QVERIFY(login_proxy::initialCheckOutcome(started, {1, 1, revision}, login_proxy::ProxyReachability::kUnreachable) ==
                 login_proxy::InitialCheckOutcome::kSettingsChanged);
+    }
+}
+
+void TestProxySettings::testQueuedSessionRetryNeverRunsAfterShutdown()
+{
+    // Review of d12099f7, finding 1, with a real event loop: Engine::cleanupImpl shuts the scheduler down,
+    // destroys WSNet, then pumps events while it disconnects (ConnectionManager::blockingDisconnect).
+    QObject context;
+    {
+        // Normal: from the event loop, not at once; several requests, one call.
+        SessionRetryScheduler scheduler;
+        int calls = 0;
+        scheduler.schedule(&context, [&]() { ++calls; });
+        scheduler.schedule(&context, [&]() { ++calls; });
+        QCOMPARE(calls, 0);
+        QCoreApplication::processEvents();
+        QCOMPARE(calls, 1);
+        // Another one after it ran.
+        scheduler.schedule(&context, [&]() { ++calls; });
+        QCoreApplication::processEvents();
+        QCOMPARE(calls, 2);
+    }
+    {
+        // Queued before cleanup, events pumped after it started: dropped (the reviewer's 20/20 case).
+        SessionRetryScheduler scheduler;
+        bool isWsnetDestroyed = false;
+        int callsAfterCleanup = 0;
+        scheduler.schedule(&context, [&]() {
+            if (isWsnetDestroyed) {
+                ++callsAfterCleanup;
+            }
+        });
+        scheduler.shutdown();
+        isWsnetDestroyed = true;
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents();  // the disconnect's pump
+        }
+        QCOMPARE(callsAfterCleanup, 0);
+        // Requests made during cleanup (a state change while disconnecting): none.
+        scheduler.schedule(&context, [&]() { ++callsAfterCleanup; });
+        QCoreApplication::processEvents();
+        QCOMPARE(callsAfterCleanup, 0);
+        QVERIFY(scheduler.isShutDown());
+    }
+    {
+        // The context is destroyed with a call queued (the engine deleted): nothing runs.
+        SessionRetryScheduler scheduler;
+        int calls = 0;
+        {
+            QObject shortLived;
+            scheduler.schedule(&shortLived, [&]() { ++calls; });
+        }
+        QCoreApplication::processEvents();
+        QCOMPARE(calls, 0);
     }
 }

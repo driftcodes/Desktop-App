@@ -59,4 +59,5 @@ private slots:
     void testSettingsChangedDuringInitialCheckRetriesOnce();
     void testPinnedRequestKeepsTheRetryForTheEffectiveProxy();
     void testPinnedRequestRetryRespectsLoginState();
+    void testQueuedSessionRetryNeverRunsAfterShutdown();
 };
