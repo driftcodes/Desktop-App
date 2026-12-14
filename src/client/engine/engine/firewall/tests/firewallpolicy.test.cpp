@@ -1541,6 +1541,82 @@ void TestFirewallPolicy::testSocksProxyExceptions()
     QVERIFY(exceptions.getIPAddressesForFirewallForConnectedState().contains("192.168.1.20"));
 }
 
+void TestFirewallPolicy::testCustomRemoteExceptionFollowsProxyAndConfig()
+{
+    // Review of a6ffaec0, F6 finding 2, with the real FirewallExceptions: an advanced-parameters remote
+    // hostname resolved during a direct connection must not stay permitted once a proxy is selected,
+    // the remote is removed or changed, or its lookup fails.
+    using firewall_policy::CustomRemoteException;
+    using firewall_policy::customRemoteException;
+    const QString host = QStringLiteral("vpn.example.com");
+    const QString resolvedIp = QStringLiteral("203.0.113.7");
+    int lookups = 0;
+    QString nextLookup = resolvedIp;
+    const std::function<QString()> resolve = [&]() {
+        ++lookups;
+        return nextLookup;
+    };
+    FirewallExceptions exceptions = makeExceptions(false);
+    CustomRemoteException current;
+    // One reconciliation as the engine does it: compute, store, apply; true if the exceptions changed.
+    const auto reconcile = [&](const QString &h, bool isIp, bool isDomain, bool isProxy, bool atConnect) {
+        current = customRemoteException(h, isIp, isDomain, isProxy, current, atConnect ? &resolve : nullptr);
+        bool isChanged = false;
+        exceptions.setCustomRemoteIp(current.ip, isChanged);
+        return isChanged;
+    };
+    const auto isPermitted = [&](const QString &ip) {
+        return exceptions.getIPAddressesForFirewall().contains(ip) ||
+               exceptions.getIPAddressesForFirewallForConnectedState().contains(ip) ||
+               exceptions.getIPAddressesForNotConnectedState(false, true).contains(ip) ||
+               exceptions.getIPAddressesForNotConnectedState(true, true).contains(ip);
+    };
+
+    // Direct connection: resolved and permitted (direct-mode behaviour kept).
+    QVERIFY(reconcile(host, false, true, false, true));
+    QCOMPARE(lookups, 1);
+    QVERIFY(isPermitted(resolvedIp));
+    // The connection ends; nothing changes without a reason.
+    QVERIFY(!reconcile(host, false, true, false, false));
+    QVERIFY(isPermitted(resolvedIp));
+
+    // HTTP, then SOCKS5 selected: removed at once (the engine refreshes the firewall), no lookup.
+    for (const PROXY_OPTION option : {PROXY_OPTION_HTTP, PROXY_OPTION_SOCKS}) {
+        const int lookupsBefore = lookups;
+        exceptions.setProxyIP(types::ProxySettings(option, "127.0.0.1", 2080, "", ""));
+        QVERIFY(reconcile(host, false, true, true, false));
+        QVERIFY(!isPermitted(resolvedIp));
+        // The next connect through the proxy looks nothing up and adds nothing.
+        QVERIFY(!reconcile(host, false, true, true, true));
+        QCOMPARE(lookups, lookupsBefore);
+        QVERIFY(!isPermitted(resolvedIp));
+        // Proxy off again: nothing until the next direct connect resolves it.
+        exceptions.setProxyIP(types::ProxySettings());
+        QVERIFY(!reconcile(host, false, true, false, false));
+        QVERIFY(!isPermitted(resolvedIp));
+        QVERIFY(reconcile(host, false, true, false, true));
+        QVERIFY(isPermitted(resolvedIp));
+    }
+
+    // Remote removed from the advanced parameters.
+    QVERIFY(reconcile(QString(), false, false, false, false));
+    QVERIFY(!isPermitted(resolvedIp));
+    // Remote changed to another host: the old address is not kept for it.
+    QVERIFY(reconcile(host, false, true, false, true));
+    QVERIFY(reconcile(QStringLiteral("other.example.com"), false, true, false, false));
+    QVERIFY(!isPermitted(resolvedIp));
+    // A failed lookup leaves none (before: the previous address stayed).
+    QVERIFY(reconcile(host, false, true, false, true));
+    nextLookup.clear();
+    QVERIFY(reconcile(host, false, true, false, true));
+    QVERIFY(!isPermitted(resolvedIp));
+    // A literal IP is permitted as before, without a lookup.
+    const int before = lookups;
+    QVERIFY(reconcile(QStringLiteral("198.51.100.4"), true, false, false, true));
+    QCOMPARE(lookups, before);
+    QVERIFY(isPermitted(QStringLiteral("198.51.100.4")));
+}
+
 void TestFirewallPolicy::testCliDisconnectIgnoresLoginState()
 {
     // Before: refused with "not logged in" while a connection was up (run #29, invalid proxy).

@@ -2660,6 +2660,9 @@ void Engine::updateAdvancedParamsImpl()
         return;
     }
 
+    // A removed or changed advanced-parameters remote drops its old exception now (no lookup here).
+    reconcileCustomRemoteException(false);
+
     bool newOverrideUpdateChannel = ExtraConfig::instance().getOverrideUpdateChannelToInternal();
 
     // only trigger the check update if override changed
@@ -3613,51 +3616,48 @@ void Engine::updateFirewallSettings(bool forceTurnOn)
 
 void Engine::addCustomRemoteIpToFirewallIfNeed()
 {
-    QString ip;
-    QString strHost = ExtraConfig::instance().getRemoteIpFromExtraConfig();
-    if (!strHost.isEmpty())
-    {
-        if (NetworkingValidation::isIp(strHost))
-        {
-            ip = strHost;
-        }
-        else if (NetworkingValidation::isDomain(strHost) && isAnyProxySelected())
-        {
-            // Phase 2.1 F6 audit: no direct lookup by the engine while a proxy is selected. The connection
-            // reaches this remote through the proxy, whose address has the firewall exception, so the
-            // remote needs none of its own. (How OpenVPN itself resolves the name is a separate,
-            // documented limitation: docs/fork-handoff.md.)
-            qCInfo(LOG_BASIC) << "A proxy is selected: the extra-config remote hostname is not resolved directly";
-            ExtraConfig::instance().setDetectedIp("");
-        }
-        else if (NetworkingValidation::isDomain(strHost))
-        {
-            // make DNS-resolution for add IP to firewall exceptions
-            qCDebug(LOG_BASIC) << "Make DNS-resolution for" << strHost;
-            auto res = WSNet::instance()->dnsResolver()->lookupBlocked(strHost.toStdString(), IpFamily::kIpv4);
-            if (res->error()->isSuccess() && res->ips().size() > 0) {
-                qCDebug(LOG_BASIC) << "Resolved IP address for" << strHost << ":" << res->ips()[0];
-                ip = QString::fromStdString(res->ips()[0]);
-                ExtraConfig::instance().setDetectedIp(ip);
-            } else {
-                qCWarning(LOG_BASIC) << "Failed to resolve IP for" << strHost;
-                ExtraConfig::instance().setDetectedIp("");
-            }
-        }
-        else
-        {
-            ExtraConfig::instance().setDetectedIp("");
-        }
+    reconcileCustomRemoteException(true);
+}
 
-        if (!ip.isEmpty())
-        {
-            bool bChanged = false;
-            firewallExceptions_.setCustomRemoteIp(ip, bChanged);
-            if (bChanged)
-            {
-                updateFirewallSettings();
-            }
+void Engine::reconcileCustomRemoteException(bool isLookupAllowed)
+{
+    const QString host = ExtraConfig::instance().getRemoteIpFromExtraConfig();
+    const bool isIp = !host.isEmpty() && NetworkingValidation::isIp(host);
+    const bool isDomain = !host.isEmpty() && !isIp && NetworkingValidation::isDomain(host);
+    const bool isProxySelected = isAnyProxySelected();
+    if (isDomain && isProxySelected && isLookupAllowed) {
+        // Phase 2.1 F6 audit: no direct lookup by the engine while a proxy is selected. The connection
+        // reaches this remote through the proxy, whose address has the firewall exception, so the
+        // remote needs none of its own. (How OpenVPN itself resolves the name is a separate,
+        // documented limitation: docs/fork-handoff.md.)
+        qCInfo(LOG_BASIC) << "A proxy is selected: the extra-config remote hostname is not resolved directly";
+    }
+    const std::function<QString()> resolve = [&host]() {
+        // make DNS-resolution for add IP to firewall exceptions
+        qCDebug(LOG_BASIC) << "Make DNS-resolution for" << host;
+        auto res = WSNet::instance()->dnsResolver()->lookupBlocked(host.toStdString(), IpFamily::kIpv4);
+        if (res->error()->isSuccess() && res->ips().size() > 0) {
+            qCDebug(LOG_BASIC) << "Resolved IP address for" << host << ":" << res->ips()[0];
+            return QString::fromStdString(res->ips()[0]);
         }
+        qCWarning(LOG_BASIC) << "Failed to resolve IP for" << host;
+        return QString();
+    };
+    const firewall_policy::CustomRemoteException wanted = firewall_policy::customRemoteException(
+        host, isIp, isDomain, isProxySelected, customRemoteException_, isLookupAllowed ? &resolve : nullptr);
+    customRemoteException_ = wanted;
+    if (!host.isEmpty() && !isIp) {
+        ExtraConfig::instance().setDetectedIp(wanted.ip);
+    }
+
+    // Review of a6ffaec0, F6 finding 2: an exception that is no longer needed (proxy selected, remote
+    // removed or changed, failed lookup) is removed, not left in the lists.
+    bool isChanged = false;
+    firewallExceptions_.setCustomRemoteIp(wanted.ip, isChanged);
+    if (isChanged) {
+        qCInfo(LOG_BASIC) << "The advanced-parameters remote's firewall exception was"
+                          << (wanted.ip.isEmpty() ? "removed" : "updated");
+        updateFirewallSettings();
     }
 }
 
@@ -4076,6 +4076,9 @@ void Engine::applyEngineTrafficProxy()
         firewallExceptions_.setProxyIP(*update);
         updateFirewallSettings();
     }
+    // The advanced-parameters remote's exception follows the proxy (none for a hostname while one is
+    // selected); no lookup here.
+    reconcileCustomRemoteException(false);
     // With a proxy set, imported VPN endpoints are reached only through it: no direct DNS lookups,
     // pings or firewall exceptions for them before connecting.
     if (locationsModel_) {

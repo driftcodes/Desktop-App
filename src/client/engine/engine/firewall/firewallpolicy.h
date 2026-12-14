@@ -30,6 +30,43 @@ void leaveConnection(FirewallController &controller, FirewallExceptions &excepti
                      const std::function<QSet<QString>()> &notConnectedIps,
                      const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig);
 
+// The advanced-parameters "remote" and the firewall exception made for it (review of a6ffaec0, F6
+// finding 2): host is the configured remote it was made for, ip the address permitted ("" none).
+struct CustomRemoteException
+{
+    QString host;
+    QString ip;
+    bool operator==(const CustomRemoteException &o) const { return host == o.host && ip == o.ip; }
+};
+
+// The exception the configured remote needs now. Reconciled at every connect (resolve given: the only
+// place a hostname is looked up, and never while a proxy is selected), at proxy changes and when the
+// advanced parameters change (resolve null: no lookup). A hostname's address is kept only while it is
+// still the configured host, no proxy is selected and its last lookup succeeded; removed or changed
+// configuration, a proxy and a failed lookup all leave no exception. A literal IP is permitted as
+// before (configured by the user, no lookup involved).
+inline CustomRemoteException customRemoteException(const QString &host, bool isIp, bool isDomain, bool isProxySelected,
+                                                   const CustomRemoteException &current,
+                                                   const std::function<QString()> *resolve)
+{
+    if (host.isEmpty()) {
+        return {};
+    }
+    if (isIp) {
+        return {host, host};
+    }
+    if (!isDomain || isProxySelected) {
+        return {};
+    }
+    if (resolve != nullptr) {
+        return {host, (*resolve)()};
+    }
+    if (current.host == host) {
+        return current;
+    }
+    return {};
+}
+
 // With the firewall wanted on, a connection (and each attempt, and reporting it connected) needs it
 // applied completely and actually on: on Windows that includes the DNS baseline, without which the
 // helper holds the LAN permit back and reports it incomplete; a failed state query counts as not on.

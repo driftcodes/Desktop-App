@@ -618,6 +618,10 @@ private:
     void updateWsnetConnectivityState();
 
     void addCustomRemoteIpToFirewallIfNeed();
+    // Recomputes the advanced-parameters remote's firewall exception (firewall_policy::
+    // customRemoteException); isLookupAllowed: at connect only. Refreshes the firewall when it changed.
+    void reconcileCustomRemoteException(bool isLookupAllowed);
+    firewall_policy::CustomRemoteException customRemoteException_;
     void doConnect(bool bEmitAuthError);
     void doDisconnectRestoreStuff();
     // Puts the user's proxy back into wsnet (it is cleared while connected, when requests use the tunnel).
