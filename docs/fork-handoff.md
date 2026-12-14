@@ -100,7 +100,15 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, morning): the Windows test round with run #32 is done** (section 11.8; full
+**Latest (2026-12-14, after the reviewer's decision on N1-N3): the three findings are fixed, one commit
+each, and pushed; not built** (section 11.9). N1 `f1224e72`: the saved-session retry resets wsnet's
+failover state before it is sent. N2 `35744809`: an OpenVPN launch the restarting helper did not
+answer ends as a tunnel loss and is held by F1's mechanism. N3 `80d0466d`: a firewall request is
+tracked from the moment the frontend accepts it, and the latest one wins. The local suites pass
+(section 11.9); the Linux suites (`run_all.sh`) were not run. **Next: the reviewer's review of these
+commits.** No build, PR, merge, Phase 3 or F2 without the user's word.
+
+**Earlier (2026-12-14, morning): the Windows test round with run #32 is done** (section 11.8; full
 report `udp-socks-test/RUN32-RESULTS.md`, local). Items 1, 3, 6 and 8 pass; F6, F4's pending-on case,
 F5, the pinned proxy and the restart holds of R1a/R1b/R6a/R6b/R2 behave as designed. Three findings
 need the reviewer's decision:
@@ -1965,6 +1973,74 @@ at a time.
 State after the round: SOCKS5 127.0.0.1:2080, logged in, disconnected, firewall off (Auto), Connection
 Mode Manual / OpenVPN TCP 443, Advanced Parameters empty.
 
+### 11.9 Fixes for N1-N3 (2026-12-14, after the reviewer's decision)
+
+Each finding was checked against the code before it was changed; all three were confirmed. No
+disagreement with the reviewer's analysis. Not built; no build, PR or merge.
+
+**N1, `f1224e72`.** Confirmed in wsnet 1.5.43 (the pinned source is in `build/_deps/wsnet-src`, read
+only; the 11.8 note that it is not public was wrong). After a probe that finds all failovers failed
+without an earlier success, `ServerAPI_impl` stays in `kFailed`; every later request is answered
+`kFailoverFailed` (login `retCode = 1`) at once, without network activity, until `resetFailover()`.
+Only `Engine::setIgnoreSslErrors` called it. Fix: `Engine::onLoginRequestSent`, which every login send
+goes through right before `loginWithAuthHash` (the immediate retry, the uncached path and the deferred
+`tryLoginNextConnectOrDisconnect_` paths), calls `serverAPI()->resetFailover()` when
+`login_proxy::shouldResetFailoverBeforeSend(attempt)`: a saved-session retry that `SessionLoginRecovery`
+granted, with a usable proxy, and not during cleanup. wsnet runs every ServerAPI call as a post on its
+one io_context thread, so the reset runs before the session request; requests waiting for a probe are
+sent by the reset. Unchanged: one retry per failure, pinning, credentials-only changes, shutdown,
+cancellation, certificate checks (the reset does not set ignore-SSL). The user's own logins (password,
+2FA, signup) are never resent or reset. O-b: `windscribe-cli` now shows wsnet's message for
+`kSomeError` instead of "Unknown error"; the GUI is stock (it ignores login errors while the connect
+window shows).
+Test: `tools/wsnet-serverapi-tests/run_tests.ps1` builds wsnet's real `ServerAPI`, its probe executor and
+request classes against fake HTTP and failovers, with MSVC: the failed state is retained; a granted retry
+resets and really sends the session request (exactly one new request, success); a request waiting for
+the probe is answered after the reset; no reset for the user's logins, a second retry, a replaced
+attempt, a blocked proxy or after logout. 4/4; with the policy forced off, 2 tests fail (4 checks).
+
+**N2, `35744809`.** Confirmed: `funcRunOpenVPN` treated "not sent: the helper restarted" like a failed
+launch, retried twice 1 s apart (still refused before the restore) and ended with the launch error.
+Fix: `Helper_win::executeOpenVPN` reports whether the helper answered;
+`protection_report::classifyLaunchFailure` separates stopping, the helper's recovery (no answer), a
+rejected config (an error detail) and a retryable failure. On no answer the connector ends as a tunnel
+loss (no error), so the existing F1 hold keeps the session reconnecting, pinned to the same request, and
+`resumeDeferredAttempt` resumes it once after the confirmed restore; this works in either event order
+and for repeated restarts. Disconnect, a replacing request, shutdown and a failed restore keep the
+existing handling (cancel, reconnection cap). An unanswered launch may have started OpenVPN in the
+instance that went away: `protection_report::LaunchOutcome` makes the next launch send
+`executeTaskKill(OpenVPN)` first and launch only once that is answered, so no second process starts.
+Retry counts are unchanged.
+Tests: `scopedpermits.test.cpp` (MSVC, passes; with the no-answer case removed, 5 checks fail): the
+classification, the R3 sequence, R6a at 0.2 s, three restarts, cancel, a failed restore, kill-before-launch.
+Two connection-manager tests (`testUnansweredLaunchAfterResumeIsHeldAgain` for R3,
+`testUnansweredLaunchOfUserConnectIsHeld` for R6a) are in the Linux suite: syntax-checked here only.
+
+**N3, `80d0466d`.** Confirmed with the real `firewallrequest.h`: the engine's state and pending reports
+reach the frontend asynchronously, so a command before them reads the state from before the previous
+one. On, off, on ended off; off, on, off ended on; status and disconnect claimed the old state. The fix
+is in the frontend, so `cliAction` and `shouldForward` are unchanged: `firewall_request::RequestTracker`
+(in `FirewallStateHelper`) records each request when `Backend` sends it and numbers it; `Engine::firewallOn`
+and `firewallOff` emit `firewallRequestProcessed(sequence)` after the reports the request caused. While a
+request is outstanding the latest is shown and decided on as pending in its direction; an older one's
+report does not end it. Then the engine's own pending flags apply again, so an off or on the helper did
+not confirm stays "requested, not confirmed". Always On refuses off before anything is tracked; an
+outstanding off is not sent twice. The GUI toggle shows only the established state, as before.
+Test: `frontend-common/backend/tests/firewallrequests.test` (the real `FirewallStateHelper` and
+decisions, an engine stand-in on its own thread with delayed queued reports): both directions, an older
+report during a newer request, delayed, refused and lost requests, a helper restart, superseding
+requests, rapid GUI/CLI alternation, Always On. 14/14 (`run_firewallrequests_win.ps1`); with the tracker
+disabled, 8 fail. Also in `run_all.sh` (3c).
+
+Local results (MSVC, static Qt, on the final tree): wsnet session retry 4/4, scoped permits passed,
+firewall requests 14/14, firewallpolicy 51/51, firewallcontrollerwin 6/6, proxysettings 46/46 and 53/53
+(CLI). `/Zs` clean: `engine.cpp`, `backend.cpp`, `firewallstatehelper.cpp`, `localipcserver.cpp`,
+`openvpnconnection.cpp`, `helper_win.cpp`, `windscribe-cli/strings.cpp`, `connectionmanager.test.cpp`;
+moc clean on `engine.h` and the new test headers. Not run: `run_all.sh` (connectionmanager,
+openvpnconnection and the rest need Linux), connectivitydiagnostic and the CLI suite (unchanged code), a
+full build. Not done: N1's GUI message for O-b (stock), F2 (deferred), imported-profile hostname DNS
+(separate).
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2023,7 +2099,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after the run #32 test round; supersedes the paragraphs below):** read section 1
+**Current (2026-12-14, after the N1-N3 fixes; supersedes the paragraphs below):** read section 1
+(rules), section 4's first "Latest" paragraph and section 11.9. Wait for the reviewer's review of
+`f1224e72`, `35744809` and `80d0466d`, then the user's word. No build, PR, merge, Phase 3 or F2 work,
+and never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after the run #32 test round):** read section 1
 (rules), section 4's first "Latest" paragraph and section 11.8 (results, findings N1-N3). Wait for the
 reviewer's decision and the user's word before any fix; no build, PR, merge, Phase 3 or F2 work, and
 never cmake or ninja in the local `build/`.
