@@ -100,7 +100,14 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, after the reviewer's decision on N1-N3): the three findings are fixed, one commit
+**Latest (2026-12-14, after the review of `2a44341b`): N1, N3 and O-b were accepted for Windows
+retesting; the reviewer's four remaining findings (three N2 gaps and the Linux runner) are fixed, one
+commit each, and pushed; not built** (section 11.10): runner `4a37f0a7`, launch cleanup `1eb52ac8`,
+unanswered-attempt reason `2173adcb`, adapter creation `4489fb80`. Local suites pass; the
+connection-manager suite (Linux) was syntax-checked only. **Next: the reviewer's review of these
+commits.** No build, PR, merge, Phase 3 or F2 without the user's word.
+
+**Earlier (2026-12-14, after the reviewer's decision on N1-N3): the three findings are fixed, one commit
 each, and pushed; not built** (section 11.9). N1 `f1224e72`: the saved-session retry resets wsnet's
 failover state before it is sent. N2 `35744809`: an OpenVPN launch the restarting helper did not
 answer ends as a tunnel loss and is held by F1's mechanism. N3 `80d0466d`: a firewall request is
@@ -2041,6 +2048,79 @@ openvpnconnection and the rest need Linux), connectivitydiagnostic and the CLI s
 full build. Not done: N1's GUI message for O-b (stock), F2 (deferred), imported-profile hostname DNS
 (separate).
 
+### 11.10 Corrections after the review of `2a44341b` (2026-12-14)
+
+The reviewer accepted N1, N3 and O-b for Windows retesting (527 Qt checks and five portable suites
+passed after a temporary runner correction) and found three N2 gaps and a runner problem. Each was
+checked against the code first; all four were confirmed, none disputed. Not built.
+
+**Finding 4 (low), `4a37f0a7`.** `-Isrc/windscribe-cli` in `run_all.sh` (3c) made the CLI's `strings.h`
+shadow the system `<strings.h>` on Linux. The test now includes `windscribe-cli/clidisconnectgate.h`
+with `-Isrc` (`src/` holds only folders); the Windows script likewise. 14/14 here.
+
+**Finding 1 (high), `1eb52ac8`.** Confirmed: any non-empty kill reply (an explicit `success=false`,
+garbage) permitted the relaunch; the launch reply was read field by field, so a truncated "started"
+returned success with port and PID 0; `OpenVPNController::terminateProcess` returned success after a
+timed-out wait and closed the handle. Now:
+- `helper_answer::readComplete` reads every field and requires nothing left over;
+  `openvpn_launch::run` (the sequence `Helper_win::executeOpenVPN` runs, apart from the pipe) launches
+  after an unknown outcome only on a complete kill reply that says success. The launch reply is
+  "started" only when complete, success, port 1-65535 and PID non-zero; otherwise a failure with an
+  unknown outcome (the next launch ends what it may have started first). The success flag is read as
+  its byte and must be 0 or 1 (a bool would assert in Boost's debug check).
+- No answer stays the helper's recovery (held); a cleanup the helper answers and does not confirm is an
+  answered failure: two retries, then the launch error, so a healthy helper that cannot end the process
+  does not loop. Cleanup, launch and recording the outcome are under one lock.
+- Helper: `terminateProcess` is true only if the process had exited or exited within the wait after
+  `TerminateProcess` (`protection_report::classifyProcessEnd`); otherwise false with the handle kept,
+  and `executeTaskKill` falls back to the unchanged installed-path check (only Windscribe's
+  `openvpn.exe`), true only once every such process has exited. No new permissions.
+- Not changed: a launch the helper reports as failed after it could not end what it spawned in time
+  (its own `terminateProcess` in `runOpenvpn`) is still a known failure to the engine; the helper keeps
+  the handle, but the next `createAdapter` closes it. Rare (a 5 s termination timeout); recorded.
+
+**Finding 2 (medium), `2173adcb`.** Confirmed: the hold was decided from the helper check when the
+queued `disconnected()` was handled; a restore completed in between left no trace. Now
+`IConnection::isEndedByHelperRecovery()` carries the connector's reason (set before the event, read
+before the connector is retired); `shouldHoldSessionAfterTunnelLoss(active, restarting, reason)` keeps
+the session in reconnecting either way: held and resumed once if the recovery is outstanding, started
+at once (once) if it is already confirmed (the recovery hold is then false). Disconnect, shutdown, a
+retired connector's event, a new request, a failed restore (held until the reconnection cap) and an
+end without the reason are unchanged. The immediate start after a confirmed restore is bounded by the
+reconnection cap, with no extra delay.
+
+**Finding 3 (medium), `4489fb80`.** Confirmed: an unanswered `createOpenVpnAdapter` read as "not
+created" and ended with `kAdapterNotInstalled`. Now it returns `AdapterSetup` (no reply:
+`kHelperRecovering`; a reported failure or an unreadable reply: `kFailed`); `funcFailAdapterSetup` ends
+the former with the helper-recovery reason (held as above) and keeps the adapter error for the latter.
+A creation cut short is removed by the attempt's teardown and, at the latest, by the next creation (the
+helper deletes a leftover adapter by name first); the old connector is deleted, its destructor waiting
+for its thread, before the next dial, as for every redial. The adapter cleanup itself is unchanged (F2
+stays deferred). Not covered: the DNS leak filter step for an unproxied OpenVPN session (after the
+adapter) still reads no answer as a failed filter (`kDnsLeakProtectionFailed`); the user's proxied
+setup skips that step. Recorded, not changed.
+
+Tests and results (MSVC, static Qt, final tree `4489fb80`):
+- `src/client/engine/engine/helper/tests/openvpnlaunch.test.cpp` (new; `run_openvpnlaunch_win.ps1`,
+  `run_all.sh`): real `serializeResult` replies for launch (started, failed, missing, truncated at every
+  length, malformed, trailing bytes, invalid flag, no port or PID), cleanup (confirmed, missing, failed,
+  malformed, truncated, invalid flag) and adapter creation; a simulated helper never runs two OpenVPN;
+  a failing cleanup ends after the bounded retries. 5/5. Controls: the old "any reply" cleanup rule
+  fails 7 checks; the old partial read fails the truncated cases; no answer as "failed" fails the
+  adapter case.
+- scopedpermits: passed (reply, cleanup, process-end, hold and adapter rules). Controls: a timed-out
+  wait as success fails; no answer as adapter failure fails.
+- Connection-manager suite (Linux only; syntax-checked and moc'd here, not run): both event orders for
+  OpenVPN TCP through HTTP and SOCKS5, for the user's connect (R6a) and a resumed attempt (R3); a bare
+  end after a completed restore still ends (control); four restarts alternating the orders; a
+  disconnect before the event is handled; an unanswered adapter creation held then cancelled; a genuine
+  adapter error still ends.
+- Unchanged and passing: firewall requests 14/14, wsnet session retry 4/4, firewallpolicy 51/51,
+  firewallcontrollerwin 6/6, proxysettings 46/46 and 53/53 (CLI). `/Zs` clean: `helper_win.cpp`,
+  `openvpnconnection.cpp`, `connectionmanager.cpp`, `connectionmanager.test.cpp`, helper
+  `openvpncontroller.cpp`, `process_command.cpp`.
+- Not run: `run_all.sh` (Linux), a full build.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2099,7 +2179,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after the N1-N3 fixes; supersedes the paragraphs below):** read section 1
+**Current (2026-12-14, after the corrections to the review of `2a44341b`; supersedes the paragraphs
+below):** read section 1 (rules), section 4's first "Latest" paragraph and section 11.10. Wait for the
+reviewer's review of `4a37f0a7`, `1eb52ac8`, `2173adcb` and `4489fb80`, then the user's word. No build,
+PR, merge, Phase 3 or F2 work, and never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after the N1-N3 fixes):** read section 1
 (rules), section 4's first "Latest" paragraph and section 11.9. Wait for the reviewer's review of
 `f1224e72`, `35744809` and `80d0466d`, then the user's word. No build, PR, merge, Phase 3 or F2 work,
 and never cmake or ninja in the local `build/`.
