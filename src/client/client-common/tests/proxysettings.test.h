@@ -52,4 +52,7 @@ private slots:
     void testUnreachableProxyRetriedOnceWhenItAnswers();
     void testUnreachableProxyRetryEligibility();
     void testProxyCheckAddress();
+    void testRetryKeepsItsIdentityWhileOffline();
+    void testRetryIdentityCancelledByLogoutOrNewerLogin();
+    void testStaleProxyCheckIsIgnored();
 };

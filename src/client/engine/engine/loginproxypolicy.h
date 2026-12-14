@@ -76,6 +76,25 @@ private:
     bool isConfirmed_ = false;
 };
 
+// Review of a6ffaec0, F3 finding 5: what a proxy reachability check was started for. Its result is
+// used only for that: the same login generation, the same retry state (SessionLoginRecovery::epoch)
+// and the same proxy (option, address and port of the requests' proxy).
+struct ProxyCheckTicket
+{
+    uint64_t generation = 0;
+    uint64_t epoch = 0;
+    std::string proxy;
+    bool operator==(const ProxyCheckTicket &o) const
+    {
+        return generation == o.generation && epoch == o.epoch && proxy == o.proxy;
+    }
+};
+// A periodic check's result may make the waiting retry now only when it is the current wait's.
+inline bool isPollResultCurrent(const ProxyCheckTicket &started, const ProxyCheckTicket &now, bool isWaitingForReachable)
+{
+    return isWaitingForReachable && started == now;
+}
+
 // One login, signup or session login the engine started: what it was and the proxy it started with.
 // Its result is judged by these, not by what the engine is doing (or how the proxy is set) when the
 // result arrives.
@@ -109,14 +128,19 @@ class SessionLoginRecovery
 {
 public:
     // A login starts. A login of the user's own replaces a session login waiting for the proxy fix.
+    // Review of a6ffaec0, F3 finding 4: the retry takeRetry granted keeps its identity until its request
+    // is really sent, also when it waits for the network: the next session login started is that
+    // retry. Any login started first (the user's own) replaces it; a logout cancels it.
     LoginAttempt onLoginStarted(LoginKind kind, bool isProxyBlocked, bool isRetry = false)
     {
         isPending_ = false;
+        ++epoch_;
         LoginAttempt a;
         a.id = ++lastId_;
         a.kind = kind;
         a.isProxyBlocked = isProxyBlocked;
-        a.isRetry = isRetry;
+        a.isRetry = isRetry || (isRetryOutstanding_ && kind == LoginKind::kSession);
+        isRetryOutstanding_ = false;
         inFlight_.push_back(a);
         return a;
     }
@@ -142,6 +166,7 @@ public:
         }
         isPending_ = true;
         isWaitingForReachable_ = false;
+        ++epoch_;
     }
     // Phase 2.1: the attributed attempt failed because its (valid) proxy did not answer (confirmed by
     // the engine's check). The same rule: a session login only, once, unambiguous. It is made again
@@ -153,10 +178,15 @@ public:
         }
         isPending_ = true;
         isWaitingForReachable_ = true;
+        ++epoch_;
     }
     // The proxy settings changed (really changed): a retry waiting for the old proxy to answer waits
     // for the new settings to be usable instead.
-    void onProxySettingsChanged() { isWaitingForReachable_ = false; }
+    void onProxySettingsChanged()
+    {
+        isWaitingForReachable_ = false;
+        ++epoch_;
+    }
     // Whether the engine should keep checking whether the proxy answers (no API request is made by it).
     bool isWaitingForReachable() const { return isPending_ && isWaitingForReachable_; }
     // Logout, or a login cancelled by the user: nothing is made again, and no result of a login
@@ -165,7 +195,9 @@ public:
     {
         isPending_ = false;
         isWaitingForReachable_ = false;
+        isRetryOutstanding_ = false;
         inFlight_.clear();
+        ++epoch_;
     }
     // The proxy settings changed, or the proxy answers again: whether to make the one session login
     // now. isSessionConfirmed: confirmed by the server in this run (SessionConfirmation), not merely
@@ -181,6 +213,8 @@ public:
         }
         isPending_ = false;
         isWaitingForReachable_ = false;
+        isRetryOutstanding_ = true;
+        ++epoch_;
         return true;
     }
     // Review round 5, 3: an attempt whose result was discarded (a token result of an attempt that was
@@ -200,8 +234,16 @@ public:
     size_t inFlight() const { return inFlight_.size(); }
     // The id of the last login started (a reachability check's result is stale once it changes).
     uint64_t lastAttemptId() const { return lastId_; }
+    // A retry granted by takeRetry whose request has not been sent yet (it waits for the network).
+    bool isRetryOutstanding() const { return isRetryOutstanding_; }
+    // Review of a6ffaec0, F3 finding 5: changes with every change of the retry's state (a wait begins,
+    // the settings change, a retry is taken, a login starts, a logout). A proxy check started during
+    // one wait is current only while it has not changed (ProxyCheckTicket).
+    uint64_t epoch() const { return epoch_; }
 
 private:
+    bool isRetryOutstanding_ = false;
+    uint64_t epoch_ = 0;
     bool isPending_ = false;
     bool isWaitingForReachable_ = false;
     uint64_t lastId_ = 0;

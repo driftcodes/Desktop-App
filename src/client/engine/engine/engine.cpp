@@ -3312,10 +3312,10 @@ void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QSt
 
 login_proxy::LoginAttempt Engine::onLoginRequestSent(login_proxy::LoginKind kind)
 {
+    // The retry granted earlier (also one that waited for the network) is the next session login sent
+    // (SessionLoginRecovery::onLoginStarted); any other login started first replaces it.
     const types::ProxySettings proxy = requestProxySettings();
-    const bool isRetry = isNextLoginRetry_ && kind == login_proxy::LoginKind::kSession;
-    isNextLoginRetry_ = false;
-    return sessionLoginRecovery_.onLoginStarted(kind, proxy.isProxyEnabled() && !proxy.isValid(), isRetry);
+    return sessionLoginRecovery_.onLoginStarted(kind, proxy.isProxyEnabled() && !proxy.isValid());
 }
 
 void Engine::retireLoginCredentials()
@@ -3927,7 +3927,8 @@ void Engine::retryBlockedSessionLogin(bool isProxyReachable)
         return;
     }
     qCInfo(LOG_BASIC) << "The proxy is usable again; logging in with the saved session (once)";
-    isNextLoginRetry_ = true;  // once: if this one fails as well, it is not made again
+    // Once: if this one fails as well, it is not made again. It stays the retry until it is sent, also
+    // when it waits for the network (review of a6ffaec0, F3 finding 4).
     if (isLoggedIn_) {
         // The saved session is shown already: only the session request is made again (the cached
         // account is not applied a second time).
@@ -3940,7 +3941,16 @@ void Engine::retryBlockedSessionLogin(bool isProxyReachable)
     } else {
         loginImpl(true, QString(), QString(), QString());
     }
-    isNextLoginRetry_ = false;
+}
+
+login_proxy::ProxyCheckTicket Engine::proxyCheckTicket() const
+{
+    const types::ProxySettings proxy = requestProxySettings();
+    login_proxy::ProxyCheckTicket ticket;
+    ticket.generation = loginWork_.generation();
+    ticket.epoch = sessionLoginRecovery_.epoch();
+    ticket.proxy = QStringLiteral("%1|%2|%3").arg(static_cast<int>(proxy.option())).arg(proxy.address()).arg(proxy.getPort()).toStdString();
+    return ticket;
 }
 
 QString Engine::proxyCheckAddress() const
@@ -3980,9 +3990,10 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
     // newer login meanwhile makes it stale: it is then dropped (the newer one reports its own result).
     const uint64_t generation = loginWork_.generation();
     const uint64_t lastAttempt = sessionLoginRecovery_.lastAttemptId();
+    const std::string checkedProxy = proxyCheckTicket().proxy;
     checkProxyReachability(address, requestProxySettings().getPort(),
-                           [this, reportAsBefore, generation, lastAttempt, isResultTaken, attempt,
-                            isUnambiguous](login_proxy::ProxyReachability reachability) {
+                           [this, reportAsBefore, generation, lastAttempt, isResultTaken, attempt, isUnambiguous,
+                            checkedProxy](login_proxy::ProxyReachability reachability) {
         if (loginWork_.generation() != generation || sessionLoginRecovery_.lastAttemptId() != lastAttempt) {
             qCInfo(LOG_BASIC) << "A proxy check for a login that was cancelled or replaced; ignored";
             return;
@@ -4000,6 +4011,15 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
                         "Windscribe cannot reach the proxy server set in Preferences > Connection > Proxy "
                         "Settings. Check that the proxy is running and its address and port are correct, or "
                         "turn the proxy off.");
+        if (proxyCheckTicket().proxy != checkedProxy) {
+            // Review of a6ffaec0, F3 finding 5: the settings changed during the check; its result is
+            // about the old proxy only. The retry is tried once with the new settings (when usable),
+            // as for any change, and the old proxy is not polled.
+            qCInfo(LOG_BASIC) << "The proxy settings changed during the proxy check; the new settings are tried";
+            sessionLoginRecovery_.onProxySettingsChanged();
+            retryBlockedSessionLogin();
+            return;
+        }
         if (sessionLoginRecovery_.isWaitingForReachable()) {
             if (!proxyReachabilityTimer_) {
                 proxyReachabilityTimer_ = new QTimer(this);
@@ -4048,15 +4068,20 @@ void Engine::onProxyReachabilityPoll()
     }
     const QString address = proxyCheckAddress();
     if (address.isEmpty()) {
-        // The proxy is no longer one that is checked (changed meanwhile): it is tried once instead.
+        // The proxy is no longer one that is checked (changed meanwhile): it is tried once instead,
+        // without a claim that it answers.
         proxyReachabilityTimer_->stop();
-        retryBlockedSessionLogin(true);
+        retryBlockedSessionLogin();
         return;
     }
     isProxyCheckInFlight_ = true;
-    checkProxyReachability(address, requestProxySettings().getPort(), [this](login_proxy::ProxyReachability reachability) {
+    // Review of a6ffaec0, F3 finding 5: the result is bound to this wait, login generation and proxy.
+    const login_proxy::ProxyCheckTicket ticket = proxyCheckTicket();
+    checkProxyReachability(address, requestProxySettings().getPort(), [this, ticket](login_proxy::ProxyReachability reachability) {
         isProxyCheckInFlight_ = false;
-        if (reachability == login_proxy::ProxyReachability::kReachable) {
+        if (!login_proxy::isPollResultCurrent(ticket, proxyCheckTicket(), sessionLoginRecovery_.isWaitingForReachable())) {
+            qCInfo(LOG_BASIC) << "A proxy check of an earlier wait, login or proxy setting; ignored";
+        } else if (reachability == login_proxy::ProxyReachability::kReachable) {
             qCInfo(LOG_BASIC) << "The proxy answers again";
             retryBlockedSessionLogin(true);
         }

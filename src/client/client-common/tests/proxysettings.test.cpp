@@ -1076,3 +1076,206 @@ void TestProxySettings::testProxyCheckAddress()
 }
 
 QTEST_MAIN(TestProxySettings)
+
+namespace {
+// The engine's session-retry flow around SessionLoginRecovery (Engine::retryBlockedSessionLogin,
+// loginImpl, the deferred login on network return, VPN connect or disconnect), counting the session
+// requests sent. Review of a6ffaec0, F3 finding 4.
+struct RetryFlow
+{
+    login_proxy::SessionLoginRecovery recovery;
+    bool isOnline = true;
+    bool isDeferred = false;  // Engine::tryLoginNextConnectOrDisconnect_
+    int sessionRequests = 0;
+    login_proxy::LoginAttempt lastSent;
+
+    void send()
+    {
+        lastSent = recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
+        ++sessionRequests;
+    }
+    void retry(bool isProxyReachable)
+    {
+        if (!recovery.takeRetry(true, true, false, isProxyReachable)) {
+            return;
+        }
+        if (isOnline) {
+            send();
+        } else {
+            isDeferred = true;
+        }
+    }
+    // Network return, VPN connected or disconnected: the deferred session login is sent.
+    void dispatchDeferred()
+    {
+        if (isDeferred) {
+            isDeferred = false;
+            send();
+        }
+    }
+    // The last request failed because the proxy did not answer (confirmed by the check).
+    void failUnreachable()
+    {
+        login_proxy::LoginAttempt attempt;
+        bool isUnambiguous = false;
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+        recovery.onProxyUnreachable(attempt, isUnambiguous);
+    }
+};
+} // namespace
+
+void TestProxySettings::testRetryKeepsItsIdentityWhileOffline()
+{
+    // The reviewer's sequence: an unreachable-proxy failure, the proxy corrected while offline, the
+    // network returns, and the retry fails the same way. One request after the correction, not two.
+    for (int trigger = 0; trigger < 3; ++trigger) {  // network return, VPN connect, VPN disconnect
+        RetryFlow flow;
+        flow.send();
+        flow.failUnreachable();
+        QVERIFY(flow.recovery.isWaitingForReachable());
+
+        flow.isOnline = false;
+        flow.recovery.onProxySettingsChanged();
+        flow.retry(false);
+        QVERIFY(flow.isDeferred);
+        QCOMPARE(flow.sessionRequests, 1);
+        QVERIFY(flow.recovery.isRetryOutstanding());
+
+        flow.isOnline = true;
+        flow.dispatchDeferred();
+        QCOMPARE(flow.sessionRequests, 2);
+        QVERIFY(flow.lastSent.isRetry);  // still the retry once really sent
+        QVERIFY(!flow.recovery.isRetryOutstanding());
+
+        // The retry fails again: nothing more is made, whatever the proxy does next.
+        flow.failUnreachable();
+        QVERIFY(!flow.recovery.isPending());
+        QVERIFY(!flow.recovery.isWaitingForReachable());
+        flow.retry(true);
+        flow.recovery.onProxySettingsChanged();
+        flow.retry(false);
+        flow.dispatchDeferred();
+        QCOMPARE(flow.sessionRequests, 2);
+    }
+}
+
+void TestProxySettings::testRetryIdentityCancelledByLogoutOrNewerLogin()
+{
+    // Logout while the retry waits for the network: it is not the retry any more (and the engine drops
+    // the deferred login).
+    {
+        RetryFlow flow;
+        flow.send();
+        flow.failUnreachable();
+        flow.isOnline = false;
+        flow.recovery.onProxySettingsChanged();
+        flow.retry(false);
+        QVERIFY(flow.recovery.isRetryOutstanding());
+        flow.recovery.onLogout();
+        flow.isDeferred = false;  // Engine::cancelLoginWork
+        QVERIFY(!flow.recovery.isRetryOutstanding());
+        flow.isOnline = true;
+        flow.dispatchDeferred();
+        QCOMPARE(flow.sessionRequests, 1);
+        // A later login of the saved session is an ordinary one.
+        flow.send();
+        QVERIFY(!flow.lastSent.isRetry);
+    }
+    // A newer login of the user's own replaces it.
+    {
+        RetryFlow flow;
+        flow.send();
+        flow.failUnreachable();
+        flow.isOnline = false;
+        flow.recovery.onProxySettingsChanged();
+        flow.retry(false);
+        const login_proxy::LoginAttempt own = flow.recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
+        QVERIFY(!own.isRetry);
+        QVERIFY(!flow.recovery.isRetryOutstanding());
+    }
+}
+
+void TestProxySettings::testStaleProxyCheckIsIgnored()
+{
+    // Review of a6ffaec0, F3 finding 5: a periodic check's result counts only for the wait, login
+    // generation and proxy it was started for.
+    using login_proxy::ProxyCheckTicket;
+    login_proxy::SessionLoginRecovery recovery;
+    uint64_t generation = 1;
+    std::string proxy = "2|127.0.0.1|2080";
+    const auto ticket = [&]() {
+        ProxyCheckTicket t;
+        t.generation = generation;
+        t.epoch = recovery.epoch();
+        t.proxy = proxy;
+        return t;
+    };
+    unreachableOne(recovery, login_proxy::LoginKind::kSession);
+    const ProxyCheckTicket first = ticket();
+    QVERIFY(login_proxy::isPollResultCurrent(first, ticket(), recovery.isWaitingForReachable()));
+
+    // Logout and a newer session (a new proxy that never answered) waiting in turn: the earlier
+    // session's delayed check must not make its retry.
+    recovery.onLogout();
+    ++generation;
+    proxy = "1|127.0.0.1|3128";
+    unreachableOne(recovery, login_proxy::LoginKind::kSession);
+    QVERIFY(recovery.isWaitingForReachable());
+    QVERIFY(!login_proxy::isPollResultCurrent(first, ticket(), recovery.isWaitingForReachable()));
+
+    // The same proxy and generation, but a newer wait (another login failed meanwhile).
+    const ProxyCheckTicket second = ticket();
+    recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    QVERIFY(recovery.onResult(attempt, isUnambiguous));
+    recovery.onProxyUnreachable(attempt, isUnambiguous);
+    QVERIFY(!login_proxy::isPollResultCurrent(second, ticket(), recovery.isWaitingForReachable()));
+
+    // The proxy settings change during the check (also to the same values: the epoch moves).
+    unreachableOne(recovery, login_proxy::LoginKind::kSession);
+    const ProxyCheckTicket third = ticket();
+    recovery.onProxySettingsChanged();
+    QVERIFY(!login_proxy::isPollResultCurrent(third, ticket(), recovery.isWaitingForReachable()));
+    // A different proxy alone, or a different login generation alone, makes it stale as well.
+    ProxyCheckTicket otherProxy = third;
+    otherProxy.proxy = "2|127.0.0.1|2081";
+    QVERIFY(!(otherProxy == third));
+    ProxyCheckTicket otherGeneration = third;
+    ++otherGeneration.generation;
+    QVERIFY(!(otherGeneration == third));
+
+    // Every change of the retry's state moves the epoch on its own.
+    login_proxy::SessionLoginRecovery each;
+    uint64_t epoch = each.epoch();
+    const auto moved = [&]() {
+        const bool isMoved = each.epoch() != epoch;
+        epoch = each.epoch();
+        return isMoved;
+    };
+    each.onLoginStarted(login_proxy::LoginKind::kSession, true);
+    QVERIFY(moved());
+    QVERIFY(each.onResult(attempt, isUnambiguous));
+    QVERIFY(!moved());  // a result alone changes nothing
+    each.onBlocked(attempt, isUnambiguous);
+    QVERIFY(moved());
+    each.onProxySettingsChanged();
+    QVERIFY(moved());
+    each.onLogout();
+    QVERIFY(moved());
+    each.onLoginStarted(login_proxy::LoginKind::kSession, false);
+    QVERIFY(moved());
+    QVERIFY(each.onResult(attempt, isUnambiguous));
+    each.onProxyUnreachable(attempt, isUnambiguous);
+    QVERIFY(moved());
+    QVERIFY(each.takeRetry(true, true, false, true));
+    QVERIFY(moved());
+    // A taken retry: its check is over.
+    login_proxy::SessionLoginRecovery taken;
+    unreachableOne(taken, login_proxy::LoginKind::kSession);
+    const uint64_t before = taken.epoch();
+    QVERIFY(taken.takeRetry(true, true, false, true));
+    QVERIFY(taken.epoch() != before);
+    QVERIFY(!login_proxy::isPollResultCurrent(ProxyCheckTicket{1, before, proxy}, ProxyCheckTicket{1, taken.epoch(), proxy},
+                                              taken.isWaitingForReachable()));
+}

@@ -576,7 +576,6 @@ private:
                                  const std::vector<float> &captchaTrailY);
     void sendDeferredTokenRequest();
     // The next session login is the one retry after the proxy was fixed (see SessionLoginRecovery).
-    bool isNextLoginRetry_ = false;
     // A login request goes out now: recorded with its kind and the proxy it starts with.
     login_proxy::LoginAttempt onLoginRequestSent(login_proxy::LoginKind kind);
     // A token result that ended its attempt for good: its credentials are retired (review round 5, 3).
@@ -598,6 +597,8 @@ private:
     void checkProxyReachability(const QString &address, uint port, std::function<void(login_proxy::ProxyReachability)> done);
     // While a session retry waits for the proxy to answer: the proxy is checked every few seconds.
     void onProxyReachabilityPoll();
+    // What a proxy check is made for (login_proxy::ProxyCheckTicket).
+    login_proxy::ProxyCheckTicket proxyCheckTicket() const;
     QTimer *proxyReachabilityTimer_ = nullptr;
     bool isProxyCheckInFlight_ = false;
     // Phase 2.1 F3: the session confirmed by the server in this run (not just shown from the saved one).
