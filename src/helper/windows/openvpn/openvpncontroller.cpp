@@ -98,7 +98,7 @@ void OpenVPNController::release()
 
 bool OpenVPNController::createAdapter(bool useDCODriver)
 {
-    openVpnProcess_.closeHandle();
+    releaseHandleIfEnded();
 
     // Adapter state does not survive helper restarts, so don't trust adapterCreated_ here: always
     // delete any leftover adapter by name, or the create below can collide with it and OpenVPN may
@@ -132,8 +132,9 @@ bool OpenVPNController::createAdapter(bool useDCODriver)
 void OpenVPNController::removeAdapter()
 {
     msgChannel_.stop();
-    // The OpenVPN process has been (or is being) torn down; release the retained handle.
-    openVpnProcess_.closeHandle();
+    // The OpenVPN process has been (or is being) torn down; release the retained handle once it has
+    // exited (kept while it may run, so the next launch ends it first).
+    releaseHandleIfEnded();
 
     if (adapterCreated_) {
         adapterCreated_ = false;
@@ -141,7 +142,21 @@ void OpenVPNController::removeAdapter()
     }
 }
 
+void OpenVPNController::releaseHandleIfEnded()
+{
+    if (openVpnProcess_.isValid() && !openVpnProcess_.isSignaled()) {
+        spdlog::warn("OpenVPNController: the OpenVPN process has not exited; its handle is kept");
+        return;
+    }
+    openVpnProcess_.closeHandle();
+}
+
 bool OpenVPNController::terminateProcess()
+{
+    return endProcess() == protection_report::ProcessEnd::kEnded;
+}
+
+protection_report::ProcessEnd OpenVPNController::endProcess()
 {
     // Review of 2a44341b, finding 1: true only when the process this handle refers to has ended. A failed
     // TerminateProcess or a wait that timed out or failed is not an end: false, and the handle is kept
@@ -169,10 +184,10 @@ bool OpenVPNController::terminateProcess()
     msgChannel_.stop();
     const auto end = protection_report::classifyProcessEnd(hasHandle, hadExited, isTerminateOk, hasExitedInWait);
     if (end == protection_report::ProcessEnd::kNotEnded) {
-        return false;  // the handle stays: the process may still run
+        return end;  // the handle stays: the process may still run
     }
     openVpnProcess_.closeHandle();
-    return end == protection_report::ProcessEnd::kEnded;
+    return end;
 }
 
 void OpenVPNController::deleteAdapter(bool bestEffort)
@@ -197,8 +212,19 @@ ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::
     outDetail.clear();
 
     msgChannel_.stop();
-    // Release any handle from a previous run before launching a new process.
-    openVpnProcess_.closeHandle();
+    // Review of d0b6d0ab, finding 1: a process from an earlier launch that is still held is ended first
+    // (it is this helper's own, by its handle); while its end is not confirmed no other is started, and
+    // the reply carries its PID so the engine asks for the kill again before its next launch.
+    if (openVpnProcess_.isValid() && !openVpnProcess_.isSignaled()) {
+        spdlog::warn("runOpenvpn: an OpenVPN from an earlier launch still runs; ending it first");
+    }
+    const unsigned long previousPid = openVpnProcess_.isValid() ? ::GetProcessId(openVpnProcess_.getHandle()) : 0;
+    if (!protection_report::mayLaunchOver(endProcess())) {
+        spdlog::error("runOpenvpn: the earlier OpenVPN (pid {}) has not ended; not starting another", previousPid);
+        ExecuteCmdResult blocked;
+        blocked.processId = previousPid != 0 ? previousPid : 1;  // non-zero: the engine requires a kill first
+        return blocked;
+    }
 
     wsl::Win32Handle userToken;
     if (!Utils::getPipeClientPrimaryToken(clientPipe, userToken.data())) {
@@ -260,14 +286,12 @@ ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::
 
     if (!msgChannel_.start(openVpnProcess_.getHandle())) {
         spdlog::error("runOpenvpn: could not start msg-channel worker");
-        if (openVpnProcess_.isValid()) {
-            if (!::TerminateProcess(openVpnProcess_.getHandle(), 1)) {
-                spdlog::error("runOpenvpn: TerminateProcess failed: {}", ::GetLastError());
-            }
-            openVpnProcess_.closeHandle();
-        }
+        // Review of d0b6d0ab, finding 1: ended on its handle and waited for; the handle is kept and the
+        // PID reported while the end is not confirmed (before: TerminateProcess, then the handle closed).
+        const auto end = endProcess();
         msgChannel_.stop();
         res.success = false;
+        res.processId = protection_report::failedLaunchPid(res.processId, end);
         return res;
     }
 
@@ -278,8 +302,11 @@ ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::
         spdlog::error("Could not resolve OpenVPN management port for pid {}", res.processId);
         // Kill the process we just launched; without a resolvable management port it is unusable.
         // resolveManagementPort already read the early-exit log, so the kill cannot race the read.
-        terminateProcess();
+        // Review of d0b6d0ab, finding 1: the PID is reported only while its end is not confirmed (an
+        // early exit with a fatal line has ended: PID 0, the detail kept).
+        const auto end = endProcess();
         res.success = false;
+        res.processId = protection_report::failedLaunchPid(res.processId, end);
         return res;
     }
 

@@ -790,9 +790,14 @@ inline LaunchFailure classifyLaunchFailure(bool isStopping, bool isAnswered, boo
 //  - kNoAnswer: no reply (pipe lost, or refused before this client's restore): the helper's recovery;
 //  - kUnknown: a reply that could not be read completely, or "started" without a usable port or PID:
 //    OpenVPN may or may not run;
-//  - kFailed: a complete reply that says it did not start (the helper ended what it had spawned);
+//  - kFailed: a complete reply that says it did not start, with PID 0: nothing was created, or what was
+//    created has ended (review of d0b6d0ab, finding 1: the helper reports the PID of a failed launch
+//    only while its process may still run);
+//  - kFailedProcessMayRun: a complete reply that says it did not start, with a PID: the process created
+//    for it was not confirmed ended (a failed message channel or management port, then a termination
+//    that failed or timed out). Its detail is kept, and the next launch ends it first;
 //  - kStarted: a complete reply with the port and PID.
-enum class LaunchReply { kNoAnswer, kUnknown, kFailed, kStarted };
+enum class LaunchReply { kNoAnswer, kUnknown, kFailed, kFailedProcessMayRun, kStarted };
 inline LaunchReply classifyLaunchReply(bool isAnswered, bool isComplete, bool isSuccess, unsigned int port,
                                        unsigned long pid)
 {
@@ -803,7 +808,7 @@ inline LaunchReply classifyLaunchReply(bool isAnswered, bool isComplete, bool is
         return LaunchReply::kUnknown;
     }
     if (!isSuccess) {
-        return LaunchReply::kFailed;
+        return pid == 0 ? LaunchReply::kFailed : LaunchReply::kFailedProcessMayRun;
     }
     return port == 0 || port > 65535 || pid == 0 ? LaunchReply::kUnknown : LaunchReply::kStarted;
 }
@@ -829,7 +834,8 @@ class LaunchOutcome
 public:
     void onLaunchReply(LaunchReply reply)
     {
-        if (reply == LaunchReply::kNoAnswer || reply == LaunchReply::kUnknown) {
+        if (reply == LaunchReply::kNoAnswer || reply == LaunchReply::kUnknown ||
+            reply == LaunchReply::kFailedProcessMayRun) {
             isUnknown_ = true;
         }
     }
@@ -875,6 +881,20 @@ inline ProcessEnd classifyProcessEnd(bool hasHandle, bool hadExited, bool isTerm
         return ProcessEnd::kEnded;
     }
     return isTerminateOk && hasExitedInWait ? ProcessEnd::kEnded : ProcessEnd::kNotEnded;
+}
+// Review of d0b6d0ab, finding 1. OpenVPNController::runOpenvpn after the process was created and the
+// launch failed (message channel, management port): the process is ended on its handle and the reply's
+// PID says whether that is confirmed: 0 once ended, the PID while it may still run (the engine then
+// requires a confirmed kill before its next launch, LaunchReply::kFailedProcessMayRun).
+inline unsigned long failedLaunchPid(unsigned long pid, ProcessEnd end)
+{
+    return end == ProcessEnd::kNotEnded ? pid : 0;
+}
+// Before it creates a process: one from an earlier launch that is still held and not confirmed ended
+// (its end attempted first) blocks the launch; the handle is never dropped while it may run.
+inline bool mayLaunchOver(ProcessEnd previous)
+{
+    return previous != ProcessEnd::kNotEnded;
 }
 
 class DeferredAttempt

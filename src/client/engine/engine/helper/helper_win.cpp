@@ -210,8 +210,12 @@ bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy,
         outPid = r.pid;
         return true;
     }
-    if (r.isLaunchSent && r.launch == LaunchReply::kFailed) {
+    if (r.isLaunchSent && (r.launch == LaunchReply::kFailed || r.launch == LaunchReply::kFailedProcessMayRun)) {
         outDetail = QString::fromStdString(r.detail);
+        if (r.launch == LaunchReply::kFailedProcessMayRun) {
+            qCWarning(LOG_BASIC) << "The OpenVPN launch failed and the helper did not confirm its process ended; the next "
+                                    "launch ends it first";
+        }
     } else if (r.isLaunchSent && r.launch == LaunchReply::kUnknown) {
         qCWarning(LOG_BASIC) << "The helper's reply to the OpenVPN launch could not be read completely or has no port or PID ("
                              << r.launchReplySize << "bytes); a failure whose outcome is unknown";

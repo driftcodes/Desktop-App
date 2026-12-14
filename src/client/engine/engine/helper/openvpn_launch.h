@@ -46,7 +46,7 @@ struct Result
     protection_report::LaunchReply launch = protection_report::LaunchReply::kNoAnswer;
     unsigned int port = 0;
     unsigned long pid = 0;
-    std::string detail;  // the daemon's fatal text, kFailed only
+    std::string detail;  // the daemon's fatal text (kFailed, kFailedProcessMayRun)
     std::size_t launchReplySize = 0;
 
     bool isStarted() const { return isLaunchSent && launch == protection_report::LaunchReply::kStarted; }
@@ -96,9 +96,11 @@ Result run(protection_report::LaunchOutcome &outcome, SendKill &&sendKill, SendL
     if (r.launch == protection_report::LaunchReply::kStarted) {
         r.port = port;
         r.pid = pid;
-    } else if (r.launch == protection_report::LaunchReply::kFailed) {
-        // On failure the helper may still return a non-zero pid (a process it spawned then ended): not
-        // surfaced, never taken for a live OpenVPN.
+    } else if (r.launch == protection_report::LaunchReply::kFailed ||
+               r.launch == protection_report::LaunchReply::kFailedProcessMayRun) {
+        // The PID of a failed launch is never taken for a live OpenVPN to use; a non-zero one means its
+        // process may still run (kFailedProcessMayRun: the next launch ends it first). The daemon's
+        // fatal text is kept either way.
         r.detail = detail;
     }
     return r;

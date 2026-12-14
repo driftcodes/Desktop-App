@@ -3,6 +3,7 @@
 #include "../executecmd.h"
 #include "ovpn_msg_channel.h"
 #include "utils/win32handle.h"
+#include "../../common/protection_report.h"
 
 class OpenVPNController final
 {
@@ -19,6 +20,9 @@ public:
     void removeAdapter();
     // SIGTERM-equivalent for a stuck daemon: TerminateProcess on the retained handle.
     bool terminateProcess();
+    // Review of d0b6d0ab, finding 1: ends the held process and says whether that is confirmed; the
+    // handle is closed only then (kNoProcess, kEnded), kept otherwise (kNotEnded).
+    protection_report::ProcessEnd endProcess();
 
     // OpenVPN now chooses its own management port (the config requests "management 127.0.0.1 0").
     // On success, outPort is set to the OS-assigned management port resolved from the spawned
@@ -44,6 +48,9 @@ private:
     OvpnMsgChannel msgChannel_;
 
     void deleteAdapter(bool bestEffort = false);
+    // Closes the held process handle only if the process has exited: a handle is never dropped while
+    // its process may run (review of d0b6d0ab, finding 1).
+    void releaseHandleIfEnded();
 
     bool writeOVPNFile(std::wstring &config, const std::wstring &httpProxy, unsigned int httpPort,
                        const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, HANDLE userToken,

@@ -3041,7 +3041,25 @@ void testLaunchCleanupIsConfirmed()
     VERIFY(classifyLaunchReply(true, true, true, 50000, 0) == LaunchReply::kUnknown);
     VERIFY(classifyLaunchReply(true, true, true, 0, 42) == LaunchReply::kUnknown);
     VERIFY(classifyLaunchReply(true, true, true, 65536, 42) == LaunchReply::kUnknown);
-    VERIFY(classifyLaunchReply(true, true, false, 0, 42) == LaunchReply::kFailed);
+    VERIFY(classifyLaunchReply(true, true, false, 0, 0) == LaunchReply::kFailed);
+    // Review of d0b6d0ab, finding 1: a failure with a PID: its process may run; a kill is required first.
+    VERIFY(classifyLaunchReply(true, true, false, 0, 42) == LaunchReply::kFailedProcessMayRun);
+    {
+        LaunchOutcome mayRun;
+        mayRun.onLaunchReply(LaunchReply::kFailedProcessMayRun);
+        VERIFY(mayRun.needsKillBeforeLaunch());
+    }
+    // The helper (OpenVPNController::runOpenvpn) after a post-spawn failure reports the PID only while the
+    // end is not confirmed: a termination that timed out or was refused keeps it; an exit clears it.
+    VERIFY(failedLaunchPid(42, classifyProcessEnd(true, false, true, false)) == 42);   // wait timed out
+    VERIFY(failedLaunchPid(42, classifyProcessEnd(true, false, false, false)) == 42);  // TerminateProcess refused
+    VERIFY(failedLaunchPid(42, classifyProcessEnd(true, false, true, true)) == 0);     // ended in the wait
+    VERIFY(failedLaunchPid(42, classifyProcessEnd(true, true, false, false)) == 0);    // had exited (fatal line)
+    // And before it creates a process: an earlier one not confirmed ended blocks the launch.
+    VERIFY(!mayLaunchOver(classifyProcessEnd(true, false, true, false)));
+    VERIFY(!mayLaunchOver(classifyProcessEnd(true, false, false, false)));
+    VERIFY(mayLaunchOver(classifyProcessEnd(true, false, true, true)));
+    VERIFY(mayLaunchOver(classifyProcessEnd(false, false, false, false)));
     VERIFY(classifyLaunchReply(true, true, true, 50000, 42) == LaunchReply::kStarted);
     // An unknown launch outcome is kept through every cleanup that is not confirmed.
     LaunchOutcome outcome;

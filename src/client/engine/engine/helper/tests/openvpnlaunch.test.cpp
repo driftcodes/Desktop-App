@@ -74,12 +74,21 @@ void testLaunchReplies()
         VERIFY(!o.needsKillBeforeLaunch());
     }
     {
-        // Explicit failure: answered, known (the helper ended what it spawned), the detail kept, the pid not.
+        // Explicit failure with PID 0: nothing created, or what was created has ended. Known; the detail kept.
         LaunchOutcome o;
-        const auto r = launch(o, kNone, launchReply(false, 0, 77, "Options error: x"));
+        const auto r = launch(o, kNone, launchReply(false, 0, 0, "Options error: x"));
         VERIFY(!r.isStarted() && r.isAnswered() && r.launch == LaunchReply::kFailed);
         VERIFY(r.pid == 0 && r.detail == "Options error: x");
         VERIFY(!o.needsKillBeforeLaunch());
+    }
+    {
+        // Review of d0b6d0ab, finding 1: explicit failure with a PID: its process was not confirmed ended
+        // (before: taken as ended). The detail is kept, the PID never used, and a kill is required first.
+        LaunchOutcome o;
+        const auto r = launch(o, kNone, launchReply(false, 0, 77, "Options error: x"));
+        VERIFY(!r.isStarted() && r.isAnswered() && r.launch == LaunchReply::kFailedProcessMayRun);
+        VERIFY(r.pid == 0 && r.detail == "Options error: x");
+        VERIFY(o.needsKillBeforeLaunch());
     }
     {
         LaunchOutcome o;
@@ -199,6 +208,9 @@ struct SimHelper
     bool canKill = true;
     bool isLaunchReplyLost = false;
     bool isLaunchReplyTruncated = false;
+    // Review of d0b6d0ab, finding 1: the launch fails after the process was created (message channel or
+    // management port) and the helper's end of it is confirmed (PID 0 reported) or not (its PID).
+    enum class PostSpawn { kNone, kFailEnded, kFailNotEnded } postSpawn = PostSpawn::kNone;
 
     std::string kill()
     {
@@ -212,6 +224,13 @@ struct SimHelper
     {
         ++running;
         if (running > maxRunning) maxRunning = running;
+        if (postSpawn == PostSpawn::kFailEnded) {
+            --running;
+            return launchReply(false, 0, 0, "Options error: x");
+        }
+        if (postSpawn == PostSpawn::kFailNotEnded) {
+            return launchReply(false, 0, 1000 + running);
+        }
         const std::string reply = launchReply(true, 50000 + running, 1000 + running);
         if (isLaunchReplyLost) return kNone;
         if (isLaunchReplyTruncated) return truncated(reply, 1);
@@ -256,6 +275,50 @@ void testNoSecondProcess()
         VERIFY(h.running == 1);
     }
     std::printf("%s no second OpenVPN after a lost or truncated launch reply or a failed cleanup\n",
+                g_failures == before ? "ok  " : "FAIL");
+}
+
+// Review of d0b6d0ab, finding 1, the reviewer's three cases (a management-port failure with a termination
+// that timed out or was refused, a message-channel failure with a refused termination): the helper reports
+// the failure with the PID of the process it could not end. The connector retries; no second OpenVPN may
+// start until a kill is confirmed.
+void testPostSpawnFailureNoSecondProcess()
+{
+    const int before = g_failures;
+    for (const char *name : {"management port + termination timeout", "management port + termination refused",
+                             "message channel + termination refused"}) {
+        SimHelper h;
+        LaunchOutcome o;
+        h.postSpawn = SimHelper::PostSpawn::kFailNotEnded;
+        h.canKill = false;
+        const auto first = simLaunch(o, h);
+        VERIFY(!first.isStarted() && first.launch == LaunchReply::kFailedProcessMayRun);
+        VERIFY(h.running == 1);
+        h.postSpawn = SimHelper::PostSpawn::kNone;
+        for (int retry = 0; retry < 2; ++retry) {  // the connector's retries
+            const auto r = simLaunch(o, h);
+            VERIFY(!r.isLaunchSent && r.isAnswered());
+        }
+        VERIFY(h.running == 1);
+        h.canKill = true;  // a later kill succeeds
+        VERIFY(simLaunch(o, h).isStarted());
+        VERIFY(h.running == 1);
+        if (h.maxRunning != 1) {
+            std::printf("  case: %s\n", name);
+        }
+        VERIFY(h.maxRunning == 1);
+    }
+    {
+        // Ended after the failure (an early exit with a fatal line): no kill needed, the detail kept.
+        SimHelper h;
+        LaunchOutcome o;
+        h.postSpawn = SimHelper::PostSpawn::kFailEnded;
+        const auto r = simLaunch(o, h);
+        VERIFY(r.launch == LaunchReply::kFailed && r.detail == "Options error: x" && !o.needsKillBeforeLaunch());
+        VERIFY(classifyLaunchFailure(false, r.isAnswered(), !r.detail.empty(), 0, 2) == LaunchFailure::kRejectedConfig);
+        VERIFY(h.running == 0);
+    }
+    std::printf("%s no second OpenVPN after a launch that failed after its process was created\n",
                 g_failures == before ? "ok  " : "FAIL");
 }
 
@@ -310,6 +373,7 @@ int main()
     testLaunchReplies();
     testCleanupReplies();
     testNoSecondProcess();
+    testPostSpawnFailureNoSecondProcess();
     testFailedCleanupIsBounded();
     testAdapterReplies();
     if (g_failures) {
