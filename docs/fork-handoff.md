@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, later): the review of `a6ffaec0` is answered** (section 11.6, "Corrections
+**Latest (2026-12-14, evening): the review of `65da80a1` is answered** (section 11.6, "Corrections
+after the review of 65da80a1"): F4 pending on, F6 cancellation order, running count and cancelled-run
+report, F6 refresh order, F3 initial check bound to the login and the proxy settings revision. One
+commit each, pushed, not built. F2 stays deferred. **Next: the reviewer's review of these commits.**
+No GitHub build, no VPS test, no PR, merge or Phase 3 until the user says so.
+
+**Earlier (2026-12-14, later): the review of `a6ffaec0` is answered** (section 11.6, "Corrections
 after the review of a6ffaec0"): F5, F6 (two findings), F3 (two), F4 corrected; F2's adapter deletion
 reverted and F2 deferred (no safe ownership proof yet); the Linux runner's connector link fixed and the
 F1 connection-manager tests added. Pushed, not built. **Next: the reviewer's review of these
@@ -1065,6 +1071,10 @@ Roughly in order, each review's findings were verified and fixed with tests:
     F5 requested mode lost by reference, F3 retry identity lost offline, F3 stale proxy poll, F2
     ownership not proven (reverted, deferred), F4 protection claim, Linux runner link. Section 11.6,
     "Corrections after the review of a6ffaec0".
+24. Review of `65da80a1` (the reviewer ran all 13 Linux suites, CM 221/221, and 497 Qt checks; F1, F5,
+    the runner, the offline retry identity, the poll and the F2 revert accepted): F6 cancellation after
+    logging, F6 refresh with the obsolete remote, F3 initial check reported before its validity, F4
+    pending on after an established on. Section 11.6, "Corrections after the review of 65da80a1".
 
 ---
 
@@ -1663,6 +1673,70 @@ Local results after these corrections (MSVC, static Qt):
   `backendcommander.cpp`, `connectionmanager.cpp` and its test, `openvpncontroller.cpp`, `utils.cpp`.
 - moc clean: `engine.h`, `firewallpolicy.test.h`, `connectionmanager.test.h`.
 
+**Corrections after the review of 65da80a1 (2026-12-14, evening).** All four findings were confirmed in
+the code and fixed; none is disputed. F2 stays deferred: no adapter deletion and no new helper command.
+- **F4, `a591e85b`.** `alreadyDisconnectedMessage` (`clidisconnectgate.h`) tested a pending on only when
+  the established state was off. On, then an unconfirmed off, then an unconfirmed on said "still on".
+  - A pending on is now reported as pending, without a claim, whatever was established.
+  - Order kept: unconfirmed protection first, then pending off. Nothing is released.
+  - Test: `(true, false, true, ...)`, with and without Always On.
+- **F6 cancellation, `c7a85bc0`.**
+  - `finish()` now cancels first, before reading or logging anything.
+    `DnsProbes::cancel()` closes resolver admission before it cancels the wsnet lookups.
+    A running `getaddrinfo` is still not waited for.
+  - The worker clears `isInResolver` under the lock when the resolver returns, so finished lookups
+    are not counted as running.
+  - New field `isNetworkProbingCancelledForProxy`, with its own hint (probes sent were cancelled,
+    results incomplete). It is set when a run that had sent anything (app DNS, a system lookup that
+    entered the resolver, or an HTTP request) is cancelled. A run that had sent nothing keeps the
+    local-only flag and its hint.
+  - Tests:
+    - workers released from a Qt message handler during `finish()`'s logging never reach the
+      resolver (15 rounds, the reviewer's reproduction);
+    - finished lookups are counted as 0;
+    - a cancelled run is not reported as local-only, and a local-only run still is.
+- **F6 refresh order, `87d75f58`.** `firewall_policy::applyExceptionChanges` puts the new proxy and the
+  remote's exception into `FirewallExceptions` together, then refreshes once, and only if something
+  changed. `applyEngineTrafficProxy` and `reconcileCustomRemoteException` use it. The remote's decision
+  comes from `Engine::customRemoteExceptionIp` (no lookup on the proxy path).
+  - Test: with the real `FirewallExceptions`, each emitted refresh is recorded through direct, HTTP,
+    SOCKS5 and back. None combines the proxy with the old remote, an unchanged state emits none, and a
+    literal IP stays in each.
+- **F3 initial check, `e39c67f2`.**
+  - The engine counts effective changes of its requests' proxy, credentials included, in
+    `proxyRevision_` (away and back counts twice). Only the counter is kept: no credentials in
+    tickets or logs. The periodic check's ticket carries it too.
+  - `login_proxy::initialCheckOutcome` (generation, last attempt, revision) decides before either
+    result is reported: ignore, settings changed, unreachable, or as before.
+  - When the settings changed:
+    - neither the old proxy's error nor the stale SSL report is shown, and the old proxy is not
+      polled;
+    - `onProxyChangedDuringCheck` allows one retry, only for an unambiguous session login that is
+      not itself a retry and whose session the server has not confirmed. It waits while the new
+      settings are invalid. `retryBlockedSessionLogin` then makes it.
+    - Without an eligible retry (a credentials login, for example), a neutral "settings changed, try
+      again" error is shown.
+  - Unchanged: certificate validation, no direct hostname lookup, no credential/2FA/signup replay,
+    request proxy pinning.
+  - Tests:
+    - the outcome for port, credentials-only and away-and-back changes, with either result;
+    - logout and a newer login;
+    - a credentials-only change makes the poll ticket stale;
+    - at most one retry, deferred for invalid settings, never in the excluded cases.
+
+Local results (MSVC, static Qt):
+- scopedpermits, openvpnproxyargs, proxyowner, shutdownawarewait: pass.
+- firewallpolicy 51/51, firewallcontrollerwin 6/6.
+- proxysettings 43/43, CLI build 50/50.
+- connectivitydiagnostic 30/30.
+- Mutation checks: every new rule was caught. That includes putting the logging back before
+  cancellation, the refresh back between proxy and remote, and the revision out of the poll ticket.
+- `/Zs` clean: `engine.cpp`, `connectivitydiagnostic.cpp`, `dnsprobes.cpp`, `httpprobes.cpp`,
+  `diagnosticprobebackend.cpp`, `backendcommander.cpp`.
+- moc clean: `engine.h`, `connectivitydiagnostic.h`.
+- **Not run here:** the Linux suites (connectionmanager, openvpnconnection, attemptstrategy). No CM
+  code changed in this round.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -1720,6 +1794,10 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ---
 
 ## 13. First steps for the new session
+
+**Current (2026-12-14, evening, supersedes the paragraph below):** read section 4's first "Latest"
+paragraph and section 11.6, "Corrections after the review of 65da80a1". Wait for the reviewer and the
+user. Never run cmake or ninja in the local `build/`.
 
 **Current (2026-12-14, supersedes the paragraphs below where they differ):** read section 4's first
 "Latest" paragraph and section 11.6 (including "Corrections after the review of a6ffaec0"). The Phase
