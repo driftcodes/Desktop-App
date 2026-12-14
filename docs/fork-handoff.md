@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, after the review of `d0b6d0ab`): the reviewer ran 540 Linux Qt checks and six
+**Latest (2026-12-14, after the review of `59c7e723`): the duplicate-process finding and the original
+cancellation cases were accepted (540 Linux Qt checks and six portable suites passed); the narrower
+cancellation gap at the backend's dispatch is fixed in `f84ae167` and pushed; not built** (section
+11.12). **Next: the reviewer's review of it.** No Windows build yet; no PR, merge, Phase 3 or F2.
+
+**Earlier (2026-12-14, after the review of `d0b6d0ab`): the reviewer ran 540 Linux Qt checks and six
 portable suites, all passing, and found two launch gaps; both are fixed, one commit each, and pushed; not
 built** (section 11.11): post-spawn launch failures `a41f4e1f`, launches after a stop `84d2c0b2`.
 **Next: the reviewer's review of these commits.** No Windows build yet; no PR, merge, Phase 3 or F2.
@@ -2172,6 +2177,35 @@ Tests and results (MSVC, final tree `84d2c0b2`):
   (up to the helper's ~10 s port wait) completes, and its process is ended by the teardown or the next
   launch.
 
+### 11.12 Correction after the review of `59c7e723` (2026-12-14)
+
+Confirmed in `HelperBackend_win`, not disputed: the stop check of `84d2c0b2` ran before `sendCmd`, which
+then waited for `mutex_` and, on a reopened pipe, probed the instance before `exchangeLocked` wrote the
+command; a stop in either window still launched. Fix (`f84ae167`):
+- `protection_report::dispatchCommand` holds `sendCmdLocked`'s decisions (connect, the handshake or probe,
+  the instance gate, unchanged) and checks a caller's stop last, under the lock, immediately before the
+  command is written. A command not written is `Dispatch::kCancelled`, apart from `kLost` and `kRefused`.
+- `IHelperBackend::sendCmdUnlessCancelled` (default: one check, then `sendCmd`) and
+  `HelperBase::sendCommandUnlessCancelled`; used only for `executeOpenVPN`. The cleanup
+  (`executeTaskKill`) and every other command are sent as before.
+- `openvpn_launch::run`: a launch not written is cancelled with no outcome recorded and no cleanup asked;
+  one written and unanswered stays unknown, as before.
+- The post-spawn test's cases now differ (as the review suggested): the simulated helper follows
+  `runOpenvpn`'s message-channel and management-port paths with its own rules (`classifyProcessEnd` per
+  termination, `failedLaunchPid`, `mayLaunchOver`); a fourth case, the helper's own guard and the ended
+  cases were added.
+
+Results (MSVC, `f84ae167`): openvpnlaunch 7/7; scopedpermits passed (dispatch with the real
+`InstanceGate` and a simulated pipe: a stop while waiting for the lock and during a same-instance probe,
+30 rounds each, no late launch; an ordinary launch; a genuine replacement refused until restored; a lost
+probe; the cleanup during a stop). `/Zs` clean: `helperbackend_win.cpp`, `helper_win.cpp`,
+`openvpnconnection.cpp`. Controls: no stop check at dispatch (62 failed checks, both 30-round cases);
+a launch not written taken as sent (an unknown outcome recorded); the helper launching over a live held
+process; the helper reporting PID 0 regardless; the engine taking a failure with a PID as ended: each
+fails. Not run: `run_all.sh` (Linux; the fake backend inherits the new method's default), a build.
+Limitation, unchanged: a stop after the command is written does not recall it (the teardown or the next
+launch ends that process).
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2230,8 +2264,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after the corrections to the review of `d0b6d0ab`; supersedes the paragraphs
-below):** read section 1, section 4's first "Latest" paragraph and sections 11.10-11.11. Wait for the
+**Current (2026-12-14, after the correction to the review of `59c7e723`; supersedes the paragraphs
+below):** read section 1, section 4's first "Latest" paragraph and sections 11.10-11.12. Wait for the
+reviewer's review of `f84ae167`, then the user's word. No Windows build yet, no PR, merge, Phase 3 or F2,
+never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after the corrections to the review of `d0b6d0ab`):** read section 1, section 4's first "Latest" paragraph and sections 11.10-11.11. Wait for the
 reviewer's review of `a41f4e1f` and `84d2c0b2`, then the user's word. No Windows build yet, no PR,
 merge, Phase 3 or F2, never cmake or ninja in the local `build/`.
 
