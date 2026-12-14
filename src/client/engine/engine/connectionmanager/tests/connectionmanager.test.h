@@ -173,6 +173,14 @@ private slots:
     void testDuplicatePreparedDialsOnce();
     void testBlockingDisconnectFromConnectedRunsCleanup();
     void testUpdateConnectionSettingsDuringReconnectingIsDeferred();
+    // Phase 2.1 F1: a helper restart holds the session and resumes it once.
+    void testHelperRestartHoldsConnectedSessionAndResumesOnce();
+    void testHelperRestartHoldsConnectingSession();
+    void testTunnelLossWithoutHelperRestartReconnectsAsBefore();
+    void testHeldSessionEndsOnUserDisconnect();
+    void testHeldSessionReplacedByNewRequest();
+    void testGateRefusalWhileHelperRestartsHoldsSession();
+    void testGateRefusalWithoutRecoveryEndsSession();
     void testEmptyWalkFailsWithLocationUnavailable();
     void testEmptyWalkUnderProxyFailsWithProxyRequiresTcp();
     void testProxyWithNonTcpProtocolRefusesDirectConnection();

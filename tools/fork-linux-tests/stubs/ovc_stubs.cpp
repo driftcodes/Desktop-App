@@ -14,3 +14,8 @@ QString Utils::redactCredential(const QString &value)
 
 #include "utils/dns_utils/dnsutils.h"
 std::vector<std::wstring> DnsUtils::getOSDefaultDnsServers() { return {}; }
+
+// firewallpolicy.cpp calls FirewallController (built here since Phase 2.1); its static-IP port list is
+// never set by these tests.
+#include "api_responses/staticips.h"
+QString api_responses::StaticIpPortsVector::getAsStringWithDelimiters() const { return QString(); }

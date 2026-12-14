@@ -4087,3 +4087,181 @@ void TestConnectionManager::testHostnamesResolvedDuringStoppingIgnored()
 }
 
 QTEST_MAIN(TestConnectionManager)
+
+// Phase 2.1 F1 (accepted by review after a6ffaec0 with these sequences; permanent here). The engine's
+// side is simulated: tunnelLossCheck reports the helper restarting (and starts its recovery), the
+// recovery hold is outstanding until the restore is confirmed, then resumeDeferredAttempt() is called.
+namespace {
+struct HelperRestartSim
+{
+    bool isRestarting = false;     // the engine's recovery is outstanding
+    bool isLossCheckFinds = true;  // the probe at the tunnel loss finds the helper gone
+    int lossChecks = 0;
+    void install(ConnectionManager *cm)
+    {
+        cm->setRecoveryHold([this]() { return isRestarting; });
+        cm->setTunnelLossCheck([this]() {
+            ++lossChecks;
+            if (isLossCheckFinds) {
+                isRestarting = true;
+            }
+            return isRestarting;
+        });
+    }
+};
+} // namespace
+
+void TestConnectionManager::testHelperRestartHoldsConnectedSessionAndResumesOnce()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = connectIkev2();
+    QCOMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    conn->driveDisconnected();  // the helper's graceful stop ended the tunnel
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QCOMPARE(sim.lossChecks, 1);
+    QTest::qWait(50);
+    // Held: nothing redialed, the session not ended.
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(disconnectedSpy.count(), 0);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QVERIFY(cm_->timerReconnection_.isActive());  // the reconnection cap still bounds the hold
+
+    // A check while the recovery is still outstanding does not start it.
+    QVERIFY(!cm_->deferredAttempt_.takeResume(false));
+    QVERIFY(cm_->deferredAttempt_.isDeferred());
+    sim.isRestarting = false;
+    // The restore is confirmed: the same request is dialed again, once (restore and health check
+    // both ask).
+    QVERIFY(cm_->resumeDeferredAttempt());
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void TestConnectionManager::testHelperRestartHoldsConnectingSession()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = startConnecting();
+    QVERIFY(conn);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    conn->driveDisconnected();  // the restart ended the attempt in progress
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    QCOMPARE(disconnectedSpy.count(), 0);  // before: ended as "disconnected"
+
+    sim.isRestarting = false;
+    QVERIFY(cm_->resumeDeferredAttempt());
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+}
+
+void TestConnectionManager::testTunnelLossWithoutHelperRestartReconnectsAsBefore()
+{
+    HelperRestartSim sim;
+    sim.isLossCheckFinds = false;  // the helper answers: an ordinary tunnel loss
+    sim.install(cm_);
+    FakeConnection *conn = connectIkev2();
+    const int createdBefore = connectionFactory_->createdCount();
+
+    conn->driveDisconnected();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QCOMPARE(sim.lossChecks, 1);
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);  // redialed at once
+    QVERIFY(!cm_->resumeDeferredAttempt());  // nothing was held
+}
+
+void TestConnectionManager::testHeldSessionEndsOnUserDisconnect()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = connectIkev2();
+    const int createdBefore = connectionFactory_->createdCount();
+    conn->driveDisconnected();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    cm_->clickDisconnect();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    sim.isRestarting = false;
+    QVERIFY(!cm_->resumeDeferredAttempt());  // the disconnect wins
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+}
+
+void TestConnectionManager::testHeldSessionReplacedByNewRequest()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = connectIkev2();
+    conn->driveDisconnected();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    sim.isRestarting = false;  // the new request is not held (it is the user's own)
+
+    const int createdBefore = connectionFactory_->createdCount();
+    startConnecting();  // a newer request (another location)
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QVERIFY(!cm_->resumeDeferredAttempt());  // the held one was cancelled by it
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+}
+
+void TestConnectionManager::testGateRefusalWhileHelperRestartsHoldsSession()
+{
+    // The other order: the tunnel loss is seen before the helper is (the probe still answered), and
+    // the redial's DNS-leak gate is refused because the helper has gone meanwhile.
+    HelperRestartSim sim;
+    sim.isLossCheckFinds = false;
+    sim.install(cm_);
+    FakeConnection *conn = connectIkev2();
+    int gateCalls = 0;
+    cm_->setAttemptGate([&](bool) {
+        if (++gateCalls > 1) {
+            return true;  // after the restore: protection in place
+        }
+        sim.isRestarting = true;  // the engine's gate found the helper gone and started its recovery
+        return false;
+    });
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    conn->driveDisconnected();
+    QTRY_VERIFY(gateCalls >= 1);
+    QTest::qWait(50);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QCOMPARE(errorSpy.count(), 0);  // before: kDnsLeakProtectionFailed ended the session
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+
+    sim.isRestarting = false;
+    QVERIFY(cm_->resumeDeferredAttempt());
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void TestConnectionManager::testGateRefusalWithoutRecoveryEndsSession()
+{
+    // Fail-closed as before: a refusal that is not the helper restarting ends the attempt.
+    HelperRestartSim sim;
+    sim.isLossCheckFinds = false;
+    sim.install(cm_);
+    FakeConnection *conn = connectIkev2();
+    cm_->setAttemptGate([](bool) { return false; });
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+
+    conn->driveDisconnected();
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kDnsLeakProtectionFailed);
+    QVERIFY(!cm_->resumeDeferredAttempt());
+}
