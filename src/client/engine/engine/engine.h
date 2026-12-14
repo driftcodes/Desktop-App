@@ -386,6 +386,11 @@ private:
     // Points the engine's own traffic (API, firewall proxy exception, imported-server probes) at
     // requestProxySettings() when that changed.
     void applyEngineTrafficProxy();
+    // Phase 2.1 F6: any proxy selected (the preference, the request's, or the effective one).
+    bool isAnyProxySelected() const;
+    // Tells the connectivity diagnostic whether it may send its network probes (not while a proxy is
+    // selected; connectivitydiagnostic/diagnosticprobepolicy.h).
+    void updateDiagnosticProxyState();
     // The body of connectClickImpl; re-entered for the same request (after the previous session has
     // ended, after a node evacuation) without taking the proxy settings again.
     void connectImpl(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode);

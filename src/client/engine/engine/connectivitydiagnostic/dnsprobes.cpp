@@ -2,23 +2,14 @@
 
 #include <QElapsedTimer>
 #include <atomic>
-#include <cstring>
 #include <mutex>
 #include <thread>
 
-#include <wsnet/WSNet.h>
 #include <wsnet/WSNetCancelableCallback.h>
 #include <wsnet/WSNetDnsRequestResult.h>
-#include <wsnet/WSNetDnsResolver.h>
 #include <wsnet/WSNetRequestError.h>
 
-#ifdef Q_OS_WIN
-    #include <winsock2.h>
-    #include <ws2tcpip.h>
-#else
-    #include <netdb.h>
-    #include <sys/socket.h>
-#endif
+#include "diagnosticprobebackend.h"
 
 using namespace wsnet;
 
@@ -43,8 +34,19 @@ struct SystemDnsProbeChannel
     DnsProbes *owner = nullptr;  // cleared under the lock when DnsProbes is destroyed
 };
 
-DnsProbes::DnsProbes(QObject *parent) : QObject(parent)
+DnsProbes::DnsProbes(QObject *parent, std::function<bool()> mayLaunch) : QObject(parent), mayLaunch_(std::move(mayLaunch))
 {
+}
+
+bool DnsProbes::declineIfNotAllowed(DnsProbeResult &probe)
+{
+    // Checked right before each lookup reaches the network: with a proxy selected (or its state not
+    // known) the probe is not sent at all (see diagnosticprobepolicy.h).
+    if (mayLaunch_ && mayLaunch_()) {
+        return false;
+    }
+    probe.status = ProbeStatus::kSkipped;
+    return true;
 }
 
 DnsProbes::~DnsProbes()
@@ -84,17 +86,20 @@ void DnsProbes::startAppDnsProbe(const QString &host, bool isV4)
 {
     // Marshal the resolver callback (delivered on a wsnet thread) back onto the
     // engine thread, mirroring the pattern in KeepAliveManager.
-    auto callback = [this, isV4](std::uint64_t requestId, const std::string &hostname,
-                                 std::shared_ptr<WSNetDnsRequestResult> result) {
-        Q_UNUSED(requestId);
-        Q_UNUSED(hostname);
+    if (declineIfNotAllowed(isV4 ? appDnsV4_ : appDnsV6_)) {
+        if (++appFinishedCount_ >= kAppProbeCount) {
+            emit appDnsFinished();
+        }
+        emitFinishedIfAllDone();
+        return;
+    }
+    auto callback = [this, isV4](std::shared_ptr<WSNetDnsRequestResult> result) {
         QMetaObject::invokeMethod(this, [this, isV4, result] {  // NOLINT: false positive for memory leak
             onAppDnsFinished(isV4, result);
         });
     };
 
-    auto handle = WSNet::instance()->dnsResolver()->lookup(
-        host.toStdString(), 0, isV4 ? IpFamily::kIpv4 : IpFamily::kIpv6, callback);
+    auto handle = diagnostic_probe_backend::lookupAppDns(host.toStdString(), isV4, callback);
     cancelHandles_.push_back(handle);
 }
 
@@ -118,6 +123,11 @@ void DnsProbes::startSystemDnsProbe(const QString &host, bool isV4)
     // Concurrency bound: if too many resolver workers are already stuck,
     // decline this probe rather than spawn yet another stalled thread. Report it
     // as timed out so the run still completes and the log shows the saturation.
+    if (declineIfNotAllowed(isV4 ? systemDnsV4_ : systemDnsV6_)) {
+        ++systemFinishedCount_;
+        emitFinishedIfAllDone();
+        return;
+    }
     if (g_inFlightSystemDnsWorkers.load(std::memory_order_relaxed) >= kMaxInFlightSystemDnsWorkers) {
         DnsProbeResult &probe = isV4 ? systemDnsV4_ : systemDnsV6_;
         probe.status = ProbeStatus::kTimeout;
@@ -139,25 +149,12 @@ void DnsProbes::startSystemDnsProbe(const QString &host, bool isV4)
             ~WorkerCountGuard() { g_inFlightSystemDnsWorkers.fetch_sub(1, std::memory_order_relaxed); }
         } workerCountGuard;
 
-        struct addrinfo hints;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = isV4 ? AF_INET : AF_INET6;
-        hints.ai_socktype = SOCK_STREAM;
-
         QElapsedTimer timer;
         timer.start();
 
-        struct addrinfo *res = nullptr;
-        const int rc = getaddrinfo(host.toUtf8().constData(), nullptr, &hints, &res);
-        const qint64 elapsedMs = timer.elapsed();
-
         int addressCount = 0;
-        if (rc == 0) {
-            for (const struct addrinfo *node = res; node != nullptr; node = node->ai_next)
-                ++addressCount;
-        }
-        if (res != nullptr)
-            freeaddrinfo(res);
+        const int rc = diagnostic_probe_backend::lookupSystemDns(host.toStdString(), isV4, addressCount);
+        const qint64 elapsedMs = timer.elapsed();
 
         // Marshal the aggregate outcome back to the engine thread, but only while
         // DnsProbes is alive. Holding the lock keeps owner valid across the post:

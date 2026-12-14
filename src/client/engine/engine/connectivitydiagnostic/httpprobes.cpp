@@ -2,11 +2,10 @@
 
 #include <QtGlobal>
 
-#include <wsnet/WSNet.h>
 #include <wsnet/WSNetCancelableCallback.h>
-#include <wsnet/WSNetHttpNetworkManager.h>
-#include <wsnet/WSNetHttpRequest.h>
 #include <wsnet/WSNetRequestError.h>
+
+#include "diagnosticprobebackend.h"
 
 using namespace wsnet;
 
@@ -18,7 +17,7 @@ constexpr std::uint32_t kProbeTimeoutMs = 5000;
 
 } // namespace
 
-HttpProbes::HttpProbes(QObject *parent) : QObject(parent)
+HttpProbes::HttpProbes(QObject *parent, std::function<bool()> mayLaunch) : QObject(parent), mayLaunch_(std::move(mayLaunch))
 {
 }
 
@@ -63,29 +62,30 @@ void HttpProbes::start(const QString &apiUrl, const QString &nonApiUrl,
     // Cert-check: same API URL with SSL verification OFF, used only to tell a cert
     // rejection apart from a connectivity failure (drives certOk()).
     launchProbe(ProbeId::kCertCheck, apiUrl, QString(), /*verifySsl=*/false);
+
+    // Every probe declined (a proxy was selected): nothing will report, so finish now.
+    if (launchedCount_ == 0)
+        emit finished();
 }
 
 void HttpProbes::launchProbe(ProbeId id, const QString &url, const QString &overrideIp, bool verifySsl)
 {
-    auto httpRequest = WSNet::instance()->httpNetworkManager()->createGetRequest(
-        url.toStdString(), kProbeTimeoutMs, /*isIgnoreSslErrors=*/!verifySsl);
+    // Checked right before the request reaches the network: with a proxy selected (or its state not
+    // known) it is not sent at all (see diagnosticprobepolicy.h).
+    if (!mayLaunch_ || !mayLaunch_()) {
+        if (HttpProbeResult *probe = slotForId(id))
+            probe->status = ProbeStatus::kSkipped;
+        return;
+    }
 
-    // Measure the live network, not a cached lookup, and never leave the probed
-    // IPs behind in the firewall whitelist once the request finishes.
-    httpRequest->setUseDnsCache(false);
-    httpRequest->setRemoveFromWhitelistIpsAfterFinish(true);
-
-    // Pin to a specific resolved address for the forced-IP probes.
-    if (!overrideIp.isEmpty())
-        httpRequest->setOverrideIp(overrideIp.toStdString());
-
+    // The request (diagnosticprobebackend.cpp) measures the live network, not a cached lookup, and never
+    // leaves the probed IPs behind in the firewall whitelist once it finishes; the forced-IP probes are
+    // pinned to overrideIp.
+    //
     // Extract the scalar outcome on the wsnet thread so neither the error object
     // nor the response data ever crosses to the engine thread, then marshal the
     // small POD back onto the engine thread (pattern mirrors DnsProbes).
-    auto callback = [this, id](std::uint64_t requestId, std::uint32_t elapsedMs,
-                               std::shared_ptr<WSNetRequestError> error, const std::string &data) {
-        Q_UNUSED(requestId);
-
+    auto callback = [this, id](std::uint32_t elapsedMs, std::shared_ptr<WSNetRequestError> error, const std::string &data) {
         ProbeOutcome outcome;
         outcome.elapsedMs = static_cast<qint64>(elapsedMs);
         outcome.bytesReceived = static_cast<qint64>(data.size());
@@ -103,7 +103,8 @@ void HttpProbes::launchProbe(ProbeId id, const QString &url, const QString &over
         });
     };
 
-    auto handle = WSNet::instance()->httpNetworkManager()->executeRequest(httpRequest, nextRequestId_++, callback);
+    auto handle = diagnostic_probe_backend::httpGet(url.toStdString(), kProbeTimeoutMs, /*isIgnoreSslErrors=*/!verifySsl,
+                                                    overrideIp.toStdString(), nextRequestId_++, callback);
     cancelHandles_.push_back(handle);
     ++launchedCount_;
 }

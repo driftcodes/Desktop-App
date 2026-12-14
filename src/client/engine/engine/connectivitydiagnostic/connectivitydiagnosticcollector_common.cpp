@@ -22,10 +22,10 @@ QString interfaceTypeToken(NETWORK_INTERFACE_TYPE type)
     return QStringLiteral("none");
 }
 
-ProxyMode determineProxyMode()
+ProxyMode determineProxyMode(bool isSystemQueryAllowed)
 {
     const types::ProxySettings &appProxy = ProxyServerController::instance().getCurrentProxySettings();
-    if (appProxy.isProxyEnabled()) {
+    if (appProxy.isProxyEnabled() || !isSystemQueryAllowed) {
         return ProxyMode::kApp;
     }
 

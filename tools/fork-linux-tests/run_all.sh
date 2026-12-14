@@ -179,6 +179,15 @@ for variant in default cli; do
     run_suite "proxysettings ($variant)" "$d" $?
 done
 
+# 4b. Connectivity diagnostic (Qt Test): the real orchestrator and probes, with the network calls
+# (diagnosticprobebackend.cpp) replaced by a recording fake: nothing is sent while a proxy is selected.
+CD="$E/connectivitydiagnostic"
+d="$work/connectivitydiagnostic"
+qt_suite "$d" "$CD/connectivitydiagnostic.h $CD/dnsprobes.h $CD/httpprobes.h $CD/iconnectivitydiagnosticcollector.h $CD/tests/connectivitydiagnostic.test.h" \
+    "$CD/tests/connectivitydiagnostic.test.cpp $CD/tests/fakeprobebackend.cpp $CD/connectivitydiagnostic.cpp $CD/dnsprobes.cpp $CD/httpprobes.cpp $here/stubs/fw_stubs.cpp $C/utils/hardcodedsettings.cpp $C/types/proxysettings.cpp $C/utils/networkingvalidation.cpp $C/version/appversion.cpp" \
+    "-I$here/stubs/fw -I$E -Isrc/client/engine -I$C -I$G -I$W/include $QTI" "-pthread"
+run_suite connectivitydiagnostic "$d" $?
+
 # 5. Connection manager (Qt Test; the tests that need the real connector factory are skipped)
 d="$work/connectionmanager"
 qt_suite "$d" "$CT/connectionmanager.test.h $CT/fakes.h $E/connectionmanager/connectionmanager.h $E/connectionmanager/attemptstrategy/iconnectionattemptstrategy.h $E/connectionmanager/connectors/iconnection.h $E/dns/dnsconfigurator.h $E/dns/idnsconfigurator.h $E/helper/ihelperbackend.h $E/sleepevents/isleepevents.h $E/networkdetectionmanager/inetworkdetectionmanager.h $E/dns/ctrldmanager/ictrldmanager.h $E/locationsmodel/baselocationinfo.h $C/utils/extraconfig.h" \

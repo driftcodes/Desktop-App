@@ -42,6 +42,42 @@ ConnectivityDiagnostic::~ConnectivityDiagnostic()
     // their own destructors, so no explicit teardown is required here.
 }
 
+void ConnectivityDiagnostic::setProxySelected(bool isSelected)
+{
+    if (!gate_.setProxySelected(isSelected)) {
+        return;
+    }
+    if (running_ && !gate_.isCurrent(runGeneration_)) {
+        // Phase 2.1 F6: nothing more of this run may reach the network. The probe objects are deleted
+        // in finish(): their destructors cancel the wsnet lookups and requests in flight and detach the
+        // system-DNS workers, whose late results are dropped. Probes that had not reported stay "n/a".
+        qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy was selected during the run; its network probes are cancelled";
+        result_.isNetworkProbingSkippedForProxy = true;
+        finish();
+    }
+}
+
+void ConnectivityDiagnostic::runLocalOnly()
+{
+    if (localOnlyCooldownTimer_.isValid() && localOnlyCooldownTimer_.elapsed() < kCooldownMs) {
+        qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: skipping, within cooldown window";
+        return;
+    }
+    localOnlyCooldownTimer_.restart();
+    result_ = ConnectivityDiagnosticResult();
+    result_.isNetworkProbingSkippedForProxy = true;  // also tells the collector not to ask for the system proxy
+    qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy is selected (or its state is not known yet); "
+                         "collecting the local snapshot only, no network probe is sent";
+    if (collector_ != nullptr)
+        collector_->collectLocalSnapshot(result_);
+    for (DnsProbeResult *probe : {&result_.appDnsV4, &result_.appDnsV6, &result_.systemDnsV4, &result_.systemDnsV6})
+        probe->status = ProbeStatus::kSkipped;
+    for (HttpProbeResult *probe : {&result_.appApiNormal, &result_.appApiV4, &result_.appApiV6, &result_.nonApiHost})
+        probe->status = ProbeStatus::kSkipped;
+    result_.isNetworkProbingSkippedForProxy = true;
+    logResults();
+}
+
 void ConnectivityDiagnostic::run()
 {
     // Rate limit: reject a re-entrant run, or one that arrives within the cooldown
@@ -50,12 +86,18 @@ void ConnectivityDiagnostic::run()
         qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: skipping, a run is already in progress";
         return;
     }
+    // Phase 2.1 F6: every probe below bypasses the proxy; with one selected they are not sent at all.
+    if (!gate_.allowsNetworkProbes()) {
+        runLocalOnly();
+        return;
+    }
     if (cooldownTimer_.isValid() && cooldownTimer_.elapsed() < kCooldownMs) {
         qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: skipping, within cooldown window";
         return;
     }
 
     running_ = true;
+    runGeneration_ = gate_.generation();
     httpProbesDone_ = false;
     cooldownTimer_.restart();
     result_ = ConnectivityDiagnosticResult();
@@ -79,7 +121,9 @@ void ConnectivityDiagnostic::run()
     // never gate the HTTP probes; their full completion (finished) only lets the
     // run end early via onDnsProbesFinished().
     const QString apiHost = QUrl(kApiProbeUrl).host();
-    dnsProbes_ = new DnsProbes(this);
+    const std::uint64_t generation = runGeneration_;
+    const auto mayLaunch = [this, generation]() { return running_ && gate_.isCurrent(generation); };
+    dnsProbes_ = new DnsProbes(this, mayLaunch);
     connect(dnsProbes_, &DnsProbes::appDnsFinished, this, &ConnectivityDiagnostic::onAppDnsReady);
     connect(dnsProbes_, &DnsProbes::finished, this, &ConnectivityDiagnostic::onDnsProbesFinished);
     dnsProbes_->start(apiHost);
@@ -87,7 +131,7 @@ void ConnectivityDiagnostic::run()
 
 void ConnectivityDiagnostic::onAppDnsReady()
 {
-    if (!running_)
+    if (!running_ || !gate_.isCurrent(runGeneration_))
         return;
 
     // C. App-path HTTPS probes. Pin the forced-IP probes to the first resolved
@@ -98,7 +142,8 @@ void ConnectivityDiagnostic::onAppDnsReady()
     const QString forcedV6 = dnsProbes_->resolvedV6().isEmpty() ? QString() : dnsProbes_->resolvedV6().first();
     const QString nonApiUrl = QStringLiteral("https://") + HardcodedSettings::instance().windscribeServerUrl();
 
-    httpProbes_ = new HttpProbes(this);
+    const std::uint64_t generation = runGeneration_;
+    httpProbes_ = new HttpProbes(this, [this, generation]() { return running_ && gate_.isCurrent(generation); });
     connect(httpProbes_, &HttpProbes::finished, this, &ConnectivityDiagnostic::onHttpProbesFinished);
     httpProbes_->start(kApiProbeUrl, nonApiUrl, forcedV4, forcedV6);
 }

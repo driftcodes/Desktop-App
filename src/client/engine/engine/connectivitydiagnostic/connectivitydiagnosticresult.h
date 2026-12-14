@@ -107,6 +107,10 @@ struct ConnectivityDiagnosticResult
     // nullopt == not determined.
     std::optional<bool> certOk;
 
+    // A proxy was selected (or its state was not known yet), so no DNS or HTTP probe was sent: they
+    // would have bypassed the proxy (diagnosticprobepolicy.h). Every probe reads "skip".
+    bool isNetworkProbingSkippedForProxy = false;
+
     // --- E. Formatting helpers (centralized so all platforms match) ---
 
     // Final, compact one-line classification per the plan format:
@@ -288,6 +292,9 @@ inline QStringList ConnectivityDiagnosticResult::analyzeHints() const
     const bool anyHttpOk = isOk(appApiNormal.status) || isOk(appApiV4.status) ||
                            isOk(appApiV6.status);
     const bool allHttpFail = isFail(appApiNormal.status) && isFail(appApiV4.status);
+
+    if (isNetworkProbingSkippedForProxy)
+        hints << QStringLiteral("HINT: a proxy is selected, so no network probe was sent (they would bypass it) - check that the proxy is running and its settings are correct.");
 
     // Lowest layer first: interface / routing.
     if (isFalse(haveActiveInterface))

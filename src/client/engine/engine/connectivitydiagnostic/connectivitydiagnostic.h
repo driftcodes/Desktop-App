@@ -4,6 +4,7 @@
 #include <QObject>
 
 #include "connectivitydiagnosticresult.h"
+#include "diagnosticprobepolicy.h"
 
 class IConnectivityDiagnosticCollector;
 class INetworkDetectionManager;
@@ -45,8 +46,19 @@ public:
                            FirewallController *firewallController);
     ~ConnectivityDiagnostic() override;
 
-    // Fire-and-forget. Safe to call repeatedly; self-rate-limited.
+    // Fire-and-forget. Safe to call repeatedly; self-rate-limited. With a proxy selected, or before the
+    // engine reported the proxy state, only the local snapshot is collected and logged: no DNS or HTTP
+    // probe is sent (diagnosticprobepolicy.h).
     void run();
+
+    // The engine reports whether any proxy is selected, at start, on every proxy change and right before
+    // each run(). A proxy selected while a run is in progress ends that run at once: its outstanding
+    // lookups and requests are cancelled and no later probe starts (their late results are dropped).
+    void setProxySelected(bool isSelected);
+
+    // For the tests: whether a run is in progress, and the last run's result.
+    bool isRunning() const { return running_; }
+    const ConnectivityDiagnosticResult &lastResult() const { return result_; }
 
 private slots:
     // App-DNS probes (A/AAAA via the wsnet resolver) have reported. Starts the
@@ -77,6 +89,8 @@ private:
     // probe-finished slots or the overall-timeout slot.
     void finish();
     void logResults() const;
+    // The run without network probes (a proxy is selected): the local snapshot only.
+    void runLocalOnly();
 
     IConnectivityDiagnosticCollector *collector_;
     INetworkDetectionManager *networkDetectionManager_;
@@ -90,8 +104,16 @@ private:
 
     // Rate limiting. running_ rejects re-entrant runs; cooldownTimer_ rejects runs
     // that arrive within the cooldown window of the previous run's start.
+    // localOnlyCooldownTimer_ does the same for the runs without network probes, which do not start
+    // cooldownTimer_ (a run with probes may follow as soon as no proxy is selected).
     bool running_ = false;
     QElapsedTimer cooldownTimer_;
+    QElapsedTimer localOnlyCooldownTimer_;
+
+    // Closed until the engine reports the proxy state and while a proxy is selected; the run's
+    // generation lets a probe launch or callback started under an earlier state be dropped.
+    connectivity_diagnostic::ProbeGate gate_;
+    std::uint64_t runGeneration_ = 0;
 
     // Set once the HTTP probes have all reported; gates the early-finish path in
     // maybeFinish(). Reset at the start of every run().

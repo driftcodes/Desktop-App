@@ -4,6 +4,9 @@ target_sources(engine PRIVATE
     connectivitydiagnosticcollector_common.cpp
     connectivitydiagnosticcollector_common.h
     connectivitydiagnosticresult.h
+    diagnosticprobebackend.cpp
+    diagnosticprobebackend.h
+    diagnosticprobepolicy.h
     dnsprobes.cpp
     dnsprobes.h
     httpprobes.cpp

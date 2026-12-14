@@ -153,7 +153,7 @@ void ConnectivityDiagnosticCollector_linux::collectLocalSnapshot(ConnectivityDia
     }
 
     // Proxy mode (redacted) and Windscribe firewall state (our iptables rules).
-    result.proxyMode = determineProxyMode();
+    result.proxyMode = determineProxyMode(!result.isNetworkProbingSkippedForProxy);
     if (firewallController_ != nullptr) {
         result.windscribeFirewallOn = firewallController_->firewallActualState();
     }

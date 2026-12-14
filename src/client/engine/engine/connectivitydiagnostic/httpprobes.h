@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -61,7 +62,10 @@ class HttpProbes : public QObject
 {
     Q_OBJECT
 public:
-    explicit HttpProbes(QObject *parent = nullptr);
+    // mayLaunch is asked right before each request is sent; false: that probe is not sent and reports
+    // ProbeStatus::kSkipped (no proxy-bypassing request while a proxy is selected:
+    // diagnosticprobepolicy.h). An empty function allows nothing.
+    HttpProbes(QObject *parent, std::function<bool()> mayLaunch);
     ~HttpProbes() override;
 
     // Kicks off the probes. Has no effect if already started.
@@ -139,6 +143,7 @@ private:
 
     std::vector<std::shared_ptr<wsnet::WSNetCancelableCallback>> cancelHandles_;
 
+    std::function<bool()> mayLaunch_;
     std::uint64_t nextRequestId_ = 0;
     int launchedCount_ = 0;
     int finishedCount_ = 0;

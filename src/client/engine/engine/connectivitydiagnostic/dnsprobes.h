@@ -4,6 +4,7 @@
 #include <QString>
 #include <QStringList>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -54,7 +55,10 @@ class DnsProbes : public QObject
 {
     Q_OBJECT
 public:
-    explicit DnsProbes(QObject *parent = nullptr);
+    // mayLaunch is asked right before each lookup is sent; false: that probe is not sent and reports
+    // ProbeStatus::kSkipped (no proxy-bypassing lookup while a proxy is selected: diagnosticprobepolicy.h).
+    // An empty function allows nothing.
+    DnsProbes(QObject *parent, std::function<bool()> mayLaunch);
     ~DnsProbes() override;
 
     // Kicks off all four probes for host. Has no effect if already started.
@@ -98,6 +102,8 @@ private:
     void onSystemDnsFinished(bool isV4, bool success, int errorCode, qint64 elapsedMs, int addressCount);
 
     void emitFinishedIfAllDone();
+    // true (and the probe marked skipped) when mayLaunch_ declines it.
+    bool declineIfNotAllowed(DnsProbeResult &probe);
     // Downgrades a v6 "failure with no addresses" to kSkipped when the same
     // resolver's v4 lookup succeeded (host has no AAAA / network has no IPv6).
     static void downgradeMissingAaaaAsSkipped(DnsProbeResult &v6, const DnsProbeResult &v4);
@@ -115,6 +121,8 @@ private:
     // Live back-channels to detached system-DNS worker threads. Retained so the
     // destructor can detach any lookup still in flight (clear its owner pointer).
     std::vector<std::shared_ptr<SystemDnsProbeChannel>> systemChannels_;
+
+    std::function<bool()> mayLaunch_;
 
     int appFinishedCount_ = 0;
     int systemFinishedCount_ = 0;

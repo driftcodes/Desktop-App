@@ -3267,6 +3267,7 @@ void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QSt
         // (and its twin in onApiResourcesManagerAuthTokenFinished); there is no
         // successful-login trigger. run() is self-rate-limited, so the repeated
         // failover attempts that produce this result collapse to one run per window.
+        updateDiagnosticProxyState();  // Phase 2.1 F6: no network probe while a proxy is selected
         if (connectivityDiagnostic_)
             connectivityDiagnostic_->run();
         if (ignoreSslErrors_) {
@@ -3403,6 +3404,7 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
         }
         // See onApiResourcesManagerLoginFailed: the diagnostic only ever fires on
         // kNoApiConnectivity, never on a successful login. run() self-rate-limits.
+        updateDiagnosticProxyState();  // Phase 2.1 F6: no network probe while a proxy is selected
         if (connectivityDiagnostic_)
             connectivityDiagnostic_->run();
         if (ignoreSslErrors_) {
@@ -3609,6 +3611,15 @@ void Engine::addCustomRemoteIpToFirewallIfNeed()
         if (NetworkingValidation::isIp(strHost))
         {
             ip = strHost;
+        }
+        else if (NetworkingValidation::isDomain(strHost) && isAnyProxySelected())
+        {
+            // Phase 2.1 F6 audit: no direct lookup by the engine while a proxy is selected. The connection
+            // reaches this remote through the proxy, whose address has the firewall exception, so the
+            // remote needs none of its own. (How OpenVPN itself resolves the name is a separate,
+            // documented limitation: docs/fork-handoff.md.)
+            qCInfo(LOG_BASIC) << "A proxy is selected: the extra-config remote hostname is not resolved directly";
+            ExtraConfig::instance().setDetectedIp("");
         }
         else if (NetworkingValidation::isDomain(strHost))
         {
@@ -3918,6 +3929,20 @@ void Engine::applyEngineTrafficProxy()
     // pings or firewall exceptions for them before connecting.
     if (locationsModel_) {
         locationsModel_->setCustomConfigDirectProbesAllowed(!requestProxySettings().isProxyEnabled());
+    }
+    updateDiagnosticProxyState();
+}
+
+bool Engine::isAnyProxySelected() const
+{
+    return connectivity_diagnostic::isAnyProxySelected(engineSettings_.proxySettings().option(), requestProxySettings().option(),
+                                                       ProxyServerController::instance().getCurrentProxySettings().option());
+}
+
+void Engine::updateDiagnosticProxyState()
+{
+    if (connectivityDiagnostic_) {
+        connectivityDiagnostic_->setProxySelected(isAnyProxySelected());
     }
 }
 
