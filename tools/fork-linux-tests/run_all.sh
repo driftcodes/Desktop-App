@@ -170,6 +170,14 @@ qt_suite "$d" "$E/firewall/firewallcontroller.h $E/firewall/firewallcontroller_w
     "-I$here/stubs/fwwin -I$here/stubs/fw -I$E -Isrc/client/engine -I$C $QTI" ""
 run_suite firewallcontrollerwin "$d" $?
 
+# 3c. Firewall requests from the CLI and the GUI against a delayed engine (run #32, N3)
+d="$work/firewallrequests"
+FB=src/client/frontend/frontend-common/backend
+qt_suite "$d" "$FB/firewallstatehelper.h $FB/tests/firewallrequests.test.h" \
+    "$FB/tests/firewallrequests.test.cpp $FB/firewallstatehelper.cpp" \
+    "-I$C -Isrc/windscribe-cli $QTI" ""
+run_suite firewallrequests "$d" $?
+
 # 4. Proxy settings (Qt Test), also with the Linux CLI's INI code (CLI_ONLY)
 for variant in default cli; do
     d="$work/proxysettings-$variant"; extra=""; [ $variant = cli ] && extra="-DCLI_ONLY"

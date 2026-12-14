@@ -104,8 +104,10 @@ public:
     IConnectStateController *getConnectStateController();
 
     bool isFirewallEnabled();
-    bool firewallOn();
-    bool firewallOff();
+    // requestSequence: the frontend's number for the request (firewall_request::RequestTracker), reported
+    // back with firewallRequestProcessed once handled (run #32, N3).
+    bool firewallOn(quint64 requestSequence = 0);
+    bool firewallOff(quint64 requestSequence = 0);
 
     void connectClick(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode = QPair<QString, QString>());
     void disconnectClick(DISCONNECT_REASON reason);
@@ -197,6 +199,9 @@ signals:
     // was last established meanwhile. isOffPending: an off (review round 4, A1); isOnPending: an on the
     // helper did not confirm as applied completely (review round 5, 1). At most one at a time.
     void firewallPendingChanged(bool isOffPending, bool isOnPending);
+    // Run #32, N3: firewallOn/firewallOff with this sequence was handled; emitted after the state and
+    // pending reports it caused.
+    void firewallRequestProcessed(quint64 requestSequence);
     void testTunnelResult(bool bSuccess);
     void lostConnectionToHelper();
     // Windows: after a helper restart, whether the protection this client asked for could not be

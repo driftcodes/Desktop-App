@@ -85,6 +85,7 @@ void Backend::init()
     connect(engine_, &Engine::bfeEnableFinished, this, &Backend::onEngineBfeEnableFinished);
     connect(engine_, &Engine::firewallStateChanged, this, &Backend::onEngineFirewallStateChanged);
     connect(engine_, &Engine::firewallPendingChanged, &firewallStateHelper_, &FirewallStateHelper::setFirewallPendingFromEngine);
+    connect(engine_, &Engine::firewallRequestProcessed, &firewallStateHelper_, &FirewallStateHelper::onRequestProcessedByEngine);
     connect(engine_, &Engine::loginFinished, this, &Backend::onEngineLoginFinished);
     connect(engine_, &Engine::captchaRequired, this, &Backend::captchaRequired);
     connect(engine_, &Engine::tryingBackupEndpoint, this, &Backend::tryingBackupEndpoint);
@@ -300,13 +301,14 @@ LocationID Backend::currentLocation() const
 void Backend::firewallOn(bool updateHelperFirst)
 {
     if (updateHelperFirst) firewallStateHelper_.firewallOnClickFromGUI();
-    engine_->firewallOn();
+    // Run #32, N3: tracked from now, so the next command does not read the state from before this one.
+    engine_->firewallOn(firewallStateHelper_.onRequest(true));
 }
 
 void Backend::firewallOff(bool updateHelperFirst)
 {
     if (updateHelperFirst) firewallStateHelper_.firewallOffClickFromGUI();
-    engine_->firewallOff();
+    engine_->firewallOff(firewallStateHelper_.onRequest(false));
 }
 
 bool Backend::isFirewallEnabled()

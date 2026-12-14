@@ -358,19 +358,27 @@ bool Engine::isFirewallEnabled()
     }
 }
 
-bool Engine::firewallOn()
+bool Engine::firewallOn(quint64 requestSequence)
 {
     QMutexLocker locker(&mutex_);
     WS_ASSERT(bInitialized_);
-    QMetaObject::invokeMethod(this, "firewallOnImpl");
+    // Run #32, N3: once handled (its state and pending reports emitted), the request is reported back,
+    // in order after them, so the frontend stops treating it as outstanding.
+    QMetaObject::invokeMethod(this, [this, requestSequence]() {
+        firewallOnImpl();
+        emit firewallRequestProcessed(requestSequence);
+    });
     return true;
 }
 
-bool Engine::firewallOff()
+bool Engine::firewallOff(quint64 requestSequence)
 {
     QMutexLocker locker(&mutex_);
     WS_ASSERT(bInitialized_);
-    QMetaObject::invokeMethod(this, "firewallOffImpl");
+    QMetaObject::invokeMethod(this, [this, requestSequence]() {
+        firewallOffImpl();
+        emit firewallRequestProcessed(requestSequence);
+    });
     return true;
 }
 

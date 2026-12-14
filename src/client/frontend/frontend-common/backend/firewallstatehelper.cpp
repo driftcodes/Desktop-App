@@ -19,6 +19,22 @@ void FirewallStateHelper::firewallOffClickFromGUI()
     emit firewallStateChanged(isEnabled_);
 }
 
+quint64 FirewallStateHelper::onRequest(bool wantOn)
+{
+    const quint64 sequence = requests_.onRequest(wantOn);
+    emit firewallStateChanged(isEnabled_);  // shown as requested until the engine has handled it
+    return sequence;
+}
+
+void FirewallStateHelper::onRequestProcessedByEngine(quint64 sequence)
+{
+    const bool wasOutstanding = requests_.isOutstanding();
+    requests_.onProcessed(sequence);
+    if (wasOutstanding != requests_.isOutstanding()) {
+        emit firewallStateChanged(isEnabled_);
+    }
+}
+
 void FirewallStateHelper::setFirewallPendingFromEngine(bool isOffPending, bool isOnPending)
 {
     isOffPending_ = isOffPending;
