@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, night): the review of `cfbcb240` is answered** (section 11.6, "Correction after
+**Latest (2026-12-14, late night): the review of `d12099f7` is answered** (section 11.6, "Corrections
+after the review of d12099f7"): no saved-session retry or proxy check after cleanup has started, and
+the diagnostic tests wait for every detached system-DNS worker. Pushed, not built; F2 stays deferred.
+**Next: the reviewer's review.** No GitHub build, no VPS test, no PR, merge or Phase 3 until the user
+says so.
+
+**Earlier (2026-12-14, night): the review of `cfbcb240` is answered** (section 11.6, "Correction after
 the review of cfbcb240"): the saved-session retry now follows the effective proxy, not the preference,
 so a request's pinned proxy no longer uses it up. Pushed, not built; F2 stays deferred. **Next: the
 reviewer's review.** No GitHub build, no VPS test, no PR, merge or Phase 3 until the user says so.
@@ -1083,6 +1089,11 @@ Roughly in order, each review's findings were verified and fixed with tests:
 25. Review of `cfbcb240` (the four findings above accepted; 13 Linux suites, 505 Qt checks; the DNS
     cancellation reproduction 50/50): the saved-session retry was used up through a request's pinned
     proxy. Section 11.6, "Correction after the review of cfbcb240".
+26. Review of `d12099f7` (the pinned-proxy fix accepted; the reviewer ran the production engine methods
+    with a real event loop, 61 checks, and the Linux suites: CM 221/221, attemptstrategy 49/49,
+    openvpnconnection 55/55): a queued session retry could reach WSNet after cleanup destroyed it;
+    connectivitydiagnostic tests leaked detached workers into the next test. Section 11.6,
+    "Corrections after the review of d12099f7".
 
 ---
 
@@ -1776,8 +1787,52 @@ in the code; it is not disputed.
     case), and the engine traffic ignoring the pin.
   - The engine glue (`scheduleSessionRetry`, the call in `applyEngineTrafficProxy`) is mirrored by the
     test model, not run by it. The engine is not unit-testable here.
-- **Local results:** all 9 suites pass (proxysettings 45/45, CLI build 50+2 = 52/52; the others as
-  above). `/Zs` `engine.cpp` and moc `engine.h` clean. The Linux suites were not run here.
+- **Local results:** all 9 suites pass (proxysettings 45/45, CLI build 52/52; the others as above).
+  `/Zs` `engine.cpp` and moc `engine.h` clean. The Linux suites were not run here.
+
+**Corrections after the review of d12099f7 (2026-12-14, late night).** Both findings were confirmed;
+neither is disputed.
+- **Shutdown, `fdb33abd`.** `cleanupImpl` destroys WSNet (`WSNet::cleanup()`), then
+  `ConnectionManager::blockingDisconnect(false)` pumps events. A retry queued from the event loop could
+  run then. `retryBlockedSessionLogin` read WSNet's auth hash for `takeRetry`'s arguments even with no
+  retry pending.
+  - `retryBlockedSessionLogin` returns first thing during cleanup, before reading any dependency.
+  - `SessionRetryScheduler` (`sessionretryscheduler.h`): one call for several requests, from the event
+    loop. After `shutdown()` a queued call is dropped and none is queued. `scheduleSessionRetry` and
+    the blocked-result path use it, and `cleanupImpl` shuts it down right after setting `isCleanup_`.
+  - The reachability poll timer is stopped at cleanup, and stops itself if it still fires. A proxy
+    check that finishes during cleanup reports and triggers nothing.
+  - No waits were added and normal retries are unchanged.
+  - Test (real event loop): normal deduplicated deferral; a call queued before cleanup with events
+    pumped after it, as in the disconnect, is dropped; requests during cleanup run nothing; a
+    destroyed context runs nothing.
+  - Mutations: dropping the shutdown check in the queued call and dropping the deduplication are
+    caught. Dropping the early shutdown check in `schedule()` is equivalent (the queued call checks
+    again).
+  - **Known, not changed (upstream):** the order "WSNet cleanup, then a disconnect that pumps events"
+    is upstream's (2024). Older upstream slots that use WSNet (`onNetworkChange`,
+    `updateWsnetConnectivityState` and others) could in principle run in that pump too. Only the
+    fork's own queued and timer-driven paths are guarded here.
+- **Diagnostic tests, ``62f7253a``.** System-DNS workers are detached threads. `reset()` zeroed the
+  counters while workers from the previous test (or test part) could still be alive. A late one then
+  reached the next test's held start (6 waiting instead of 2) or its counters.
+  - `DnsProbes::systemDnsWorkersInFlight()` is a read-only accessor for the existing process-wide
+    count. It counts each worker from before its thread is created until it exits.
+  - The fake counts worker starts as well as exits. `areSystemDnsWorkersDone()`: none in flight and
+    started == ended.
+  - `cleanup()`, every mid-test reset and every loop round release the held workers and wait for that
+    (QTRY, no fixed sleep). `init()` asserts it. No cancellation assertion was changed.
+  - Results on one CPU (`start /affinity 1`), 30 runs each:
+    - before: 30/30 runs failed (`workersReleasedDuringLoggingNeverStart` in 30,
+      `finishedSystemDnsIsNotCountedAsRunning` in 11);
+    - after: 30/30 passed.
+  - Mutations on one CPU, 10 runs each:
+    - without the in-flight part: 10/10 failed (a worker created but not yet started is missed);
+    - without the started == ended part: 10/10 passed. The gap it closes (the in-flight count drops
+      just before the thread's exit is recorded) never showed here; it is kept as a safeguard.
+- **Local results:** all 9 suites pass (proxysettings 46/46, CLI build 53/53, connectivitydiagnostic
+  30/30). `/Zs` clean: `engine.cpp`, `dnsprobes.cpp`. moc clean: `engine.h`. The Linux suites were not
+  run here.
 
 ### 11.3 VM results, run #28 build (2026-12-12)
 
@@ -1838,8 +1893,8 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ## 13. First steps for the new session
 
 **Current (2026-12-14, night, supersedes the paragraphs below):** read section 4's first "Latest"
-paragraph and section 11.6, "Corrections after the review of 65da80a1" and "Correction after the
-review of cfbcb240". Wait for the reviewer and the
+paragraph and section 11.6, "Corrections after the review of 65da80a1", "Correction after the
+review of cfbcb240" and "Corrections after the review of d12099f7". Wait for the reviewer and the
 user. Never run cmake or ninja in the local `build/`.
 
 **Current (2026-12-14, supersedes the paragraphs below where they differ):** read section 4's first
