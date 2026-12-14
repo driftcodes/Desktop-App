@@ -2,6 +2,8 @@
 
 #include <QObject>
 
+#include "types/firewallsettings.h"
+
 class TestFirewallPolicy : public QObject
 {
     Q_OBJECT
@@ -49,10 +51,15 @@ private slots:
     void testCliDisconnectIgnoresLoginState();
     void testCliAlreadyDisconnectedExplainsFirewall();
     void testAlwaysOnAsksBeforeTurningOn();
+    void testAlwaysOnConfirmationKeepsRequestedMode();
     void testHelperRestartIsRestoredOnClient();
     // Review round 4
     void testPendingOffSurvivesRefreshAndTeardown();
     void testConfirmedOffCleansUpKeptDnsFilter();
     void testCliFirewallDecisionsUseEstablishedState();
     void testUnconfirmedOnIsNotShownOn();
+
+signals:
+    // Stands in for FirewallGroup::firewallPreferencesChanged (it emits its own member by reference).
+    void controlChanged(const types::FirewallSettings &settings);
 };

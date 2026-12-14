@@ -6,6 +6,7 @@
 #include "engine/firewall/firewallexceptions.h"
 #include "engine/firewall/firewallpolicy.h"
 #include "engine/requestproxysettings.h"
+#include "types/alwaysonconfirmation.h"
 #include "types/proxysettings.h"
 #include "utils/hardcodedsettings.h"
 #include "../../../../../helper/common/dns_filter_ownership.h"
@@ -1583,6 +1584,82 @@ void TestFirewallPolicy::testAlwaysOnAsksBeforeTurningOn()
     QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_ALWAYS_ON), settings(FIREWALL_MODE_AUTOMATIC)));
     QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_AUTOMATIC), settings(FIREWALL_MODE_MANUAL)));
     QVERIFY(!FS::needsAlwaysOnConfirmation(settings(FIREWALL_MODE_ALWAYS_ON), settings(FIREWALL_MODE_ALWAYS_ON)));
+}
+
+void TestFirewallPolicy::testAlwaysOnConfirmationKeepsRequestedMode()
+{
+    // Review of a6ffaec0, finding 3: the control emits its own settings member by reference through a
+    // Qt signal, and showing the saved mode again overwrites that member before the confirmation is
+    // built. The confirmation must still apply the requested mode.
+    const auto settings = [](FIREWALL_MODE mode) {
+        types::FirewallSettings s;
+        s.mode = mode;
+        return s;
+    };
+    enum class Answer { kAccept, kCancel, kDismiss };
+    struct Run
+    {
+        types::FirewallSettings control;  // the control's member (FirewallGroup::settings_)
+        QList<types::FirewallSettings> applied;
+        int asked = 0;
+        int cautions = 0;
+        bool isPlusText = false;
+    };
+    const auto run = [&](FIREWALL_MODE savedMode, FIREWALL_MODE requestedMode, Answer answer) {
+        Run r;
+        const types::FirewallSettings saved = settings(savedMode);
+        always_on_confirmation::Actions actions;
+        actions.resetControl = [&r](const types::FirewallSettings &s) { r.control = s; };
+        actions.askConfirmation = [&r, answer](bool isPlus, std::function<void()> accept) {
+            ++r.asked;
+            r.isPlusText = isPlus;
+            if (answer == Answer::kAccept) {
+                accept();
+            }
+            // kCancel and kDismiss: the dialog runs no handler.
+        };
+        actions.showPlusCaution = [&r]() { ++r.cautions; };
+        actions.apply = [&r](const types::FirewallSettings &s) { r.applied << s; };
+        const auto conn = connect(this, &TestFirewallPolicy::controlChanged, this,
+                                  [&](const types::FirewallSettings &fm) { always_on_confirmation::onUserChange(fm, saved, actions); },
+                                  Qt::DirectConnection);
+        r.control = settings(requestedMode);  // the user picked it in the control
+        emit controlChanged(r.control);
+        disconnect(conn);
+        return r;
+    };
+
+    for (const FIREWALL_MODE from : {FIREWALL_MODE_AUTOMATIC, FIREWALL_MODE_MANUAL}) {
+        for (const FIREWALL_MODE to : {FIREWALL_MODE_ALWAYS_ON, FIREWALL_MODE_ALWAYS_ON_PLUS}) {
+            const bool isPlus = to == FIREWALL_MODE_ALWAYS_ON_PLUS;
+            // Accept: exactly the requested mode is applied, once.
+            Run accepted = run(from, to, Answer::kAccept);
+            QCOMPARE(accepted.asked, 1);
+            QCOMPARE(accepted.isPlusText, isPlus);
+            QCOMPARE(accepted.applied.size(), 1);
+            QCOMPARE(accepted.applied.first().mode, to);
+            QCOMPARE(accepted.cautions, 0);
+            // Cancel and dismissal: nothing applied, the control shows the saved mode.
+            for (const Answer answer : {Answer::kCancel, Answer::kDismiss}) {
+                Run declined = run(from, to, answer);
+                QCOMPARE(declined.asked, 1);
+                QVERIFY(declined.applied.isEmpty());
+                QCOMPARE(declined.control.mode, from);
+            }
+        }
+    }
+    // Between the two Always On modes: no confirmation; Always On+ keeps its caution.
+    Run toPlus = run(FIREWALL_MODE_ALWAYS_ON, FIREWALL_MODE_ALWAYS_ON_PLUS, Answer::kCancel);
+    QCOMPARE(toPlus.asked, 0);
+    QCOMPARE(toPlus.cautions, 1);
+    QCOMPARE(toPlus.applied.size(), 1);
+    QCOMPARE(toPlus.applied.first().mode, FIREWALL_MODE_ALWAYS_ON_PLUS);
+    // Leaving Always On: applied directly.
+    Run off = run(FIREWALL_MODE_ALWAYS_ON, FIREWALL_MODE_AUTOMATIC, Answer::kCancel);
+    QCOMPARE(off.asked, 0);
+    QCOMPARE(off.cautions, 0);
+    QCOMPARE(off.applied.size(), 1);
+    QCOMPARE(off.applied.first().mode, FIREWALL_MODE_AUTOMATIC);
 }
 
 void TestFirewallPolicy::testHelperRestartIsRestoredOnClient()

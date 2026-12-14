@@ -12,6 +12,7 @@
 #include "languagecontroller.h"
 #include "tooltips/tooltipcontroller.h"
 #include "utils/hardcodedsettings.h"
+#include "types/alwaysonconfirmation.h"
 #ifdef Q_OS_LINUX
 #include "utils/linuxutils.h"
 #endif
@@ -248,14 +249,17 @@ void ConnectionWindowItem::onFirewallPreferencesChangedByUser(const types::Firew
     // Phase 2.1 F5: entering an Always On mode can cut off remote access; ask first. Nothing changes
     // until the user confirms: the control shows the saved mode meanwhile (a dialog dismissed without an
     // answer runs no handler), and the confirmed mode reaches it through the preference change.
-    if (types::FirewallSettings::needsAlwaysOnConfirmation(preferences_->firewallSettings(), fm)) {
-        firewallGroup_->setFirewallSettings(preferences_->firewallSettings());
+    // fm refers to the control's own settings, which showing the saved mode overwrites: onUserChange
+    // takes its copy first (always_on_confirmation.h).
+    always_on_confirmation::Actions actions;
+    actions.resetControl = [this](const types::FirewallSettings &saved) { firewallGroup_->setFirewallSettings(saved); };
+    actions.askConfirmation = [](bool isPlus, std::function<void()> accept) {
         QString text = tr("In this firewall mode, all traffic outside the VPN is blocked whenever the VPN is not "
                           "connected, including while the app is not running and after a restart. Split tunneling "
                           "exclusions do not apply then. If you reach this computer remotely (for example with "
                           "Remote Desktop), you can lose access to it until the VPN connects or the firewall mode "
                           "is changed.");
-        if (fm.mode == FIREWALL_MODE_ALWAYS_ON_PLUS) {
+        if (isPlus) {
             text += QStringLiteral(" ") + tr("The Windscribe API will not be available while disconnected either.");
         }
         GeneralMessageController::instance().showMessageWithRedAccept(
@@ -265,14 +269,13 @@ void ConnectionWindowItem::onFirewallPreferencesChangedByUser(const types::Firew
             tr("Turn On"),
             GeneralMessageController::tr(GeneralMessageController::kCancel),
             "",
-            [this, fm](bool) { applyFirewallSettings(fm); },
+            [accept](bool) { accept(); },
             std::function<void(bool)>(nullptr),
             std::function<void(bool)>(nullptr),
             GeneralMessage::kFromPreferences);
-        return;
-    }
+    };
     // Between the two Always On modes: the existing caution for "Firewall Always On+".
-    if (fm.mode == FIREWALL_MODE_ALWAYS_ON_PLUS) {
+    actions.showPlusCaution = []() {
         GeneralMessageController::instance().showMessage(
             "WARNING_YELLOW",
             tr("Caution"),
@@ -284,9 +287,9 @@ void ConnectionWindowItem::onFirewallPreferencesChangedByUser(const types::Firew
             std::function<void(bool)>(nullptr),
             std::function<void(bool)>(nullptr),
             GeneralMessage::kFromPreferences);
-    }
-
-    applyFirewallSettings(fm);
+    };
+    actions.apply = [this](const types::FirewallSettings &settings) { applyFirewallSettings(settings); };
+    always_on_confirmation::onUserChange(fm, preferences_->firewallSettings(), actions);
 }
 
 void ConnectionWindowItem::applyFirewallSettings(const types::FirewallSettings &fm)
