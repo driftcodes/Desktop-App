@@ -41,4 +41,11 @@ int deliverAppDns(const std::string &v4Address, bool onOtherThread);
 void setSystemDnsBlocked(bool isBlocked);
 void releaseSystemDns();
 
+// System-DNS worker threads wait at their start (before deciding whether to call the resolver) while
+// held. workersWaitingAtStart: how many are waiting there now.
+void setWorkerStartHeld(bool isHeld);
+int workersWaitingAtStart();
+// Worker threads that have finished (whatever they did).
+int workersEnded();
+
 } // namespace fake_probe_backend

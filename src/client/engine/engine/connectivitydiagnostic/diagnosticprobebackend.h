@@ -24,6 +24,9 @@ std::shared_ptr<wsnet::WSNetCancelableCallback> lookupAppDns(const std::string &
 // A blocking lookup through the OS resolver (getaddrinfo). Called on a worker thread. Returns
 // getaddrinfo's result code; addressCount is the number of addresses on success.
 int lookupSystemDns(const std::string &host, bool isV4, int &addressCount);
+// Called first on each system-DNS worker thread, before it decides whether its lookup may still start.
+// Does nothing here; the tests hold workers in it to reproduce a cancellation in that window.
+void systemDnsWorkerStarting();
 
 using HttpCallback = std::function<void(std::uint32_t elapsedMs, std::shared_ptr<wsnet::WSNetRequestError> error,
                                         const std::string &data)>;

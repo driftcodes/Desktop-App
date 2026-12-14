@@ -31,7 +31,10 @@ std::atomic<int> g_inFlightSystemDnsWorkers{0};
 struct SystemDnsProbeChannel
 {
     std::mutex mutex;
-    DnsProbes *owner = nullptr;  // cleared under the lock when DnsProbes is destroyed
+    DnsProbes *owner = nullptr;  // cleared under the lock when DnsProbes is cancelled or destroyed
+    // Set under the lock by the worker right before it calls the resolver, and only while owner is
+    // set: after cancel() cleared owner, a worker that had not set it never calls the resolver.
+    bool isInResolver = false;
 };
 
 DnsProbes::DnsProbes(QObject *parent, std::function<bool()> mayLaunch) : QObject(parent), mayLaunch_(std::move(mayLaunch))
@@ -51,6 +54,15 @@ bool DnsProbes::declineIfNotAllowed(DnsProbeResult &probe)
 
 DnsProbes::~DnsProbes()
 {
+    cancel();
+}
+
+int DnsProbes::cancel()
+{
+    if (isCancelled_)
+        return 0;
+    isCancelled_ = true;
+
     // Cancel any in-flight wsnet lookups so their callbacks become no-ops (the
     // cancelable callback synchronizes with the resolver thread, so this is safe
     // even if a callback is being invoked concurrently).
@@ -59,15 +71,19 @@ DnsProbes::~DnsProbes()
             handle->cancel();
     }
 
-    // Detach any still-running system-DNS workers: clear the back-pointer under
-    // the lock so a getaddrinfo() that returns later drops its result instead of
-    // touching this (now-destroyed) object or posting to the engine thread. The
-    // detached threads keep their own shared_ptr to the channel, so the channel
+    // Detach the system-DNS workers: clear the back-pointer under the lock. A worker that has not
+    // entered the resolver yet sees it and exits without a lookup; one already in getaddrinfo() (not
+    // cancellable) drops its result when it returns, instead of touching this object or posting to the
+    // engine thread. The detached threads keep their own shared_ptr to the channel, so the channel
     // outlives us; we never block waiting for them.
+    int alreadyRunning = 0;
     for (const auto &channel : systemChannels_) {
         std::lock_guard<std::mutex> lock(channel->mutex);
         channel->owner = nullptr;
+        if (channel->isInResolver)
+            ++alreadyRunning;
     }
+    return alreadyRunning;
 }
 
 void DnsProbes::start(const QString &host)
@@ -149,6 +165,16 @@ void DnsProbes::startSystemDnsProbe(const QString &host, bool isV4)
             ~WorkerCountGuard() { g_inFlightSystemDnsWorkers.fetch_sub(1, std::memory_order_relaxed); }
         } workerCountGuard;
 
+        // A worker is a new thread: it can start after the run was cancelled. It calls the resolver
+        // only if the run is still live at that point, decided under the same lock cancel() takes.
+        diagnostic_probe_backend::systemDnsWorkerStarting();
+        {
+            std::lock_guard<std::mutex> lock(channel->mutex);
+            if (channel->owner == nullptr)
+                return;
+            channel->isInResolver = true;
+        }
+
         QElapsedTimer timer;
         timer.start();
 
@@ -174,6 +200,8 @@ void DnsProbes::startSystemDnsProbe(const QString &host, bool isV4)
 
 void DnsProbes::onAppDnsFinished(bool isV4, std::shared_ptr<WSNetDnsRequestResult> result)
 {
+    if (isCancelled_)
+        return;  // already queued when the run was cancelled
     DnsProbeResult &probe = isV4 ? appDnsV4_ : appDnsV6_;
 
     const bool success = result->error()->isSuccess();
@@ -208,6 +236,8 @@ void DnsProbes::onAppDnsFinished(bool isV4, std::shared_ptr<WSNetDnsRequestResul
 
 void DnsProbes::onSystemDnsFinished(bool isV4, bool success, int errorCode, qint64 elapsedMs, int addressCount)
 {
+    if (isCancelled_)
+        return;  // already queued when the run was cancelled
     DnsProbeResult &probe = isV4 ? systemDnsV4_ : systemDnsV6_;
     probe.status = success ? ProbeStatus::kSuccess : ProbeStatus::kFailure;
     probe.errorCode = errorCode;

@@ -66,6 +66,14 @@ public:
 
     bool isFinished() const { return appFinishedCount_ >= kAppProbeCount && systemFinishedCount_ >= kSystemProbeCount; }
 
+    // Stops the run at once (review of a6ffaec0, F6 finding 1): cancels the wsnet lookups in flight
+    // (synchronously: no callback runs after this), and a system-DNS worker that has not entered
+    // getaddrinfo() yet never will. A getaddrinfo() already running cannot be stopped; it is left to
+    // return and its result is dropped. Returns how many of those were already running (the
+    // unavoidable ones). Nothing is reported after this (no result, no signal). Idempotent; the
+    // destructor calls it.
+    int cancel();
+
     // Called by the orchestrator when the overall cap fires. Reports any probe
     // still in flight (a non-cancelable system getaddrinfo() that has not yet
     // returned, or an app lookup still pending) as ProbeStatus::kTimeout instead
@@ -127,4 +135,5 @@ private:
     int appFinishedCount_ = 0;
     int systemFinishedCount_ = 0;
     bool started_ = false;
+    bool isCancelled_ = false;
 };

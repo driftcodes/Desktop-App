@@ -75,6 +75,21 @@ std::vector<std::shared_ptr<FakeCancelable>> g_httpHandles;
 std::mutex g_systemMutex;
 std::condition_variable g_systemCv;
 bool g_isSystemBlocked = false;
+bool g_isWorkerStartHeld = false;
+int g_workersWaitingAtStart = 0;
+std::atomic<int> g_workersEnded{0};
+
+// Counts a worker thread as ended when it leaves (its thread-local is destroyed at thread exit).
+struct WorkerEndCounter
+{
+    bool isWorker = false;
+    ~WorkerEndCounter()
+    {
+        if (isWorker)
+            ++g_workersEnded;
+    }
+};
+thread_local WorkerEndCounter t_workerEnd;
 
 } // namespace
 
@@ -101,6 +116,8 @@ void reset()
     g_httpOverrideIps.clear();
     g_httpHandles.clear();
     setSystemDnsBlocked(false);
+    setWorkerStartHeld(false);
+    g_workersEnded = 0;
 }
 
 std::vector<std::string> httpOverrideIps()
@@ -156,6 +173,24 @@ void releaseSystemDns()
     setSystemDnsBlocked(false);
 }
 
+void setWorkerStartHeld(bool isHeld)
+{
+    std::lock_guard<std::mutex> lock(g_systemMutex);
+    g_isWorkerStartHeld = isHeld;
+    g_systemCv.notify_all();
+}
+
+int workersWaitingAtStart()
+{
+    std::lock_guard<std::mutex> lock(g_systemMutex);
+    return g_workersWaitingAtStart;
+}
+
+int workersEnded()
+{
+    return g_workersEnded;
+}
+
 } // namespace fake_probe_backend
 
 namespace diagnostic_probe_backend {
@@ -168,6 +203,15 @@ std::shared_ptr<wsnet::WSNetCancelableCallback> lookupAppDns(const std::string &
     std::lock_guard<std::mutex> lock(g_mutex);
     g_heldLookups.push_back({isV4, callback, handle});
     return handle;
+}
+
+void systemDnsWorkerStarting()
+{
+    t_workerEnd.isWorker = true;
+    std::unique_lock<std::mutex> lock(g_systemMutex);
+    ++g_workersWaitingAtStart;
+    g_systemCv.wait(lock, [] { return !g_isWorkerStartHeld; });
+    --g_workersWaitingAtStart;
 }
 
 int lookupSystemDns(const std::string &host, bool isV4, int &addressCount)

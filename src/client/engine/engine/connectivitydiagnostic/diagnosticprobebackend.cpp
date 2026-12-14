@@ -33,6 +33,10 @@ std::shared_ptr<WSNetCancelableCallback> lookupAppDns(const std::string &host, b
     return WSNet::instance()->dnsResolver()->lookup(host, 0, isV4 ? IpFamily::kIpv4 : IpFamily::kIpv6, wsnetCallback);
 }
 
+void systemDnsWorkerStarting()
+{
+}
+
 int lookupSystemDns(const std::string &host, bool isV4, int &addressCount)
 {
     struct addrinfo hints;

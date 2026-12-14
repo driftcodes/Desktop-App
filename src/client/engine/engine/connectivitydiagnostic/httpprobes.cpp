@@ -23,6 +23,14 @@ HttpProbes::HttpProbes(QObject *parent, std::function<bool()> mayLaunch) : QObje
 
 HttpProbes::~HttpProbes()
 {
+    cancel();
+}
+
+void HttpProbes::cancel()
+{
+    if (isCancelled_)
+        return;
+    isCancelled_ = true;
     // Cancel any in-flight requests so their callbacks become no-ops. The
     // cancelable callback synchronizes with the wsnet thread, so this is safe even
     // if a callback is being invoked concurrently, and destruction never blocks.
@@ -72,7 +80,7 @@ void HttpProbes::launchProbe(ProbeId id, const QString &url, const QString &over
 {
     // Checked right before the request reaches the network: with a proxy selected (or its state not
     // known) it is not sent at all (see diagnosticprobepolicy.h).
-    if (!mayLaunch_ || !mayLaunch_()) {
+    if (isCancelled_ || !mayLaunch_ || !mayLaunch_()) {
         if (HttpProbeResult *probe = slotForId(id))
             probe->status = ProbeStatus::kSkipped;
         return;
@@ -123,6 +131,8 @@ HttpProbeResult *HttpProbes::slotForId(ProbeId id)
 
 void HttpProbes::onProbeFinished(ProbeId id, const ProbeOutcome &outcome)
 {
+    if (isCancelled_)
+        return;  // already queued when the run was cancelled
     if (id == ProbeId::kCertCheck) {
         // Verification-OFF probe: feeds certOk() only, never a result slot.
         certCheckRan_ = true;

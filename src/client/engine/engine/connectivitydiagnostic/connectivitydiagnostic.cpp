@@ -48,10 +48,9 @@ void ConnectivityDiagnostic::setProxySelected(bool isSelected)
         return;
     }
     if (running_ && !gate_.isCurrent(runGeneration_)) {
-        // Phase 2.1 F6: nothing more of this run may reach the network. The probe objects are deleted
-        // in finish(): their destructors cancel the wsnet lookups and requests in flight and detach the
-        // system-DNS workers, whose late results are dropped. Probes that had not reported stay "n/a".
-        qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy was selected during the run; its network probes are cancelled";
+        // Phase 2.1 F6: nothing more of this run may reach the network. finish() cancels the probes
+        // synchronously (wsnet lookups and requests in flight; system-DNS workers that have not entered
+        // getaddrinfo yet never do) before it deletes them. Probes that had not reported stay "n/a".
         result_.isNetworkProbingSkippedForProxy = true;
         finish();
     }
@@ -232,11 +231,20 @@ void ConnectivityDiagnostic::finish()
         overallTimer_->deleteLater();
         overallTimer_ = nullptr;
     }
+    // Cancel at once, not at the deferred deletion: no wsnet callback, request or new system lookup
+    // may follow (review of a6ffaec0, F6 finding 1). Never blocks on a getaddrinfo() already running.
     if (dnsProbes_ != nullptr) {
+        const int alreadyRunning = dnsProbes_->cancel();
+        if (result_.isNetworkProbingSkippedForProxy) {
+            result_.systemDnsAlreadyRunningAtCancel = alreadyRunning;
+            qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy was selected during the run; its network probes are"
+                              << "cancelled (system DNS lookups already running, results dropped:" << alreadyRunning << ")";
+        }
         dnsProbes_->deleteLater();
         dnsProbes_ = nullptr;
     }
     if (httpProbes_ != nullptr) {
+        httpProbes_->cancel();
         httpProbes_->deleteLater();
         httpProbes_ = nullptr;
     }

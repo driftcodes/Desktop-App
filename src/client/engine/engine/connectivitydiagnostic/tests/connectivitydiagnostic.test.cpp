@@ -283,6 +283,84 @@ void TestConnectivityDiagnostic::lateSystemDnsResultIsDropped()
     processEvents();
 }
 
+void TestConnectivityDiagnostic::queuedSystemDnsWorkersNeverStartAfterCancel()
+{
+    // Review of a6ffaec0, F6 finding 1: both system-DNS workers are held before they reach the
+    // resolver; a proxy is selected and the probe objects are deleted; then the workers are released.
+    // Neither may call the resolver. Repeated: each round is a fresh pair of threads.
+    for (int round = 0; round < 10; ++round) {
+        fake_probe_backend::reset();
+        fake_probe_backend::setWorkerStartHeld(true);
+        {
+            FakeCollector collector;
+            ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+            diagnostic.setProxySelected(false);
+            diagnostic.run();
+            QTRY_COMPARE(fake_probe_backend::workersWaitingAtStart(), 2);
+            diagnostic.setProxySelected(true);
+            QVERIFY(!diagnostic.isRunning());
+            QCOMPARE(diagnostic.lastResult().systemDnsAlreadyRunningAtCancel, 0);
+            processEvents();  // includes the deferred deletion of the probes
+            fake_probe_backend::setWorkerStartHeld(false);
+            QTRY_COMPARE(fake_probe_backend::workersEnded(), 2);
+            processEvents();
+        }
+        QCOMPARE(fake_probe_backend::counters().systemDns(), 0);
+        QCOMPARE(fake_probe_backend::counters().http.load(), 0);
+    }
+}
+
+void TestConnectivityDiagnostic::runningSystemDnsIsCountedAsUnavoidable()
+{
+    // A getaddrinfo() already running when the proxy is selected cannot be stopped: it is counted as
+    // such, its result is dropped and nothing follows it.
+    fake_probe_backend::setSystemDnsBlocked(true);
+    {
+        FakeCollector collector;
+        ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+        diagnostic.setProxySelected(false);
+        diagnostic.run();
+        QTRY_COMPARE(fake_probe_backend::counters().systemDns(), 2);
+        diagnostic.setProxySelected(true);
+        QCOMPARE(diagnostic.lastResult().systemDnsAlreadyRunningAtCancel, 2);
+        fake_probe_backend::releaseSystemDns();
+        QTRY_COMPARE(fake_probe_backend::workersEnded(), 2);
+        processEvents();
+        QCOMPARE(fake_probe_backend::counters().systemDns(), 2);  // none more
+        QCOMPARE(fake_probe_backend::counters().http.load(), 0);
+        QVERIFY(diagnostic.lastResult().systemDnsV4.status != ProbeStatus::kFailure);  // the late result dropped
+    }
+    processEvents();
+}
+
+void TestConnectivityDiagnostic::wsnetWorkIsCancelledSynchronously()
+{
+    // Selecting the proxy cancels the wsnet lookups and requests in flight before it returns, not at
+    // the next event loop pass.
+    {
+        FakeCollector collector;
+        ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+        diagnostic.setProxySelected(false);
+        diagnostic.run();
+        QCOMPARE(fake_probe_backend::counters().appDns(), 2);
+        diagnostic.setProxySelected(true);
+        QCOMPARE(fake_probe_backend::counters().cancels.load(), 2);  // no event processed in between
+    }
+    processEvents();
+    fake_probe_backend::reset();
+    {
+        FakeCollector collector;
+        ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+        diagnostic.setProxySelected(false);
+        diagnostic.run();
+        QCOMPARE(fake_probe_backend::deliverAppDns("192.0.2.10", false), 2);
+        processEvents();
+        QCOMPARE(fake_probe_backend::counters().http.load(), 4);
+        diagnostic.setProxySelected(true);
+        QCOMPARE(fake_probe_backend::counters().httpCancels.load(), 4);  // no event processed in between
+    }
+}
+
 void TestConnectivityDiagnostic::proxyRemovedAllowsTheNextRun()
 {
     FakeCollector collector;

@@ -110,6 +110,9 @@ struct ConnectivityDiagnosticResult
     // A proxy was selected (or its state was not known yet), so no DNS or HTTP probe was sent: they
     // would have bypassed the proxy (diagnosticprobepolicy.h). Every probe reads "skip".
     bool isNetworkProbingSkippedForProxy = false;
+    // A run cancelled because a proxy was selected: system DNS lookups (getaddrinfo) that had already
+    // started then and cannot be stopped (their results are dropped). Lookups not started yet never are.
+    int systemDnsAlreadyRunningAtCancel = 0;
 
     // --- E. Formatting helpers (centralized so all platforms match) ---
 

@@ -78,6 +78,10 @@ public:
     void start(const QString &apiUrl, const QString &nonApiUrl,
                const QString &forcedV4, const QString &forcedV6);
 
+    // Cancels every request in flight at once (no callback runs after this) and reports nothing more.
+    // Idempotent; the destructor calls it.
+    void cancel();
+
     bool isFinished() const { return finishedCount_ >= launchedCount_; }
 
     // Called by the orchestrator when the overall cap fires. Reports any launched
@@ -148,4 +152,5 @@ private:
     int launchedCount_ = 0;
     int finishedCount_ = 0;
     bool started_ = false;
+    bool isCancelled_ = false;
 };

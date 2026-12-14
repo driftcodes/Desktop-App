@@ -25,6 +25,9 @@ private slots:
     void proxySelectedWithDnsResultsQueuedStartsNoHttp();
     void proxySelectedDuringHttpCancelsRequests();
     void lateSystemDnsResultIsDropped();
+    void queuedSystemDnsWorkersNeverStartAfterCancel();
+    void runningSystemDnsIsCountedAsUnavoidable();
+    void wsnetWorkIsCancelledSynchronously();
     void proxyRemovedAllowsTheNextRun();
     void localOnlyRunKeepsLocalSnapshot();
 };
