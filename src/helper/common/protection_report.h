@@ -747,6 +747,16 @@ inline bool shouldHoldSessionAfterTunnelLoss(bool isSessionActive, bool isHelper
 {
     return isSessionActive && isHelperRestarting;
 }
+// Review of 2a44341b, finding 2: the connector says it ended because the helper did not answer a step of
+// the attempt (IConnection::isEndedByHelperRecovery). That reason travels with the queued event, so it
+// counts even when the restore completed before the connection manager handled the event (the check at
+// that moment finds no restart). The session is kept in reconnecting either way; its attempt is held
+// while the recovery is outstanding and resumed once after it, or, the recovery already confirmed,
+// started at once (once). The reconnection cap bounds both.
+inline bool shouldHoldSessionAfterTunnelLoss(bool isSessionActive, bool isHelperRestarting, bool isEndedByHelperRecovery)
+{
+    return isSessionActive && (isHelperRestarting || isEndedByHelperRecovery);
+}
 // The connection manager, when the attempt gate refuses an attempt.
 inline bool shouldHoldAfterGateRefusal(bool isAutomatic, bool isRecoveryOutstanding)
 {

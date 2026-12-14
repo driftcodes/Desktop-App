@@ -174,6 +174,9 @@ public:
     void driveUserInputRequired(UserInputType type) { emit userInputRequired(type); }
 
     void setAutoEmitDisconnected(bool value) { autoEmitDisconnected_ = value; }
+    // The connector ended because the helper did not answer (review of 2a44341b, finding 2).
+    void setEndedByHelperRecovery(bool value) { isEndedByHelperRecovery_ = value; }
+    bool isEndedByHelperRecovery() const override { return isEndedByHelperRecovery_; }
     void setPrepareBehavior(PrepareBehavior behavior) { prepareBehavior_ = behavior; }
     void setPrepareFailure(ConnectError err) { prepareFailure_ = err; }
     void setPrepareInputType(UserInputType type) { prepareInputType_ = type; }
@@ -195,6 +198,7 @@ private:
     UserInputType prepareInputType_ = UserInputType::Username;
     bool isDisconnected_ = true;
     bool autoEmitDisconnected_ = true;
+    bool isEndedByHelperRecovery_ = false;
     bool dualStackEgress_ = false;
     bool allowFirewallAfterConnectionRuntime_ = true;
     int startConnectCount_ = 0;

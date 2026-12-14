@@ -4332,3 +4332,207 @@ void TestConnectionManager::testUnansweredLaunchOfUserConnectIsHeld()
     QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
     QCOMPARE(errorSpy.count(), 0);
 }
+
+// Review of 2a44341b, finding 2. The connector's disconnected() is queued; ConnectionManager checked the
+// helper only when it handled the event. A restore that completed in between left no trace, and a
+// connecting attempt ended as an ordinary failure (one attempt, one disconnect, no resume). The connector
+// now says why it ended (IConnection::isEndedByHelperRecovery), so the reason survives the delivery.
+namespace {
+FakeConnection *startOpenVpnTcpViaProxy(ConnectionManager *cm, FakeConnectionAttemptStrategyFactory *strategies,
+                                        FakeConnectionFactory *connections, PROXY_OPTION option)
+{
+    CurrentConnectionDescr descr;
+    descr.connectionNodeType = CONNECTION_NODE_DEFAULT;
+    descr.protocol = types::Protocol::OPENVPN_TCP;
+    descr.ip = "10.0.0.4";
+    descr.port = 443;
+    strategies->setCurrentConnectionSettings(descr);
+    ConnectRequest req;
+    req.bli = QSharedPointer<FakeLocationInfo>::create();
+    req.proxySettings = types::ProxySettings(option, "127.0.0.1", 2080, "", "");
+    req.openVpn.proxySettings = req.proxySettings;
+    cm->clickConnect(req);
+    return connections->lastCreated();
+}
+
+void addProxyRows()
+{
+    QTest::addColumn<int>("option");
+    QTest::addColumn<bool>("isResumedAttempt");
+    QTest::newRow("HTTP, the user's connect (R6a)") << (int)PROXY_OPTION_HTTP << false;
+    QTest::newRow("SOCKS5, the user's connect (R6a)") << (int)PROXY_OPTION_SOCKS << false;
+    QTest::newRow("HTTP, a resumed attempt (R3)") << (int)PROXY_OPTION_HTTP << true;
+    QTest::newRow("SOCKS5, a resumed attempt (R3)") << (int)PROXY_OPTION_SOCKS << true;
+}
+} // namespace
+
+void TestConnectionManager::testUnansweredAttemptAfterCompletedRestore_data()
+{
+    addProxyRows();
+}
+
+// The restore completes before the event is handled: the same request is started again, once.
+void TestConnectionManager::testUnansweredAttemptAfterCompletedRestore()
+{
+    QFETCH(int, option);
+    QFETCH(bool, isResumedAttempt);
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = startOpenVpnTcpViaProxy(cm_, attemptStrategyFactory_, connectionFactory_, (PROXY_OPTION)option);
+    QVERIFY(conn);
+    if (isResumedAttempt) {
+        // R3: connected, the first restart held the session, its attempt was resumed.
+        conn->driveConnected(vpnAdapterInfo());
+        QTRY_COMPARE(cm_->state_, ConnectionManager::State::kConnected);
+        const int created = connectionFactory_->createdCount();
+        conn->driveDisconnected();
+        QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+        sim.isRestarting = false;
+        QVERIFY(cm_->resumeDeferredAttempt());
+        QTRY_COMPARE(connectionFactory_->createdCount(), created + 1);
+        conn = connectionFactory_->lastCreated();
+    }
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    // The launch got no answer (the helper restarting); the event is queued...
+    conn->setEndedByHelperRecovery(true);
+    conn->driveDisconnected();
+    // ...and the restore completes and is confirmed before the connection manager handles it. The
+    // engine's resume finds nothing held; the check at the event finds no restart.
+    sim.isRestarting = false;
+    sim.isLossCheckFinds = false;
+    QVERIFY(!cm_->resumeDeferredAttempt());
+
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);  // before: no new attempt
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(disconnectedSpy.count(), 0);                                // before: one disconnect
+    QVERIFY(cm_->timerReconnection_.isActive());                         // the reconnection cap bounds it
+    QCOMPARE((int)cm_->lastRequest_.proxySettings.option(), option);     // the same request, its proxy
+    QVERIFY(!cm_->resumeDeferredAttempt());                              // exactly once
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+}
+
+void TestConnectionManager::testUnansweredAttemptWhileRestoreOutstanding_data()
+{
+    addProxyRows();
+}
+
+// The other order: the restore is still outstanding when the event is handled: held, resumed once.
+void TestConnectionManager::testUnansweredAttemptWhileRestoreOutstanding()
+{
+    QFETCH(int, option);
+    QFETCH(bool, isResumedAttempt);
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = startOpenVpnTcpViaProxy(cm_, attemptStrategyFactory_, connectionFactory_, (PROXY_OPTION)option);
+    QVERIFY(conn);
+    if (isResumedAttempt) {
+        conn->driveConnected(vpnAdapterInfo());
+        QTRY_COMPARE(cm_->state_, ConnectionManager::State::kConnected);
+        const int created = connectionFactory_->createdCount();
+        conn->driveDisconnected();
+        QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+        sim.isRestarting = false;
+        QVERIFY(cm_->resumeDeferredAttempt());
+        QTRY_COMPARE(connectionFactory_->createdCount(), created + 1);
+        conn = connectionFactory_->lastCreated();
+    }
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    sim.isRestarting = true;  // the restart is under way when the event is handled
+    conn->setEndedByHelperRecovery(true);
+    conn->driveDisconnected();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);  // held
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(disconnectedSpy.count(), 0);
+
+    sim.isRestarting = false;
+    QVERIFY(cm_->resumeDeferredAttempt());
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+// The negative control: a connector that ended without that reason (a genuine failure) after the restore
+// completed keeps the existing handling: the user's connect ends, nothing is redialed.
+void TestConnectionManager::testBareEndAfterCompletedRestoreStillEnds()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    sim.isLossCheckFinds = false;
+    FakeConnection *conn = startOpenVpnTcpViaProxy(cm_, attemptStrategyFactory_, connectionFactory_, PROXY_OPTION_HTTP);
+    QVERIFY(conn);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+    conn->driveDisconnected();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+}
+
+// Repeated restarts, both orders alternately: every unanswered attempt is started again exactly once.
+void TestConnectionManager::testRepeatedUnansweredAttemptsBothOrders()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    sim.isLossCheckFinds = false;
+    FakeConnection *conn = startOpenVpnTcpViaProxy(cm_, attemptStrategyFactory_, connectionFactory_, PROXY_OPTION_SOCKS);
+    QVERIFY(conn);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    for (int i = 0; i < 4; ++i) {
+        const int createdBefore = connectionFactory_->createdCount();
+        const bool isRestoreDoneFirst = (i % 2) == 0;
+        sim.isRestarting = !isRestoreDoneFirst;
+        conn->setEndedByHelperRecovery(true);
+        conn->driveDisconnected();
+        if (!isRestoreDoneFirst) {
+            QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+            QTest::qWait(20);
+            QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+            sim.isRestarting = false;
+            QVERIFY(cm_->resumeDeferredAttempt());
+        }
+        QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+        QVERIFY(!cm_->resumeDeferredAttempt());
+        QTest::qWait(20);
+        QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+        conn = connectionFactory_->lastCreated();
+    }
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(disconnectedSpy.count(), 0);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+}
+
+// The user disconnects after the unanswered attempt ended and before the event is handled: the
+// disconnect wins; nothing is started or resumed.
+void TestConnectionManager::testUnansweredAttemptCancelledByDisconnect()
+{
+    HelperRestartSim sim;
+    sim.install(cm_);
+    FakeConnection *conn = startOpenVpnTcpViaProxy(cm_, attemptStrategyFactory_, connectionFactory_, PROXY_OPTION_HTTP);
+    QVERIFY(conn);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+    conn->setEndedByHelperRecovery(true);
+    conn->driveDisconnected();
+    cm_->clickDisconnect();
+    sim.isRestarting = false;
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    QTest::qWait(50);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+    QCOMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+}

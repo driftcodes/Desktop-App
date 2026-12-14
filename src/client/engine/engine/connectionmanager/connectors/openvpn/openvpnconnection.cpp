@@ -531,6 +531,7 @@ bool OpenVPNConnection::runOpenVPN()
 void OpenVPNConnection::run()
 {
     BIND_CRASH_HANDLER_FOR_THREAD();
+    isEndedByHelperRecovery_ = false;
 #ifdef Q_OS_WIN
     // NOTE: The emergency connect OpenVPN server is old-old and generates data packets not supported by the DCO driver.
     // DCO cannot carry OpenVPN's proxy support, so a proxied attempt always uses the regular adapter.
@@ -622,6 +623,7 @@ void OpenVPNConnection::funcRunOpenVPN()
         case protection_report::LaunchFailure::kHelperRecovering:
             qCWarning(LOG_CONNECTION) << "The OpenVPN launch got no answer from the helper (restarting or not restored yet); "
                                          "ending this attempt as a tunnel loss";
+            isEndedByHelperRecovery_ = true;  // read with the disconnected event (review of 2a44341b, finding 2)
             setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
             return;
         case protection_report::LaunchFailure::kRejectedConfig:

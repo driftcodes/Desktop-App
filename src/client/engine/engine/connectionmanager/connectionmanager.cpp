@@ -314,6 +314,8 @@ void ConnectionManager::onConnectionDisconnected()
 
     qCDebug(LOG_CONNECTION) << "ConnectionManager::onConnectionDisconnected(), state_ =" << state_;
 
+    // Read before the connector is retired (review of 2a44341b, finding 2).
+    const bool isEndedByHelperRecovery = connector_->isEndedByHelperRecovery();
     connector_->teardown();
     // A pre-dial connector changed no DNS/gai state; issuing the restores would undo the
     // PREVIOUS session's cleanup work a second time.
@@ -335,18 +337,29 @@ void ConnectionManager::onConnectionDisconnected()
     // Phase 2.1 F1: a tunnel that ended because the helper restarts (its graceful stop ends OpenVPN) is
     // not redialed now (the redial would fail at its DNS-leak step) and does not end the session: it
     // waits in reconnecting for the restore, then the same request is dialed again, once.
+    // Review of 2a44341b, finding 2: a connector that ended because the helper did not answer a step of
+    // the attempt says so with the event; the check below runs only when the event is handled, after a
+    // restore that completed in between would find nothing. Disconnect (kStopping), shutdown and a
+    // retired connector's event (ignored above) are not affected.
     const bool isSessionActive = state_ == State::kConnected || state_ == State::kConnecting || state_ == State::kReconnecting;
-    if (isSessionActive && tunnelLossCheck_) {
-        const bool isHelperRestarting = tunnelLossCheck_();
-        if (protection_report::shouldHoldSessionAfterTunnelLoss(isSessionActive, isHelperRestarting)) {
-            qCWarning(LOG_CONNECTION) << "The tunnel ended while the helper restarts (state" << state_
-                                      << "); the session waits for the restore";
+    if (isSessionActive && (tunnelLossCheck_ || isEndedByHelperRecovery)) {
+        const bool isHelperRestarting = tunnelLossCheck_ ? tunnelLossCheck_() : false;
+        if (protection_report::shouldHoldSessionAfterTunnelLoss(isSessionActive, isHelperRestarting, isEndedByHelperRecovery)) {
+            if (isHelperRestarting) {
+                qCWarning(LOG_CONNECTION) << "The tunnel ended while the helper restarts (state" << state_
+                                          << "); the session waits for the restore";
+            } else {
+                qCWarning(LOG_CONNECTION) << "The attempt ended because the helper did not answer it (state" << state_
+                                          << "); the helper's recovery has completed since: the same request is started again";
+            }
             if (state_ != State::kReconnecting) {
                 enterReconnecting();
             } else {
                 startReconnectionTimer();
             }
-            startAttempt();  // held by the recovery hold; resumed by resumeDeferredAttempt()
+            // Held while the recovery is outstanding and resumed once by resumeDeferredAttempt(); the
+            // recovery already confirmed (recoveryHold_ false): started now, once.
+            startAttempt();
             return;
         }
     }

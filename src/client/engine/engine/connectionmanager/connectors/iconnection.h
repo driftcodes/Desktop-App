@@ -106,6 +106,12 @@ public:
     // daemon text. Consumed once, so a later error cannot reuse a stale line.
     virtual QString takeConnectErrorDetail() { return QString(); }
 
+    // Review of 2a44341b, finding 2: the connector ended its attempt because the helper did not answer a
+    // step of it (its pipe lost, or a restarted helper refusing it before this client's restore). Set
+    // before it emits disconnected() and read by the connection manager when it handles that event, so
+    // the reason is not lost when the helper's restore completes before the queued event is processed.
+    virtual bool isEndedByHelperRecovery() const { return false; }
+
 signals:
     void prepared();
     void prepareFailed(ConnectError err);

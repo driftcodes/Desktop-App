@@ -3066,6 +3066,22 @@ void testLaunchCleanupIsConfirmed()
     VERIFY(classifyProcessEnd(true, false, false, false) == ProcessEnd::kNotEnded); // TerminateProcess failed
 }
 
+// Review of 2a44341b, finding 2: the connector's reason holds the session even when the check at the
+// event finds no restart (the restore completed first); without it, as before.
+void testUnansweredReasonSurvivesDelivery()
+{
+    using namespace protection_report;
+    VERIFY(shouldHoldSessionAfterTunnelLoss(true, false, true));   // restore completed first
+    VERIFY(shouldHoldSessionAfterTunnelLoss(true, true, true));    // still outstanding
+    VERIFY(shouldHoldSessionAfterTunnelLoss(true, true, false));   // F1's tunnel loss
+    VERIFY(!shouldHoldSessionAfterTunnelLoss(true, false, false)); // a genuine end
+    VERIFY(!shouldHoldSessionAfterTunnelLoss(false, true, true));  // disconnecting or disconnected
+    // Restore completed first: the attempt is not deferred (the recovery is confirmed) and starts once.
+    DeferredAttempt held;
+    VERIFY(held.onAttempt(shouldDeferAutomaticAttempt(true, false, false, State::kConfirmed)));
+    VERIFY(!held.takeResume(true));
+}
+
 // Review round 3, C: A -> B -> C. C answers B's restore (refused there, C's report returned): it is
 // retargeted to C at once, not counted against B. A late acknowledgement for B after C was probed does
 // not reopen commands; C stays held until its own restore is taken.
@@ -3542,6 +3558,7 @@ int main()
     testHelperRestartHoldsTheSessionUntilRestored();
     testLaunchDuringHelperRestartIsHeld();
     testLaunchCleanupIsConfirmed();
+    testUnansweredReasonSurvivesDelivery();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

@@ -73,6 +73,9 @@ private:
     QString connectErrorDetail_;
     // Run #32, N2: false when the last launch command got no answer from the helper (Windows).
     bool isLaunchAnswered_ = true;
+    // Review of 2a44341b, finding 2: this attempt ended because the helper did not answer a step of it
+    // (IConnection::isEndedByHelperRecovery). Written on the connector's thread before disconnected().
+    std::atomic<bool> isEndedByHelperRecovery_{false};
     // Set once startConnect() runs; teardown() must not issue the mac route delete for a connector
     // that never dialed (the helper would be hit with another session's ip).
     bool isDialed_ = false;
@@ -118,6 +121,7 @@ private:
     // push to decide whether the tunnel carries all IPv4 traffic (automatic firewall).
     customconfigs::OvpnRoutingPolicy routingPolicy_;
     QString takeConnectErrorDetail() override;
+    bool isEndedByHelperRecovery() const override { return isEndedByHelperRecovery_.load(); }
 
 #ifdef Q_OS_WIN
     using ManagementSocket = boost::asio::ip::tcp::socket;

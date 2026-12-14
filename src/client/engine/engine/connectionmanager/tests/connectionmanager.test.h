@@ -183,6 +183,13 @@ private slots:
     void testGateRefusalWithoutRecoveryEndsSession();
     void testUnansweredLaunchAfterResumeIsHeldAgain();
     void testUnansweredLaunchOfUserConnectIsHeld();
+    void testUnansweredAttemptAfterCompletedRestore_data();
+    void testUnansweredAttemptAfterCompletedRestore();
+    void testUnansweredAttemptWhileRestoreOutstanding_data();
+    void testUnansweredAttemptWhileRestoreOutstanding();
+    void testBareEndAfterCompletedRestoreStillEnds();
+    void testRepeatedUnansweredAttemptsBothOrders();
+    void testUnansweredAttemptCancelledByDisconnect();
     void testEmptyWalkFailsWithLocationUnavailable();
     void testEmptyWalkUnderProxyFailsWithProxyRequiresTcp();
     void testProxyWithNonTcpProtocolRefusesDirectConnection();
