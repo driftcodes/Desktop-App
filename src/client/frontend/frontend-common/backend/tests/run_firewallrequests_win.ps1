@@ -17,7 +17,7 @@ $libs = 'Qt6Test.lib Qt6Core.lib Qt6BundledZLIB.lib Qt6BundledPcre2.lib synchron
         'advapi32.lib authz.lib kernel32.lib netapi32.lib ntdll.lib ole32.lib runtimeobject.lib shell32.lib ' +
         'user32.lib uuid.lib version.lib winmm.lib ws2_32.lib icuuc.lib icuin.lib'
 $cl = "cl /nologo /std:c++17 /EHsc /Zc:__cplusplus /permissive- /MT /bigobj /DQT_STATIC /DNOMINMAX " +
-      "/Fo$Work\ /Fe$Work\firewallrequests.exe /I$repo\src\client\client-common /I$repo\src\windscribe-cli " +
+      "/Fo$Work\ /Fe$Work\firewallrequests.exe /I$repo\src\client\client-common /I$repo\src " +
       "/I$Vcpkg\include /I$Vcpkg\include\Qt6 /I$Vcpkg\include\Qt6\QtCore /I$Vcpkg\include\Qt6\QtTest " +
       "$t\tests\firewallrequests.test.cpp $t\firewallstatehelper.cpp $Work\moc_fsh.cpp $Work\moc_test.cpp " +
       "/link /LIBPATH:$Vcpkg\lib $libs"

@@ -4,7 +4,7 @@
 #include <QtTest>
 
 #include "../firewallstatehelper.h"
-#include "clidisconnectgate.h"
+#include "windscribe-cli/clidisconnectgate.h"
 #include "types/firewallrequest.h"
 
 // Run #32, N3. The frontend side is the real FirewallStateHelper (what Backend asks for the state and

@@ -175,7 +175,7 @@ d="$work/firewallrequests"
 FB=src/client/frontend/frontend-common/backend
 qt_suite "$d" "$FB/firewallstatehelper.h $FB/tests/firewallrequests.test.h" \
     "$FB/tests/firewallrequests.test.cpp $FB/firewallstatehelper.cpp" \
-    "-I$C -Isrc/windscribe-cli $QTI" ""
+    "-I$C -Isrc $QTI" ""
 run_suite firewallrequests "$d" $?
 
 # 4. Proxy settings (Qt Test), also with the Linux CLI's INI code (CLI_ONLY)
