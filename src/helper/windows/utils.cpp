@@ -1311,13 +1311,6 @@ scoped_permits::ClientPresence clientPresence()
     return scoped_permits::classifyClientPresence(isRead, entries);
 }
 
-bool isAnyProcessNamed(const std::wstring &exeName, bool &isComplete)
-{
-    bool isFound = false;
-    isComplete = forEachProcessNamed(exeName, [&](DWORD) { isFound = true; });
-    return isFound;
-}
-
 bool terminateInstalledProcesses(const std::wstring &exeName)
 {
     const std::wstring expectedPath = getExePath() + L"\\" + exeName;

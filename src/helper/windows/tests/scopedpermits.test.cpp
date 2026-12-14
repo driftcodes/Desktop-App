@@ -2927,23 +2927,6 @@ void testHelperRestartHoldsTheSessionUntilRestored()
     }
 }
 
-// Phase 2.1 F2 (R2b): the adapter (and so its routes) left by a killed instance is deleted only with
-// its ownership verified; a session still running, or an unreadable process list, keeps it.
-void testLeftoverOpenVpnAdapterDeletedOnlyWhenVerified()
-{
-    using scoped_permits::LeftoverAdapterAction;
-    using scoped_permits::leftoverOpenVpnAdapterAction;
-    // Created by this instance: the normal removal, whatever runs.
-    VERIFY(leftoverOpenVpnAdapterAction(true, true, false) == LeftoverAdapterAction::kNotLeftover);
-    VERIFY(leftoverOpenVpnAdapterAction(true, false, true) == LeftoverAdapterAction::kNotLeftover);
-    // A previous instance's, its tunnel ended, nothing of OpenVPN runs: deleted.
-    VERIFY(leftoverOpenVpnAdapterAction(false, true, false) == LeftoverAdapterAction::kDelete);
-    // An OpenVPN process still runs (the adopted session ending, or another): kept.
-    VERIFY(leftoverOpenVpnAdapterAction(false, true, true) == LeftoverAdapterAction::kKeep);
-    // The process list could not be read completely: not verified, kept.
-    VERIFY(leftoverOpenVpnAdapterAction(false, false, false) == LeftoverAdapterAction::kKeep);
-}
-
 // Review round 3, C: A -> B -> C. C answers B's restore (refused there, C's report returned): it is
 // retargeted to C at once, not counted against B. A late acknowledgement for B after C was probed does
 // not reopen commands; C stays held until its own restore is taken.
@@ -3418,7 +3401,6 @@ int main()
     testFailedBaselineRemovalKeepsOffPending();
     testRemovedBaselineIsReadBack();
     testHelperRestartHoldsTheSessionUntilRestored();
-    testLeftoverOpenVpnAdapterDeletedOnlyWhenVerified();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

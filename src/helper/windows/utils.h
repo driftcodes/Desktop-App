@@ -92,7 +92,4 @@ namespace Utils
     // handle the process is ended through. Returns false if one of them could not be ended, checked,
     // or confirmed ended.
     bool terminateInstalledProcesses(const std::wstring &exeName);
-    // Whether any process named exeName runs (whatever its path). isComplete false: the process list
-    // could not be read to its end (the answer is then not to be relied on).
-    bool isAnyProcessNamed(const std::wstring &exeName, bool &isComplete);
 }
