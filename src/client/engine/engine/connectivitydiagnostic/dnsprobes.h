@@ -73,6 +73,9 @@ public:
     // unavoidable ones). Nothing is reported after this (no result, no signal). Idempotent; the
     // destructor calls it.
     int cancel();
+    // Whether this run sent anything to the network: an app DNS lookup, or a system lookup that
+    // entered the resolver.
+    bool hasSentAny() const;
 
     // Called by the orchestrator when the overall cap fires. Reports any probe
     // still in flight (a non-cancelable system getaddrinfo() that has not yet
@@ -136,4 +139,5 @@ private:
     int systemFinishedCount_ = 0;
     bool started_ = false;
     bool isCancelled_ = false;
+    int appLaunched_ = 0;
 };

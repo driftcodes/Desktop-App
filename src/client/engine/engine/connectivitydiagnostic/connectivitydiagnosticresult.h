@@ -110,8 +110,11 @@ struct ConnectivityDiagnosticResult
     // A proxy was selected (or its state was not known yet), so no DNS or HTTP probe was sent: they
     // would have bypassed the proxy (diagnosticprobepolicy.h). Every probe reads "skip".
     bool isNetworkProbingSkippedForProxy = false;
-    // A run cancelled because a proxy was selected: system DNS lookups (getaddrinfo) that had already
-    // started then and cannot be stopped (their results are dropped). Lookups not started yet never are.
+    // A run cancelled because a proxy was selected after it had sent probes (review of 65da80a1, F6
+    // finding 1): not "nothing was sent". Its probes were cancelled and its results are incomplete.
+    bool isNetworkProbingCancelledForProxy = false;
+    // Such a run: system DNS lookups (getaddrinfo) inside the resolver at that moment, which cannot be
+    // stopped (their results are dropped). Lookups not started yet never are; finished ones not counted.
     int systemDnsAlreadyRunningAtCancel = 0;
 
     // --- E. Formatting helpers (centralized so all platforms match) ---
@@ -298,6 +301,8 @@ inline QStringList ConnectivityDiagnosticResult::analyzeHints() const
 
     if (isNetworkProbingSkippedForProxy)
         hints << QStringLiteral("HINT: a proxy is selected, so no network probe was sent (they would bypass it) - check that the proxy is running and its settings are correct.");
+    else if (isNetworkProbingCancelledForProxy)
+        hints << QStringLiteral("HINT: a proxy was selected during the diagnostic; the probes already sent were cancelled and the results are incomplete - check that the proxy is running and its settings are correct.");
 
     // Lowest layer first: interface / routing.
     if (isFalse(haveActiveInterface))

@@ -49,10 +49,12 @@ void ConnectivityDiagnostic::setProxySelected(bool isSelected)
     }
     if (running_ && !gate_.isCurrent(runGeneration_)) {
         // Phase 2.1 F6: nothing more of this run may reach the network. finish() cancels the probes
-        // synchronously (wsnet lookups and requests in flight; system-DNS workers that have not entered
-        // getaddrinfo yet never do) before it deletes them. Probes that had not reported stay "n/a".
-        result_.isNetworkProbingSkippedForProxy = true;
+        // synchronously, first of all (review of 65da80a1: before any logging): system-DNS workers that
+        // have not entered getaddrinfo yet never do; wsnet lookups and requests in flight are cancelled.
+        // Probes that had not reported stay "n/a".
+        isCancellingForProxy_ = true;
         finish();
+        isCancellingForProxy_ = false;
     }
 }
 
@@ -219,11 +221,36 @@ void ConnectivityDiagnostic::finish()
     if (!running_)
         return;
 
+    // Cancel first, before reading or logging anything: no wsnet callback, request or new system
+    // lookup may follow (reviews of a6ffaec0 and 65da80a1, F6 finding 1). Never blocks on a
+    // getaddrinfo() already running.
+    int alreadyRunning = 0;
+    bool hasSentAny = false;
+    if (dnsProbes_ != nullptr) {
+        alreadyRunning = dnsProbes_->cancel();
+        hasSentAny = dnsProbes_->hasSentAny();
+    }
+    if (httpProbes_ != nullptr) {
+        httpProbes_->cancel();
+        hasSentAny = hasSentAny || httpProbes_->launchedCount() > 0;
+    }
+    if (isCancellingForProxy_) {
+        // Sent nothing yet: the same as a local-only run. Otherwise it is not "nothing was sent".
+        result_.isNetworkProbingSkippedForProxy = !hasSentAny;
+        result_.isNetworkProbingCancelledForProxy = hasSentAny;
+        result_.systemDnsAlreadyRunningAtCancel = alreadyRunning;
+    }
+
     // Read whatever the probes have reached, even on the timeout path where their
     // finished() signal may not have fired (unreported probes stay kNotRun).
     copyDnsResults();
     copyHttpResults();
 
+    if (isCancellingForProxy_) {
+        qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy was selected during the run; its network probes are"
+                          << "cancelled (probes sent before:" << (hasSentAny ? "yes" : "no")
+                          << "; system DNS lookups still running, results dropped:" << alreadyRunning << ")";
+    }
     logResults();
 
     if (overallTimer_ != nullptr) {
@@ -231,20 +258,11 @@ void ConnectivityDiagnostic::finish()
         overallTimer_->deleteLater();
         overallTimer_ = nullptr;
     }
-    // Cancel at once, not at the deferred deletion: no wsnet callback, request or new system lookup
-    // may follow (review of a6ffaec0, F6 finding 1). Never blocks on a getaddrinfo() already running.
     if (dnsProbes_ != nullptr) {
-        const int alreadyRunning = dnsProbes_->cancel();
-        if (result_.isNetworkProbingSkippedForProxy) {
-            result_.systemDnsAlreadyRunningAtCancel = alreadyRunning;
-            qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy was selected during the run; its network probes are"
-                              << "cancelled (system DNS lookups already running, results dropped:" << alreadyRunning << ")";
-        }
         dnsProbes_->deleteLater();
         dnsProbes_ = nullptr;
     }
     if (httpProbes_ != nullptr) {
-        httpProbes_->cancel();
         httpProbes_->deleteLater();
         httpProbes_ = nullptr;
     }

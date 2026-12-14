@@ -83,6 +83,8 @@ public:
     void cancel();
 
     bool isFinished() const { return finishedCount_ >= launchedCount_; }
+    // Requests sent to the network.
+    int launchedCount() const { return launchedCount_; }
 
     // Called by the orchestrator when the overall cap fires. Reports any launched
     // probe that has not yet reported as ProbeStatus::kTimeout instead of leaving

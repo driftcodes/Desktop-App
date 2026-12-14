@@ -2,7 +2,9 @@
 
 #include <QCoreApplication>
 #include <QSignalSpy>
+#include <QElapsedTimer>
 #include <QTest>
+#include <QThread>
 
 #include "../connectivitydiagnostic.h"
 #include "../diagnosticprobepolicy.h"
@@ -358,6 +360,98 @@ void TestConnectivityDiagnostic::wsnetWorkIsCancelledSynchronously()
         QCOMPARE(fake_probe_backend::counters().http.load(), 4);
         diagnostic.setProxySelected(true);
         QCOMPARE(fake_probe_backend::counters().httpCancels.load(), 4);  // no event processed in between
+    }
+}
+
+namespace {
+// Releases the held system-DNS workers from inside the first diagnostic log message and waits there
+// until both have made their decision (entered the resolver, or left without it): the reviewer's
+// reproduction of finding 1 (65da80a1), made deterministic.
+QtMessageHandler g_previousHandler = nullptr;
+bool g_isReleaseOnLog = false;
+void releaseWorkersOnLog(QtMsgType type, const QMessageLogContext &context, const QString &message)
+{
+    if (g_isReleaseOnLog && message.contains(QStringLiteral("ConnectivityDiagnostic"))) {
+        g_isReleaseOnLog = false;
+        fake_probe_backend::setWorkerStartHeld(false);
+        QElapsedTimer timer;
+        timer.start();
+        while (fake_probe_backend::workersEnded() + fake_probe_backend::counters().systemDns() < 2 && timer.elapsed() < 5000) {
+            QThread::msleep(1);
+        }
+    }
+    if (g_previousHandler)
+        g_previousHandler(type, context, message);
+}
+} // namespace
+
+void TestConnectivityDiagnostic::workersReleasedDuringLoggingNeverStart()
+{
+    // Review of 65da80a1, F6 finding 1: admission to the resolver closes before finish() logs.
+    for (int round = 0; round < 15; ++round) {
+        fake_probe_backend::reset();
+        fake_probe_backend::setWorkerStartHeld(true);
+        {
+            FakeCollector collector;
+            ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+            diagnostic.setProxySelected(false);
+            diagnostic.run();
+            QTRY_COMPARE(fake_probe_backend::workersWaitingAtStart(), 2);
+            g_isReleaseOnLog = true;
+            g_previousHandler = qInstallMessageHandler(releaseWorkersOnLog);
+            diagnostic.setProxySelected(true);
+            qInstallMessageHandler(g_previousHandler);
+            QVERIFY(!g_isReleaseOnLog);  // the handler ran during finish()
+            QTRY_COMPARE(fake_probe_backend::workersEnded(), 2);
+            processEvents();
+        }
+        QCOMPARE(fake_probe_backend::counters().systemDns(), 0);
+    }
+}
+
+void TestConnectivityDiagnostic::finishedSystemDnsIsNotCountedAsRunning()
+{
+    // Both system lookups returned before the proxy was selected: none is "still running".
+    FakeCollector collector;
+    ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+    diagnostic.setProxySelected(false);
+    diagnostic.run();
+    QTRY_COMPARE(fake_probe_backend::workersEnded(), 2);
+    QCOMPARE(fake_probe_backend::counters().systemDns(), 2);
+    diagnostic.setProxySelected(true);
+    QCOMPARE(diagnostic.lastResult().systemDnsAlreadyRunningAtCancel, 0);
+}
+
+void TestConnectivityDiagnostic::cancelledRunIsNotReportedAsLocalOnly()
+{
+    // A run cancelled after it had sent probes is not reported as "no network probe was sent".
+    {
+        FakeCollector collector;
+        ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+        diagnostic.setProxySelected(false);
+        diagnostic.run();
+        QCOMPARE(fake_probe_backend::counters().appDns(), 2);
+        diagnostic.setProxySelected(true);
+        const ConnectivityDiagnosticResult &r = diagnostic.lastResult();
+        QVERIFY(r.isNetworkProbingCancelledForProxy);
+        QVERIFY(!r.isNetworkProbingSkippedForProxy);
+        const QString hints = r.analyzeHints().join('\n');
+        QVERIFY(hints.contains(QStringLiteral("probes already sent were cancelled")));
+        QVERIFY(!hints.contains(QStringLiteral("no network probe was sent")));
+    }
+    processEvents();
+    fake_probe_backend::reset();
+    // A local-only run keeps its own report.
+    {
+        FakeCollector collector;
+        ConnectivityDiagnostic diagnostic(nullptr, &collector, nullptr, nullptr);
+        diagnostic.setProxySelected(true);
+        diagnostic.run();
+        const ConnectivityDiagnosticResult &r = diagnostic.lastResult();
+        QVERIFY(r.isNetworkProbingSkippedForProxy);
+        QVERIFY(!r.isNetworkProbingCancelledForProxy);
+        QVERIFY(r.analyzeHints().join('\n').contains(QStringLiteral("no network probe was sent")));
+        QCOMPARE(fake_probe_backend::counters().any(), 0);
     }
 }
 

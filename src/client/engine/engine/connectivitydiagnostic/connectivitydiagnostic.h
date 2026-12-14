@@ -107,6 +107,7 @@ private:
     // localOnlyCooldownTimer_ does the same for the runs without network probes, which do not start
     // cooldownTimer_ (a run with probes may follow as soon as no proxy is selected).
     bool running_ = false;
+    bool isCancellingForProxy_ = false;  // finish() called because a proxy was selected during the run
     QElapsedTimer cooldownTimer_;
     QElapsedTimer localOnlyCooldownTimer_;
 

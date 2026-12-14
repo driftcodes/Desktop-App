@@ -28,6 +28,9 @@ private slots:
     void queuedSystemDnsWorkersNeverStartAfterCancel();
     void runningSystemDnsIsCountedAsUnavoidable();
     void wsnetWorkIsCancelledSynchronously();
+    void workersReleasedDuringLoggingNeverStart();
+    void finishedSystemDnsIsNotCountedAsRunning();
+    void cancelledRunIsNotReportedAsLocalOnly();
     void proxyRemovedAllowsTheNextRun();
     void localOnlyRunKeepsLocalSnapshot();
 };

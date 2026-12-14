@@ -34,7 +34,10 @@ struct SystemDnsProbeChannel
     DnsProbes *owner = nullptr;  // cleared under the lock when DnsProbes is cancelled or destroyed
     // Set under the lock by the worker right before it calls the resolver, and only while owner is
     // set: after cancel() cleared owner, a worker that had not set it never calls the resolver.
+    // Cleared under the lock when the resolver returns (review of 65da80a1: a finished lookup is not
+    // "running").
     bool isInResolver = false;
+    bool hasEnteredResolver = false;
 };
 
 DnsProbes::DnsProbes(QObject *parent, std::function<bool()> mayLaunch) : QObject(parent), mayLaunch_(std::move(mayLaunch))
@@ -63,14 +66,9 @@ int DnsProbes::cancel()
         return 0;
     isCancelled_ = true;
 
-    // Cancel any in-flight wsnet lookups so their callbacks become no-ops (the
-    // cancelable callback synchronizes with the resolver thread, so this is safe
-    // even if a callback is being invoked concurrently).
-    for (const auto &handle : cancelHandles_) {
-        if (handle)
-            handle->cancel();
-    }
-
+    // Detach the system-DNS workers first (closing admission to the resolver is the cheapest step and
+    // the one a worker thread races against), then the wsnet lookups below.
+    //
     // Detach the system-DNS workers: clear the back-pointer under the lock. A worker that has not
     // entered the resolver yet sees it and exits without a lookup; one already in getaddrinfo() (not
     // cancellable) drops its result when it returns, instead of touching this object or posting to the
@@ -83,7 +81,27 @@ int DnsProbes::cancel()
         if (channel->isInResolver)
             ++alreadyRunning;
     }
+
+    // Cancel any in-flight wsnet lookups so their callbacks become no-ops (the
+    // cancelable callback synchronizes with the resolver thread, so this is safe
+    // even if a callback is being invoked concurrently).
+    for (const auto &handle : cancelHandles_) {
+        if (handle)
+            handle->cancel();
+    }
     return alreadyRunning;
+}
+
+bool DnsProbes::hasSentAny() const
+{
+    if (appLaunched_ > 0)
+        return true;
+    for (const auto &channel : systemChannels_) {
+        std::lock_guard<std::mutex> lock(channel->mutex);
+        if (channel->hasEnteredResolver)
+            return true;
+    }
+    return false;
 }
 
 void DnsProbes::start(const QString &host)
@@ -115,6 +133,7 @@ void DnsProbes::startAppDnsProbe(const QString &host, bool isV4)
         });
     };
 
+    ++appLaunched_;
     auto handle = diagnostic_probe_backend::lookupAppDns(host.toStdString(), isV4, callback);
     cancelHandles_.push_back(handle);
 }
@@ -173,6 +192,7 @@ void DnsProbes::startSystemDnsProbe(const QString &host, bool isV4)
             if (channel->owner == nullptr)
                 return;
             channel->isInResolver = true;
+            channel->hasEnteredResolver = true;
         }
 
         QElapsedTimer timer;
@@ -189,6 +209,7 @@ void DnsProbes::startSystemDnsProbe(const QString &host, bool isV4)
         // QObject's own removePostedEvents() if destruction follows). The
         // addresses themselves are discarded — only counts/timing leave the thread.
         std::lock_guard<std::mutex> lock(channel->mutex);
+        channel->isInResolver = false;
         if (channel->owner == nullptr)
             return;
         DnsProbes *owner = channel->owner;
