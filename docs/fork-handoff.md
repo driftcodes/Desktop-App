@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, after the review of `59c7e723`): the duplicate-process finding and the original
+**Latest (2026-12-14, evening): build #33 (`92007504`, dev-mode) succeeded, and the VPS retest of
+N1, N2 and N3 passed** (section 11.13): the saved-session retry logs in, a helper restart in the
+OpenVPN launch or adapter-creation window is held and resumed, and rapid CLI firewall commands end in
+the requested state with honest messages. **Next: Phase 3, on the user's word.** No PR or merge.
+
+**Earlier (2026-12-14, after the review of `59c7e723`): the duplicate-process finding and the original
 cancellation cases were accepted (540 Linux Qt checks and six portable suites passed); the narrower
 cancellation gap at the backend's dispatch is fixed in `f84ae167` and pushed; not built** (section
 11.12). **Next: the reviewer's review of it.** No Windows build yet; no PR, merge, Phase 3 or F2.
@@ -1031,7 +1036,10 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   `mainwindow.h`, see section 4; no artifact); **#31 success** (`cb890419`, the moc fix, dev-mode,
   39 min; smoke test and 18/18 unit tests passed; artifact id 16698678312); **#32 success**
   (`839b583c`, after the review rounds of 2026-12-14, dev-mode, 38 min; smoke test and 18/18 unit
-  tests passed; artifact id 16749244569, expires 2027-01-13).
+  tests passed; artifact id 16749244569, expires 2027-01-13); **#33 success** (`92007504`, after the
+  N1-N3 fixes and three review rounds, dev-mode, 36 min; smoke test and 18/18 unit tests passed;
+  artifact `windscribe-proxy-fork-dev-mode-9200750437a461db4476bdb14b5faf27bfd4add1`, id 16802355457,
+  41.5 MB, expires 2027-01-13; warnings as in #32).
 - **Without `gh` (this Windows machine):** `gh` is not installed. Run #30 was listed, dispatched and
   read with `curl` against the same REST paths, authenticated by the token Git's credential manager
   already holds for github.com (`printf 'protocol=https\nhost=github.com\n\n' | git credential fill`,
@@ -2206,6 +2214,39 @@ fails. Not run: `run_all.sh` (Linux; the fake backend inherits the new method's 
 Limitation, unchanged: a stop after the command is written does not recall it (the teardown or the next
 launch ends that process).
 
+### 11.13 VPS retest of N1-N3, run #33 build (2026-12-14)
+
+Run #33: <https://github.com/driftcodes/Desktop-App/actions/runs/49370567253>, dispatched with
+`{"signing":"dev-mode"}` as run #32. The user installed it, logged in, entered the custom-config
+credentials and set split tunneling. Retest 12:08-12:18 (VPS clock), driven by the session (CLI,
+service, Throne's window). Full report with log lines: `udp-socks-test/RUN33-RESULTS.md` (local, not
+committed). Setup: SOCKS5 127.0.0.1:2080 (Throne ws-tls), firewall Auto; N2 on the built-in Toronto
+location over OpenVPN TCP 443 (the CLI cannot pick custom configs).
+
+| Finding | Test | Result |
+|---|---|---|
+| N1 | Throne's profile stopped, app restarted (login fails), profile started again; twice | Pass: "The session login retry resets the API failover state first", `resetFailover`, failover selected in 171-224 ms, "Logged in"; no SSL prompt |
+| N2 | R3, second restart 2.2, 2.5 and 3.0 s after the first | Pass: 2.2 and 2.5 hit the launch window ("launch got no answer ... tunnel loss", held, resumed; at 2.5 "the helper confirmed ending any OpenVPN it left"); connected at ~9 s, one OpenVPN |
+| N2 | R6a, restart 0.2, 0.4 and 0.6 s into a connect | Pass: 0.4 hit the launch window, 0.2 and 0.6 adapter creation ("adapter creation got no answer ... tunnel loss"); all held, resumed, connected |
+| N2 | Disconnect while the attempt is held | Pass: no launch after it, no OpenVPN; the firewall off carried by the restore, confirmed 2 s later |
+| N3 | CLI on/off/disconnect sequences (A, B, D, E of 11.8) | Pass: A (on; off, on) ends on with direct traffic blocked (run #32: off); E's `disconnect` and `status` say "off requested, not confirmed yet", then Off |
+
+Not rerun: R11 and items 4/5 of 11.7 (the same retry as N1; they need GUI proxy edits). Notes for the
+next round:
+- Killing only `ThroneCore` does not take the proxy down (Throne restarts the core and the profile in
+  about 1 s); stop the profile in Throne's window. Throne does not start a profile when it is launched.
+- The session's own API traffic comes from Claude Code's `claude.exe` under
+  `Claude-Data\claude-code\<version>\`, which the user's split tunneling does not exclude (only the
+  desktop app's `Claude.exe` is). So each test ran as one script ending with the firewall off, with a
+  watchdog that would restore connectivity after 5 minutes without a heartbeat (it never acted).
+- `fw` is PowerShell's alias for Format-Wide; do not name a helper function that.
+- The service log is replaced at each service start; the last instance had no warning or error.
+- Server-pushed "Options error: option 'tcp-nodelay' ... [PUSH-OPTIONS]" on the built-in servers is
+  harmless and not new.
+
+State after the retest: SOCKS5 127.0.0.1:2080, logged in, disconnected, firewall Off (Auto), Throne
+ws-tls running; the selected location is Toronto (it was torguard-udp before the CLI connects).
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2264,8 +2305,11 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after the correction to the review of `59c7e723`; supersedes the paragraphs
-below):** read section 1, section 4's first "Latest" paragraph and sections 11.10-11.12. Wait for the
+**Current (2026-12-14, after the run #33 retest; supersedes the paragraphs below):** read section 1,
+section 4's first "Latest" paragraph and section 11.13. N1-N3 are fixed and pass on the VPS. Phase 3
+starts only on the user's word; no PR or merge, never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after the correction to the review of `59c7e723`):** read section 1, section 4's first "Latest" paragraph and sections 11.10-11.12. Wait for the
 reviewer's review of `f84ae167`, then the user's word. No Windows build yet, no PR, merge, Phase 3 or F2,
 never cmake or ninja in the local `build/`.
 
