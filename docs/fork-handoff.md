@@ -102,8 +102,10 @@ during an outage test. They were asked to report whether the returned IP was the
 
 **Latest (2026-12-25): Phase 3 is written on branch `phase3/throne-udp`** (four commits from `9ffdf698`,
 then the corrections after the review of `d6be7580`; section 5.14); not built, not tested live. The user
-allowed this one extra branch; `claude/adoring-fermi-qyxwb9` stays at the build #33 baseline. **Next: the
-reviewer's second code review.** No
+allowed this one extra branch; `claude/adoring-fermi-qyxwb9` stays at the build #33 baseline. The second
+review accepted `adc34884`. **Next: build #34 of exactly that commit** (dev-mode), then wait for the user.
+Starting it on 2026-12-25 was refused: HTTP 422, "Actions has been disabled for this repository", although
+the repository's Actions setting reads enabled. No
 build, PR, merge or further VPS test before the user's word.
 
 **Earlier (2026-12-14, late evening): two more VPS rounds on build #33 passed** (sections 11.14 and
@@ -935,6 +937,12 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   excluded. Then, and when the outcome stays unknown, everything is removed.
 - The periodic retry removes filters nobody wants and settles unknown outcomes; it never removes filters
   that are wanted, also after an earlier removal failed.
+- **Follow-up (second review, accepted for build #34 as it is):** if deleting only the exemption fails
+  again and again and Windows confirms each time that nothing changed, the periodic retry
+  (`FilterKeeper::retryPendingRemoval`) does not try it again: it looks at unknown outcomes only. The
+  exemption then stays until the next event that asks (a settings change, an attempt, a connect status),
+  which does clear it. To do: also retry when what is in place is not what is wanted
+  (`installed_.exemption` against `exemptionFor(installed_.request)`), with a test.
 - Lifetime (`engine/proxy/proxyudpexemption.h`, pure; the engine only wires it): decided at every attempt
   (`ConnectionManager::attemptStarting`, before the proxy probe), again when the split tunneling settings
   change, removed for any other attempt (the TCP fallback) and at the end of the session. The helper keeps
@@ -960,7 +968,10 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
      (needs a PC with IPv6);
   10. CDN rotation with a copy of the ws-tls profile; 30 minutes on ws-tls with traffic;
   11. capture of all UDP on the adapter during connect, reconnect, fallback, cancel and disconnect: nothing
-      to the VPN server, every other packet explained.
+      to the VPN server, every other packet explained;
+  12. recovery: deleting only the exemption fails repeatedly (forced), nothing changed, then a TCP
+      session: note how long the rule stays, that a settings change clears it, and that the exclusions
+      stay throughout (the follow-up above).
 - Separate, not part of this: one plain DNS query for `api.windscribe.com` was seen on the adapter after a
   disconnect, in the only capture made **without a proxy** (API traffic is direct then). None in the 12
   captures with the SOCKS5 proxy. UDP port 443 through a REALITY/Vision profile still gets no answer.
