@@ -210,6 +210,28 @@ void CalloutFilter::setV6WhitelistIps(const std::vector<types::IpAddressRange> &
     }
 }
 
+udp_redirect_exemption::State CalloutFilter::setUdpRedirectExemption(const AppsIds &appsIds)
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    Backend::Lock lock(backend_);
+    Exemption exemption;
+    exemption.appsIds = appsIds;
+    return keeper_.setExemption(exemption);
+}
+
+udp_redirect_exemption::State CalloutFilter::udpRedirectExemptionState()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    Backend::Lock lock(backend_);
+    return keeper_.exemptionState();
+}
+
+void CalloutFilter::forgetUdpRedirectExemption()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    keeper_.forgetExemption();
+}
+
 bool CalloutFilter::Backend::build(Installed &next)
 {
     const Request &request = next.request;
@@ -231,6 +253,7 @@ bool CalloutFilter::Backend::build(Installed &next)
     const bool localV6Ok = request.localIpV6.isValid() && request.localIpV6.isV6();
     const bool vpnV6Ok = request.vpnIpV6.isValid() && request.vpnIpV6.isV6();
     const bool withV6 = request.isExclude ? localV6Ok : vpnV6Ok;
+    next.isV6Redirected = withV6;
 
     spdlog::debug("CalloutFilter::enable(), isExclude={}, withV6={} (localV6Ok={}, vpnV6Ok={})",
                   request.isExclude, withV6, localV6Ok, vpnV6Ok);
@@ -297,32 +320,14 @@ bool CalloutFilter::Backend::build(Installed &next)
 bool CalloutFilter::Backend::replaceList(Installed &next, const List &list)
 {
     // One that could not be deleted fails the change: it would stay next to the new ones, untracked.
-    const bool areRemoved = scoped_permits::deleteRecordedFilters(next.listIds, [this](UINT64 id) {
-        const DWORD ret = FwpmFilterDeleteById0(engineHandle_, id);
-        if (ret == ERROR_SUCCESS) {
-            return scoped_permits::DeleteResult::kDeleted;
-        }
-        if (ret == FWP_E_FILTER_NOT_FOUND) {
-            return scoped_permits::DeleteResult::kNotFound;
-        }
-        spdlog::error("CalloutFilter::setV6WhitelistIps(), FwpmFilterDeleteById0 failed for filter {}: {}", id, ret);
-        return scoped_permits::DeleteResult::kFailed;
-    });
+    const bool areRemoved = deleteFilters(next.listIds);
     next.listIds.clear();
     return areRemoved && addV6WhitelistFilters(engineHandle_, list, next.request.isExclude, next.vpnLuid, next.listIds);
 }
 
 bool CalloutFilter::Backend::isInstalled(const Installed &installed)
 {
-    size_t missing = 0;
-    size_t unreadable = 0;
-    Utils::lookupFilterIds(engineHandle_, installed.filterIds, missing, unreadable);
-    Utils::lookupFilterIds(engineHandle_, installed.listIds, missing, unreadable);
-    if (missing > 0 || unreadable > 0) {
-        spdlog::error("CalloutFilter: read back after the commit: {} filter(s) missing, {} not readable", missing, unreadable);
-        return false;
-    }
-    return true;
+    return areInstalled(installed.filterIds) && areInstalled(installed.listIds);
 }
 
 bool CalloutFilter::Backend::isAllRemoved()
@@ -330,6 +335,101 @@ bool CalloutFilter::Backend::isAllRemoved()
     // The sublayer cannot go while a filter is left in it.
     bool isGone = false;
     return Utils::isSublayerGone(engineHandle_, SUBLAYER_CALLOUT_GUID, isGone) && isGone;
+}
+
+bool CalloutFilter::Backend::mayExempt(const Request &request, const Exemption &exemption) const
+{
+    const auto toList = [](const AppsIds &apps) {
+        std::vector<std::string> ids;
+        for (size_t i = 0; i < apps.count(); ++i) {
+            const FWP_BYTE_BLOB *id = apps.getAppId(i);
+            ids.emplace_back(reinterpret_cast<const char *>(id->data), id->size);
+        }
+        return ids;
+    };
+    return scoped_permits::mayExemptFromUdpRedirect(request.isExclude, toList(request.appsIds), toList(exemption.appsIds));
+}
+
+bool CalloutFilter::Backend::addExemption(const Installed &installed, const Exemption &exemption, std::vector<UINT64> &ids)
+{
+    // Above the bind filters' weight 0: within a sublayer the first terminating match decides, so the
+    // redirect callout is not reached for these programs' UDP.
+    std::vector<FWPM_FILTER_CONDITION> conditions;
+    for (size_t i = 0; i < exemption.appsIds.count(); ++i) {
+        FWPM_FILTER_CONDITION condition;
+        condition.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+        condition.matchType = FWP_MATCH_EQUAL;
+        condition.conditionValue.type = FWP_BYTE_BLOB_TYPE;
+        condition.conditionValue.byteBlob = (FWP_BYTE_BLOB *)exemption.appsIds.getAppId(i);
+        conditions.push_back(condition);
+    }
+    FWPM_FILTER_CONDITION udp;
+    udp.fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+    udp.matchType = FWP_MATCH_EQUAL;
+    udp.conditionValue.type = FWP_UINT8;
+    udp.conditionValue.uint8 = IPPROTO_UDP;
+    conditions.push_back(udp);
+
+    std::vector<GUID> layers = {FWPM_LAYER_ALE_BIND_REDIRECT_V4};
+    if (installed.isV6Redirected) {
+        layers.push_back(FWPM_LAYER_ALE_BIND_REDIRECT_V6);
+    }
+    for (const GUID &layer : layers) {
+        FWPM_FILTER filter = { 0 };
+        filter.subLayerKey = SUBLAYER_CALLOUT_GUID;
+        filter.layerKey = layer;
+        filter.displayData.name = (wchar_t *)WS_PRODUCT_NAME_W L" UDP redirect exemption for the local proxy";
+        filter.weight.type = FWP_UINT8;
+        filter.weight.uint8 = 13;
+        filter.numFilterConditions = static_cast<UINT32>(conditions.size());
+        filter.filterCondition = conditions.data();
+        filter.action.type = FWP_ACTION_PERMIT;
+
+        UINT64 filterId = 0;
+        const DWORD ret = FwpmFilterAdd(engineHandle_, &filter, NULL, &filterId);
+        if (ret != ERROR_SUCCESS) {
+            spdlog::error("CalloutFilter::addExemption(), FwpmFilterAdd failed ({}): {}",
+                          layer == FWPM_LAYER_ALE_BIND_REDIRECT_V4 ? "IPv4" : "IPv6", ret);
+            return false;
+        }
+        ids.push_back(filterId);
+    }
+    return true;
+}
+
+bool CalloutFilter::Backend::deleteFilters(const std::vector<UINT64> &ids)
+{
+    return scoped_permits::deleteRecordedFilters(ids, [this](UINT64 id) {
+        const DWORD ret = FwpmFilterDeleteById0(engineHandle_, id);
+        if (ret == ERROR_SUCCESS) {
+            return scoped_permits::DeleteResult::kDeleted;
+        }
+        if (ret == FWP_E_FILTER_NOT_FOUND) {
+            return scoped_permits::DeleteResult::kNotFound;
+        }
+        spdlog::error("CalloutFilter: FwpmFilterDeleteById0 failed for filter {}: {}", id, ret);
+        return scoped_permits::DeleteResult::kFailed;
+    });
+}
+
+bool CalloutFilter::Backend::areInstalled(const std::vector<UINT64> &ids)
+{
+    size_t missing = 0;
+    size_t unreadable = 0;
+    Utils::lookupFilterIds(engineHandle_, ids, missing, unreadable);
+    if (missing > 0 || unreadable > 0) {
+        spdlog::error("CalloutFilter: read back: of {} filter(s), {} missing, {} not readable", ids.size(), missing, unreadable);
+        return false;
+    }
+    return true;
+}
+
+bool CalloutFilter::Backend::areGone(const std::vector<UINT64> &ids)
+{
+    size_t missing = 0;
+    size_t unreadable = 0;
+    Utils::lookupFilterIds(engineHandle_, ids, missing, unreadable);
+    return missing == ids.size();
 }
 
 bool CalloutFilter::addV6WhitelistFilters(HANDLE engineHandle, const std::vector<types::IpAddressRange> &ips, bool isExclude,

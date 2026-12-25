@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -347,6 +348,22 @@ inline bool deleteRecordedFilters(const std::vector<Id> &ids, DeleteById deleteB
         }
     }
     return isEveryOneGone;
+}
+
+// Which programs may be exempted from the split tunnel driver's UDP redirect (udp_redirect_exemption.h):
+// only excluded ones, only in Exclusive mode, and all of those asked for or none.
+template <typename AppId>
+inline bool mayExemptFromUdpRedirect(bool isExclusive, const std::vector<AppId> &excludedApps, const std::vector<AppId> &apps)
+{
+    if (!isExclusive || apps.empty()) {
+        return false;
+    }
+    for (const AppId &app : apps) {
+        if (std::find(excludedApps.begin(), excludedApps.end(), app) == excludedApps.end()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Removing a sublayer with all its filters (Utils::deleteSublayerAndAllFilters), inside the caller's

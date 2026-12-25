@@ -185,9 +185,34 @@ bool SplitTunneling::setConnectStatus(ConnectStatus &connectStatus)
         }
     }
 
+    if (!isInSession) {
+        // Never carried into the next session, also when the client that asked for it is gone.
+        calloutFilter_.forgetUdpRedirectExemption();
+    }
+
     connectStatus_ = connectStatus;
     routesManager_.updateState(connectStatus_, isSplitTunnelEnabled_, isExclude_);
     return updateState();
+}
+
+udp_redirect_exemption::State SplitTunneling::setUdpRedirectExemption(const std::vector<std::wstring> &apps)
+{
+    using udp_redirect_exemption::State;
+    AppsIds appsIds;
+    const bool isInSession = connectStatus_.isConnected || connectStatus_.isVpnSessionActive;
+    if (isInSession) {
+        appsIds.setFromList(apps);
+        if (appsIds.count() != apps.size()) {
+            // All or none.
+            spdlog::error("SplitTunneling::setUdpRedirectExemption(), a program could not be identified");
+            appsIds = AppsIds();
+        }
+    }
+    const State state = calloutFilter_.setUdpRedirectExemption(appsIds);
+    if (!apps.empty() && appsIds.count() == 0 && udp_redirect_exemption::isKnownAbsent(state)) {
+        return isInSession ? State::kNotExcluded : State::kNotActive;
+    }
+    return state;
 }
 
 bool SplitTunneling::removeAllFilters(FwpmWrapper& fwpmWrapper)

@@ -2095,15 +2095,25 @@ public:
     struct Request {
         int address = 0;
         bool hasList = true;
-        bool operator==(const Request &r) const { return address == r.address && hasList == r.hasList; }
+        bool isExclusive = true;
+        bool hasV6 = true;
+        std::vector<std::string> excludedApps = {"throne", "other"};
+        bool operator==(const Request &r) const
+        {
+            return address == r.address && hasList == r.hasList && isExclusive == r.isExclusive && hasV6 == r.hasV6 &&
+                   excludedApps == r.excludedApps;
+        }
     };
     using List = std::vector<std::string>;
+    using Exemption = std::vector<std::string>;
     struct Installed {
         Request request;
         List list;
         bool isListActive = false;
         std::vector<int> filterIds;
         std::vector<int> listIds;
+        Exemption exemption;
+        std::vector<int> exemptionIds;
     };
     enum class CommitFailure { kDropped, kLanded };
 
@@ -2193,6 +2203,38 @@ public:
     bool isInstalled(const Installed &installed)
     {
         return !isFailing("read back") && areThere(installed.filterIds) && areThere(installed.listIds);
+    }
+    bool mayExempt(const Request &request, const Exemption &apps) const
+    {
+        return scoped_permits::mayExemptFromUdpRedirect(request.isExclusive, request.excludedApps, apps);
+    }
+    bool addExemption(const Installed &next, const Exemption &apps, std::vector<int> &ids)
+    {
+        return addFilter("exempt4 " + apps[0], ids) && (!next.request.hasV6 || addFilter("exempt6 " + apps[0], ids));
+    }
+    bool deleteFilters(const std::vector<int> &ids)
+    {
+        for (int id : ids) {
+            change();
+            if (isFailing("delete exemption")) {
+                return false;
+            }
+            now.filters.erase(id);
+        }
+        return true;
+    }
+    bool areInstalled(const std::vector<int> &ids) { return ids.empty() || (!isFailing("read back exemption") && areThere(ids)); }
+    bool areGone(const std::vector<int> &ids)
+    {
+        if (!ids.empty() && isFailing("read back exemption")) {
+            return false;
+        }
+        for (int id : ids) {
+            if (now.filters.count(id) != 0) {
+                return false;
+            }
+        }
+        return true;
     }
     bool isAllRemoved() { return !isFailing("read back") && now.objects.count("sublayer") == 0; }
 
@@ -2523,6 +2565,261 @@ void testObjectsOfAKilledHelperAreReplaced()
     keeper.retryPendingRemoval();  // nothing was asked for yet: they stay until the client restores
     VERIFY(store.filterNames() == Names({"bind 1", "tcp 1"}));
     VERIFY(keeper.enable(fakeRequest(2, false)) && store.filterNames() == Names({"bind 2", "tcp 2"}));
+}
+
+// --- The local proxy's exemption from the UDP redirect (udp_redirect_exemption.h).
+using ExemptionState = udp_redirect_exemption::State;
+
+const std::vector<std::string> kThrone = {"throne"};
+const Names kExempted = {"bind 1", "exempt4 throne", "exempt6 throne", "tcp 1"};
+const Names kNotExempted = {"bind 1", "tcp 1"};
+
+FakeFilterStore::Request exclusiveRequest(int address)
+{
+    return fakeRequest(address, false);
+}
+
+void testOnlyExcludedAppsInExclusiveModeAreExempted()
+{
+    using scoped_permits::mayExemptFromUdpRedirect;
+    const std::vector<std::string> excluded = {"throne", "other"};
+    VERIFY(mayExemptFromUdpRedirect(true, excluded, kThrone));
+    VERIFY(mayExemptFromUdpRedirect(true, excluded, excluded));
+    VERIFY(!mayExemptFromUdpRedirect(false, excluded, kThrone));
+    VERIFY(!mayExemptFromUdpRedirect(true, excluded, std::vector<std::string>({"throne", "browser"})));
+    VERIFY(!mayExemptFromUdpRedirect(true, excluded, std::vector<std::string>()));
+    VERIFY(!mayExemptFromUdpRedirect(true, std::vector<std::string>(), kThrone));
+
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(exclusiveRequest(1)));
+    VERIFY(keeper.setExemption({"browser"}) == ExemptionState::kNotExcluded && store.filterNames() == kNotExempted);
+    VERIFY(keeper.setExemption({"throne", "browser"}) == ExemptionState::kNotExcluded && store.filterNames() == kNotExempted);
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied && store.filterNames() == kExempted);
+    // One that is not allowed replaces it with none, not with a part of what was asked for.
+    VERIFY(keeper.setExemption({"throne", "browser"}) == ExemptionState::kNotExcluded && store.filterNames() == kNotExempted);
+    // Inclusive mode.
+    auto inclusive = exclusiveRequest(1);
+    inclusive.isExclusive = false;
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    VERIFY(keeper.enable(inclusive) && store.filterNames() == kNotExempted);
+    VERIFY(keeper.exemptionState() == ExemptionState::kNotExcluded);
+}
+
+void testExemptionAnswerOnTheWire()
+{
+    using udp_redirect_exemption::fromWire;
+    for (const auto state : {ExemptionState::kUnknown, ExemptionState::kApplied, ExemptionState::kCleared,
+                             ExemptionState::kNotActive, ExemptionState::kNotExcluded, ExemptionState::kFailed}) {
+        VERIFY(fromWire(static_cast<int>(state)) == state);
+    }
+    VERIFY(fromWire(-1) == ExemptionState::kUnknown && fromWire(6) == ExemptionState::kUnknown);
+    VERIFY(fromWire(1000) == ExemptionState::kUnknown);
+    using udp_redirect_exemption::isKnownAbsent;
+    VERIFY(isKnownAbsent(ExemptionState::kCleared) && isKnownAbsent(ExemptionState::kNotActive) &&
+           isKnownAbsent(ExemptionState::kNotExcluded));
+    VERIFY(!isKnownAbsent(ExemptionState::kUnknown) && !isKnownAbsent(ExemptionState::kApplied) &&
+           !isKnownAbsent(ExemptionState::kFailed));
+}
+
+void testExemptionChangesNothingElse()
+{
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    keeper.setList({"a"});
+    VERIFY(keeper.enable(fakeRequest(1)));
+    const auto before = store.now;
+    int transactions = store.transactions;
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied && store.transactions == transactions + 1);
+    // Every other filter is still the same one (its id), not one built again.
+    for (const auto &f : before.filters) {
+        VERIFY(store.now.filters.count(f.first) == 1);
+    }
+    VERIFY(store.now.filters.size() == before.filters.size() + 2);
+    // The same again, or asking for its state, changes nothing.
+    transactions = store.transactions;
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied && keeper.exemptionState() == ExemptionState::kApplied);
+    VERIFY(store.transactions == transactions);
+    VERIFY(keeper.setExemption({}) == ExemptionState::kCleared && store.now == before);
+    VERIFY(store.transactions == transactions + 1);
+    VERIFY(keeper.setExemption({}) == ExemptionState::kCleared && store.transactions == transactions + 1);
+    // Another program instead.
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied && keeper.setExemption({"other"}) == ExemptionState::kApplied);
+    VERIFY(store.filterNames() == Names({"bind 1", "exempt4 other", "exempt6 other", "list a", "tcp 1"}));
+    // The destinations change under it.
+    VERIFY(keeper.setList({"b"}) && keeper.exemptionState() == ExemptionState::kApplied);
+    VERIFY(keeper.setExemption({}) == ExemptionState::kCleared && store.filterNames() == Names({"bind 1", "list b", "tcp 1"}));
+    // Without the IPv6 redirect there is no IPv6 rule.
+    auto v4Only = exclusiveRequest(1);
+    v4Only.hasV6 = false;
+    VERIFY(keeper.enable(v4Only) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    VERIFY(store.filterNames() == Names({"bind 1", "exempt4 throne", "tcp 1"}));
+}
+
+void testExemptionFollowsRebuildsInTheirTransaction()
+{
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    const int before = store.transactions;
+    VERIFY(keeper.enable(exclusiveRequest(2)) && store.transactions == before + 1);
+    VERIFY(store.filterNames() == Names({"bind 2", "exempt4 throne", "exempt6 throne", "tcp 2"}));
+    VERIFY(keeper.exemptionState() == ExemptionState::kApplied);
+    // The program is taken off the exclusions, and put back.
+    auto without = exclusiveRequest(1);
+    without.excludedApps = {"other"};
+    VERIFY(keeper.enable(without) && store.filterNames() == kNotExempted);
+    VERIFY(keeper.exemptionState() == ExemptionState::kNotExcluded);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && store.filterNames() == kExempted);
+    // Off: nothing to exempt from. On again: with it, until it is forgotten.
+    VERIFY(keeper.disable() && keeper.exemptionState() == ExemptionState::kNotActive);
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kNotActive && store.now == FakeFilterStore::Contents());
+    VERIFY(keeper.enable(exclusiveRequest(1)) && store.filterNames() == kExempted);
+    keeper.forgetExemption();
+    VERIFY(store.filterNames() == kExempted);  // gone with the next build
+    VERIFY(keeper.disable() && keeper.exemptionState() == ExemptionState::kCleared);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && store.filterNames() == kNotExempted);
+    // Forgotten without a rebuild in between: the same request takes it out.
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    keeper.forgetExemption();
+    VERIFY(keeper.enable(exclusiveRequest(1)) && store.filterNames() == kNotExempted);
+}
+
+// A build where only the exemption fails keeps the exclusions, never one address family of it.
+void testFailedExemptionKeepsTheExclusions()
+{
+    for (const char *step : {"add exempt4", "add exempt6"}) {
+        FakeFilterStore store;
+        FakeKeeper keeper(store);
+        VERIFY(keeper.enable(exclusiveRequest(2)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+        store.fail(step, 1);
+        VERIFY(keeper.enable(exclusiveRequest(1)));
+        check(store.filterNames() == kNotExempted, step, __LINE__);
+        VERIFY(keeper.exemptionState() == ExemptionState::kFailed);
+        // The same settings again put it in place: not suppressed because the rest is.
+        const auto before = store.now.filters;
+        VERIFY(keeper.enable(exclusiveRequest(1)) && store.filterNames() == kExempted);
+        VERIFY(store.now.filters.count(before.begin()->first) == 1);
+        VERIFY(keeper.exemptionState() == ExemptionState::kApplied);
+    }
+    // The half already added cannot be taken back: all of it is rolled back, and then removed.
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(exclusiveRequest(2)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    store.fail("add exempt6", 1);
+    store.fail("delete exemption", 1);
+    VERIFY(!keeper.enable(exclusiveRequest(1)) && store.now == FakeFilterStore::Contents());
+}
+
+void testFailedExemptionChangeIsRetried()
+{
+    for (const bool isClearing : {false, true}) {
+        const FakeFilterStore::Exemption wanted = isClearing ? FakeFilterStore::Exemption() : kThrone;
+        const Names before = isClearing ? kExempted : kNotExempted;
+        const Names after = isClearing ? kNotExempted : kExempted;
+        const ExemptionState done = isClearing ? ExemptionState::kCleared : ExemptionState::kApplied;
+        const std::vector<std::string> steps = isClearing ? std::vector<std::string>({"begin", "delete exemption"})
+                                                          : std::vector<std::string>({"begin", "add exempt4", "add exempt6"});
+        const auto start = [&](FakeKeeper &keeper) {
+            VERIFY(keeper.enable(exclusiveRequest(1)));
+            if (isClearing) {
+                VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied);
+            }
+        };
+        for (const auto &step : steps) {
+            FakeFilterStore store;
+            FakeKeeper keeper(store);
+            start(keeper);
+            store.fail(step, 1);
+            check(keeper.setExemption(wanted) == ExemptionState::kFailed, step.c_str(), __LINE__);
+            VERIFY(store.filterNames() == before && keeper.exemptionState() == ExemptionState::kFailed);
+            VERIFY(keeper.setExemption(wanted) == done && store.filterNames() == after);
+            VERIFY(store.looseChanges == 0);
+        }
+        // Not known: never answered as in place (or as gone), and the next one builds everything again.
+        for (const auto kind : {FakeFilterStore::CommitFailure::kDropped, FakeFilterStore::CommitFailure::kLanded}) {
+            for (const std::string step : {"commit", "read back exemption", "abort"}) {
+                FakeFilterStore store;
+                store.commitFailure = kind;
+                FakeKeeper keeper(store);
+                start(keeper);
+                const int firstId = store.now.filters.begin()->first;
+                if (step == "abort") {
+                    store.fail(isClearing ? "delete exemption" : "add exempt6", 1);
+                }
+                store.fail(step, 1);
+                check(keeper.setExemption(wanted) == ExemptionState::kUnknown, step.c_str(), __LINE__);
+                VERIFY(keeper.exemptionState() == ExemptionState::kUnknown);
+                VERIFY(keeper.installed() != nullptr);  // the exclusions are not in doubt
+                VERIFY(keeper.setExemption(wanted) == done && store.filterNames() == after);
+                VERIFY(store.now.filters.count(firstId) == 0);
+                VERIFY(store.looseChanges == 0);
+
+                // The same settings sent again settle it too, without losing the exclusions.
+                start(keeper);
+                VERIFY(keeper.setExemption(isClearing ? kThrone : FakeFilterStore::Exemption()) != ExemptionState::kUnknown);
+                if (step == "abort") {
+                    store.fail(isClearing ? "delete exemption" : "add exempt6", 1);
+                }
+                store.fail(step, 1);
+                VERIFY(keeper.setExemption(wanted) == ExemptionState::kUnknown);
+                VERIFY(keeper.enable(exclusiveRequest(1)) && store.filterNames() == after && keeper.exemptionState() == done);
+            }
+        }
+    }
+}
+
+void testExemptionIsReadBack()
+{
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(exclusiveRequest(2)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    // Missing after a build: the exclusions count as in place, the exemption does not.
+    store.fail("read back exemption", 1);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && keeper.exemptionState() == ExemptionState::kUnknown);
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied && store.filterNames() == kExempted);
+    // Nobody asked in between: the same settings again do not take it for in place either.
+    store.fail("read back exemption", 1);
+    VERIFY(keeper.enable(exclusiveRequest(2)));
+    int before = store.transactions;
+    VERIFY(keeper.enable(exclusiveRequest(2)) && store.transactions == before + 1);
+    VERIFY(keeper.enable(exclusiveRequest(2)) && store.transactions == before + 1);
+    // The same after a change of the exemption alone, made by such a retry.
+    store.fail("add exempt4", 1);
+    VERIFY(keeper.enable(exclusiveRequest(1)));
+    store.fail("read back exemption", 1);
+    VERIFY(keeper.enable(exclusiveRequest(1)));
+    before = store.transactions;
+    VERIFY(keeper.enable(exclusiveRequest(1)) && store.transactions == before + 1 && store.filterNames() == kExempted);
+    // Settling it ends in a commit that is not known: then the exclusions are not confirmed either.
+    store.fail("read back exemption", 1);
+    VERIFY(keeper.setExemption({}) == ExemptionState::kUnknown);
+    store.fail("commit", 100);
+    VERIFY(!keeper.enable(exclusiveRequest(1)) && keeper.isUnknown());
+    store.fail("commit", 0);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    // Taken out by someone else later on: noticed when asked, and built again.
+    for (auto it = store.now.filters.begin(); it != store.now.filters.end(); ++it) {
+        if (it->second == "exempt4 throne") {
+            store.now.filters.erase(it);
+            break;
+        }
+    }
+    VERIFY(keeper.exemptionState() == ExemptionState::kUnknown);
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied && store.filterNames() == kExempted);
+}
+
+void testExemptionAfterAFailedRemoval()
+{
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    store.fail("remove", 1);
+    VERIFY(!keeper.disable() && store.filterNames() == kExempted);
+    // The session is over; what is left is not reported as an exemption in place.
+    VERIFY(keeper.exemptionState() == ExemptionState::kFailed);
+    // Clearing removes it with the rest that should be gone.
+    VERIFY(keeper.setExemption({}) == ExemptionState::kCleared && store.now == FakeFilterStore::Contents());
 }
 
 } // namespace
@@ -4166,6 +4463,14 @@ int main()
     testFailedDisableIsRemovedFirstByTheNextEnable();
     testFailedListChangeIsRetried();
     testObjectsOfAKilledHelperAreReplaced();
+    testOnlyExcludedAppsInExclusiveModeAreExempted();
+    testExemptionAnswerOnTheWire();
+    testExemptionChangesNothingElse();
+    testExemptionFollowsRebuildsInTheirTransaction();
+    testFailedExemptionKeepsTheExclusions();
+    testFailedExemptionChangeIsRetried();
+    testExemptionIsReadBack();
+    testExemptionAfterAFailedRemoval();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

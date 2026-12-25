@@ -75,6 +75,7 @@ std::string enableDohSettings(const std::string &pars);
 std::string ssidFromInterfaceGUID(const std::string &pars);
 std::string installerStageAndVerify(const std::string &pars);
 std::string installerCleanupStaged(const std::string &pars);
+std::string setUdpRedirectExemption(const std::string &pars);
 
 static const std::map<const HelperCommand, std::function<std::string(const std::string &)>> kCommands = {
     { HelperCommand::setSplitTunnelingSettings, setSplitTunnelingSettings },
@@ -129,6 +130,7 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
     { HelperCommand::getHelperInstanceId, getHelperInstanceId },
     { HelperCommand::getProtectionReport, getProtectionReport },
     { HelperCommand::restoreClientState, restoreClientState },
+    { HelperCommand::setUdpRedirectExemption, setUdpRedirectExemption },
 };
 
 std::string processCommand(HelperCommand cmdId, const std::string &pars, HANDLE clientPipe);

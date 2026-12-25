@@ -111,7 +111,10 @@ enum class HelperCommand {
     // Windows: a restarted helper (appended, so the ids above do not move)
     getHelperInstanceId,
     getProtectionReport,
-    restoreClientState
+    restoreClientState,
+
+    // Windows: the local proxy's exemption from the split tunnel UDP redirect (udp_redirect_exemption.h)
+    setUdpRedirectExemption
 };
 
 

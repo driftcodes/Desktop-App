@@ -53,6 +53,10 @@ public:
         return {isSplitTunnelEnabled_, isExclude_, apps_, unresolvedApps_.empty(), receivedIps_, receivedHosts_,
                 hostnamesManager_.areManualRoutesApplied()};
     }
+    // The programs exempted from the UDP redirect while a VPN session is active (udp_redirect_exemption.h);
+    // empty: none. Changes nothing else: no routes, firewall rules, lookups or connections.
+    udp_redirect_exemption::State setUdpRedirectExemption(const std::vector<std::wstring> &apps);
+    udp_redirect_exemption::State udpRedirectExemptionState() { return calloutFilter_.udpRedirectExemptionState(); }
     void setReceivedLists(const std::vector<std::wstring> &ips, const std::vector<std::wstring> &hosts)
     {
         receivedIps_ = ips;

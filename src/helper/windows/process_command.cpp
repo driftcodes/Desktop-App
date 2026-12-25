@@ -183,12 +183,27 @@ std::string sendConnectStatus(const std::string &pars)
 }
 
 // The connect status answer: its result, followed by the split tunneling settings this helper applies
-// now (see SplitTunneling::Confirmation).
+// now (see SplitTunneling::Confirmation) and the UDP redirect exemption's state (udp_redirect_exemption.h).
 std::string connectStatusAnswer(bool success)
 {
     const SplitTunneling::Confirmation applied = SplitTunneling::instance().confirmation();
     return serializeResult(success, applied.isEnabled, applied.isExclude, applied.apps, applied.areAppsResolved, applied.ips,
-                           applied.hosts, applied.areRoutesApplied);
+                           applied.hosts, applied.areRoutesApplied,
+                           static_cast<int>(SplitTunneling::instance().udpRedirectExemptionState()));
+}
+
+std::string setUdpRedirectExemption(const std::string &pars)
+{
+    WS_DEBUG_TRACE_SCOPE("setUdpRedirectExemption");
+
+    std::vector<std::wstring> apps;
+    deserializePars(pars, apps);
+    const auto state = SplitTunneling::instance().setUdpRedirectExemption(apps);
+    for (const auto &app : apps) {
+        spdlog::info(L"setUdpRedirectExemption: {}", app.substr(app.find_last_of(L"/\\") + 1));
+    }
+    spdlog::info("setUdpRedirectExemption, cntApps: {}, state: {}", apps.size(), udp_redirect_exemption::toString(state));
+    return serializeResult(static_cast<int>(state));
 }
 
 std::string changeMtu(const std::string &pars)

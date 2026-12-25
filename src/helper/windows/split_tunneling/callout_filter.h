@@ -34,6 +34,12 @@ public:
     // reapplies the list.
     void setV6WhitelistIps(const std::vector<types::IpAddressRange> &ips);
 
+    // Exempts these programs' UDP from the bind redirect (udp_redirect_exemption.h), without touching
+    // the rest; empty: none. Kept across enable() until changed or forgotten.
+    udp_redirect_exemption::State setUdpRedirectExemption(const AppsIds &appsIds);
+    udp_redirect_exemption::State udpRedirectExemptionState();
+    void forgetUdpRedirectExemption();
+
     static bool removeAllFilters(FwpmWrapper &fwmpWrapper);
 
 private:
@@ -57,6 +63,12 @@ private:
         }
     };
 
+    struct Exemption {
+        AppsIds appsIds;
+        bool empty() const { return appsIds.count() == 0; }
+        bool operator==(const Exemption &e) const { return appsIds == e.appsIds; }
+    };
+
     struct Installed {
         Request request;
         std::vector<types::IpAddressRange> list;
@@ -65,8 +77,11 @@ private:
         // stored as UINT64 to keep Windows-specific includes out of this header.
         bool isListActive = false;
         UINT64 vpnLuid = 0;
-        std::vector<UINT64> filterIds;  // all but the per-destination ones
+        bool isV6Redirected = false;
+        std::vector<UINT64> filterIds;  // all but the ones below
         std::vector<UINT64> listIds;
+        Exemption exemption;
+        std::vector<UINT64> exemptionIds;
     };
 
     // The WFP calls behind filter_transaction::FilterKeeper. Used with the wrapper's lock held (Lock).
@@ -76,6 +91,7 @@ private:
         using Request = CalloutFilter::Request;
         using List = std::vector<types::IpAddressRange>;
         using Installed = CalloutFilter::Installed;
+        using Exemption = CalloutFilter::Exemption;
 
         explicit Backend(FwpmWrapper &fwmpWrapper) : fwmpWrapper_(fwmpWrapper) {}
 
@@ -87,6 +103,11 @@ private:
         bool replaceList(Installed &next, const List &list);
         bool isInstalled(const Installed &installed);
         bool isAllRemoved();
+        bool mayExempt(const Request &request, const Exemption &exemption) const;
+        bool addExemption(const Installed &installed, const Exemption &exemption, std::vector<UINT64> &ids);
+        bool deleteFilters(const std::vector<UINT64> &ids);
+        bool areInstalled(const std::vector<UINT64> &ids);
+        bool areGone(const std::vector<UINT64> &ids);
 
         class Lock
         {

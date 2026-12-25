@@ -3,6 +3,8 @@
 #include <optional>
 #include <utility>
 
+#include "../../common/udp_redirect_exemption.h"
+
 // How the split tunnel filters (CalloutFilter) are changed in Windows, kept free of the WFP API so that
 // a failure at any step can be tested. Every change is one transaction, and what is recorded as
 // installed follows what Windows confirmed, never what was asked for.
@@ -46,16 +48,24 @@ inline bool beginEndingLeftover(Begin begin, Abort abort)
     return result == BeginResult::kBegun;
 }
 
-// The split tunnel objects (sublayer, callouts, filters) and the per-destination list inside them.
+// The split tunnel objects (sublayer, callouts, filters), the per-destination list inside them, and the
+// UDP redirect exemption (udp_redirect_exemption.h), which is in the same transaction as the redirect it
+// exempts from whenever that is rebuilt.
 //
 // Backend:
-//   types Request (the parameters, compared with ==), List (the destinations, compared with ==) and
-//   Installed: { Request request; List list; bool isListActive; Ids listIds; ... the other ids }
+//   types Request (the parameters, compared with ==), List (the destinations, compared with ==),
+//   Exemption (the programs, compared with ==; empty()) and
+//   Installed: { Request request; List list; bool isListActive; Ids listIds; Exemption exemption;
+//                Ids exemptionIds; ... the other ids }
 //   bool begin(), commit(), abort();
 //   bool removeAll();                                    everything there, by enumeration
 //   bool build(Installed &);                             from its request and list; fills in the rest
 //   bool replaceList(Installed &, const List &);         deletes listIds, adds the new ones
-//   bool isInstalled(const Installed &), isAllRemoved(); read back from Windows
+//   bool isInstalled(const Installed &), isAllRemoved(); read back from Windows (not the exemption)
+//   bool mayExempt(const Request &, const Exemption &);  only excluded programs, only in Exclusive mode
+//   bool addExemption(const Installed &, const Exemption &, Ids &);  false: some may have been added
+//   bool deleteFilters(const Ids &);                     false: one could not be deleted
+//   bool areInstalled(const Ids &), areGone(const Ids &); read back from Windows
 template <typename Backend>
 class FilterKeeper
 {
@@ -63,17 +73,24 @@ public:
     using Request = typename Backend::Request;
     using List = typename Backend::List;
     using Installed = typename Backend::Installed;
+    using Exemption = typename Backend::Exemption;
+    using ExemptionState = udp_redirect_exemption::State;
 
     explicit FilterKeeper(Backend &backend) : backend_(backend) {}
 
     // Puts the request in place, replacing what is there in the same transaction: a separate removal
     // would commit a moment with no redirect, and a socket an excluded app opens then keeps the tunnel
     // source for its lifetime (#2048). false: not in place. Everything is removed then, if possible.
+    // The exemption alone missing does not count: see exemptionState().
     bool enable(const Request &request)
     {
         wanted_ = request;
         if (isInPlace(request)) {
-            return true;
+            // An exemption that failed before is tried again.
+            syncExemption();
+            if (isInPlace(request)) {
+                return true;
+            }
         }
         if (installOrReconcile(request)) {
             isRemovalPending_ = false;
@@ -137,6 +154,36 @@ public:
         return installOrReconcile(request);
     }
 
+    // The programs to exempt while the redirect is installed; empty: none.
+    ExemptionState setExemption(const Exemption &exemption)
+    {
+        wantedExemption_ = exemption;
+        syncExemption();
+        return exemptionState();
+    }
+
+    // For the next build; what is in place stays until then.
+    void forgetExemption() { wantedExemption_ = Exemption(); }
+
+    // Read back from Windows, against the exemption asked for last.
+    ExemptionState exemptionState()
+    {
+        if (knowledge_ == Knowledge::kNothing) {
+            return wantedExemption_.empty() ? ExemptionState::kCleared : ExemptionState::kNotActive;
+        }
+        if (knowledge_ == Knowledge::kUnknown || !isExemptionKnown_) {
+            return ExemptionState::kUnknown;
+        }
+        if (!(installed_.exemption == exemptionFor(installed_.request)) || !wanted_) {
+            return ExemptionState::kFailed;
+        }
+        if (installed_.exemption.empty()) {
+            return wantedExemption_.empty() ? ExemptionState::kCleared : ExemptionState::kNotExcluded;
+        }
+        isExemptionKnown_ = backend_.areInstalled(installed_.exemptionIds);
+        return isExemptionKnown_ ? ExemptionState::kApplied : ExemptionState::kUnknown;
+    }
+
     bool isUnknown() const { return knowledge_ == Knowledge::kUnknown; }
     // Null unless known.
     const Installed *installed() const { return knowledge_ == Knowledge::kInstalled ? &installed_ : nullptr; }
@@ -148,6 +195,68 @@ private:
     {
         return knowledge_ == Knowledge::kInstalled && installed_.request == request &&
                (!installed_.isListActive || installed_.list == list_);
+    }
+
+    Exemption exemptionFor(const Request &request) const
+    {
+        return !wantedExemption_.empty() && backend_.mayExempt(request, wantedExemption_) ? wantedExemption_ : Exemption();
+    }
+
+    // In a build: a failure of the exemption alone keeps the rest, without it, but never one address
+    // family of it. false: that is not possible either; the whole build is rolled back.
+    bool addExemptionToBuild(Installed &next)
+    {
+        const Exemption exemption = exemptionFor(next.request);
+        if (exemption.empty()) {
+            return true;
+        }
+        if (!backend_.addExemption(next, exemption, next.exemptionIds)) {
+            const bool isRemoved = backend_.deleteFilters(next.exemptionIds);
+            next.exemptionIds.clear();
+            return isRemoved;
+        }
+        next.exemption = exemption;
+        return true;
+    }
+
+    // Brings the exemption in place to the one wanted, in its own transaction. When what is there is not
+    // known, everything is removed and built again instead.
+    void syncExemption()
+    {
+        if (knowledge_ == Knowledge::kNothing) {
+            return;
+        }
+        if (!wanted_) {
+            // Left by a removal that failed.
+            disable();
+            return;
+        }
+        if (knowledge_ == Knowledge::kUnknown || !isExemptionKnown_) {
+            const Request request = *wanted_;
+            install(request);
+            return;
+        }
+        const Exemption exemption = exemptionFor(installed_.request);
+        if (installed_.exemption == exemption) {
+            return;
+        }
+        Installed next = installed_;
+        next.exemption = exemption;
+        next.exemptionIds.clear();
+        const Result result = run([this]() { return backend_.begin(); },
+                                  [&]() {
+                                      return backend_.deleteFilters(installed_.exemptionIds) &&
+                                             (exemption.empty() || backend_.addExemption(next, exemption, next.exemptionIds));
+                                  },
+                                  [this]() { return backend_.commit(); }, [this]() { return backend_.abort(); },
+                                  [&]() {
+                                      return backend_.areGone(installed_.exemptionIds) && backend_.areInstalled(next.exemptionIds);
+                                  });
+        if (result == Result::kDone) {
+            installed_ = next;
+        } else if (result == Result::kUnknown) {
+            isExemptionKnown_ = false;
+        }
     }
 
     // An unknown outcome is settled at once by one more build, which removes whatever is there first.
@@ -167,13 +276,15 @@ private:
         next.list = list_;
         const Result result = run([this]() { return backend_.begin(); },
                                   [&]() {
-                                      return (knowledge_ == Knowledge::kNothing || backend_.removeAll()) && backend_.build(next);
+                                      return (knowledge_ == Knowledge::kNothing || backend_.removeAll()) && backend_.build(next) &&
+                                             addExemptionToBuild(next);
                                   },
                                   [this]() { return backend_.commit(); }, [this]() { return backend_.abort(); },
                                   [&]() { return backend_.isInstalled(next); });
         if (result == Result::kDone) {
             installed_ = next;
             knowledge_ = Knowledge::kInstalled;
+            isExemptionKnown_ = backend_.areInstalled(next.exemptionIds);
         } else if (result == Result::kUnknown) {
             knowledge_ = Knowledge::kUnknown;
         }
@@ -197,8 +308,11 @@ private:
     // Unknown at start: a helper that was killed leaves its objects behind.
     Knowledge knowledge_ = Knowledge::kUnknown;
     Installed installed_;
+    // false: the filters of installed_.exemption alone are in doubt.
+    bool isExemptionKnown_ = true;
     std::optional<Request> wanted_;
     List list_;
+    Exemption wantedExemption_;
     bool isRemovalPending_ = false;
 };
 
