@@ -33,7 +33,7 @@ public:
     // socket. It is empty for every other failure.
     // socksAuth: a SOCKS username is set; OpenVPN gets "stdin" and asks the engine for the credentials.
     bool executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
-                        const QString &socksProxy, unsigned int socksPort, bool socksAuth, QString &outDetail);
+                        const QString &socksProxy, unsigned int socksPort, bool socksAuth, bool isSocksUdp, QString &outDetail);
 
     bool executeTaskKill(CmdKillTarget target);
 

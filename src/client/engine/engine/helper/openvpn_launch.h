@@ -38,6 +38,25 @@ inline protection_report::AdapterSetup readAdapterSetup(const std::string &reply
                                                    read == helper_answer::Read::kComplete && isFlagValid, isSuccess);
 }
 
+// OpenVPN UDP over SOCKS has a launch command of its own (HelperCommand::executeOpenVPNSocksUdp), which a
+// helper of an older version does not know: it answers it with nothing, as a restarted helper does before
+// this client's restore. The two are told apart by asking for the instance id afterwards: the same instance
+// this client's state is in answers, and takes commands, so it does not know the command. That is an
+// answered failure (the connector's bounded retries, then an error), not a recovery to wait for.
+// instanceReply: getHelperInstanceId's reply (id, still keeping an earlier client's rules).
+// isRestoreRequired: IHelperBackend::isRestoreRequired() after that reply.
+inline bool isLaunchCommandUnknown(const std::string &instanceReply, const std::string &restoredInstanceId,
+                                   bool isRestoreRequired)
+{
+    std::string id;
+    unsigned char keepingByte = 0;
+    const auto read = helper_answer::readComplete(instanceReply, id, keepingByte);
+    bool isFlagValid = false;
+    const bool isKeeping = readFlag(keepingByte, isFlagValid);
+    return read == helper_answer::Read::kComplete && isFlagValid && !isKeeping && !isRestoreRequired && !id.empty() &&
+           id == restoredInstanceId;
+}
+
 struct Result
 {
     bool isKillNeeded = false;

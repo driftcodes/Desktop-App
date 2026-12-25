@@ -582,6 +582,44 @@ void testAdapterReplies()
     std::printf("%s adapter replies (created, no answer, failed, malformed)\n", g_failures == before ? "ok  " : "FAIL");
 }
 
+// OpenVPN UDP over SOCKS has its own launch command. Both an older helper and a restarted one (before this
+// client's restore) answer it with nothing; only the first is an answered failure.
+void testOlderHelperIsToldFromARestartedOne()
+{
+    const int before = g_failures;
+    using openvpn_launch::isLaunchCommandUnknown;
+    const std::string sameInstance = serializeResult(std::string("a"), false);
+    VERIFY(isLaunchCommandUnknown(sameInstance, "a", false));
+    VERIFY(!isLaunchCommandUnknown(sameInstance, "a", true));                                  // restore outstanding
+    VERIFY(!isLaunchCommandUnknown(serializeResult(std::string("b"), false), "a", false));     // another instance
+    VERIFY(!isLaunchCommandUnknown(serializeResult(std::string("a"), true), "a", false));      // still keeping rules
+    VERIFY(!isLaunchCommandUnknown(kNone, "a", false));                                        // the pipe is lost
+    VERIFY(!isLaunchCommandUnknown(serializeResult(std::string(), false), "", false));
+    VERIFY(!isLaunchCommandUnknown(truncated(sameInstance, sameInstance.size() - 1), "a", false));
+    // The command was appended: an older helper cannot take it for another one, and no id moved.
+    VERIFY(static_cast<int>(HelperCommand::executeOpenVPNSocksUdp) ==
+           static_cast<int>(HelperCommand::setUdpRedirectExemption) + 1);
+    std::printf("%s an older helper's empty answer is told from a restarted one's\n", g_failures == before ? "ok  " : "FAIL");
+}
+
+// A connector's own kill that was not confirmed (the helper restarting): the next launch kills first.
+void testUnconfirmedKillPrecedesTheNextLaunch()
+{
+    const int before = g_failures;
+    LaunchOutcome outcome;
+    int kills = 0, launches = 0;
+    launch(outcome, killReply(true), launchReply(true, 1000, 5), &kills, &launches);
+    VERIFY(kills == 0 && launches == 1);
+    outcome.onKillUnconfirmed();
+    launch(outcome, killReply(false), launchReply(true, 1000, 6), &kills, &launches);
+    VERIFY(kills == 1 && launches == 1);  // still not confirmed: no launch
+    launch(outcome, killReply(true), launchReply(true, 1000, 6), &kills, &launches);
+    VERIFY(kills == 2 && launches == 2);
+    launch(outcome, killReply(true), launchReply(true, 1000, 7), &kills, &launches);
+    VERIFY(kills == 2 && launches == 3);
+    std::printf("%s an unconfirmed kill is repeated before the next launch\n", g_failures == before ? "ok  " : "FAIL");
+}
+
 } // namespace
 
 int main()
@@ -593,6 +631,8 @@ int main()
     testFailedCleanupIsBounded();
     testStopPreventsLaunch();
     testAdapterReplies();
+    testOlderHelperIsToldFromARestartedOne();
+    testUnconfirmedKillPrecedesTheNextLaunch();
     if (g_failures) {
         std::printf("%d check(s) failed.\n", g_failures);
         return 1;

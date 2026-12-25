@@ -4,6 +4,7 @@
 #include "engine/wireguardconfig/wireguardconfig.h"
 #include "types/wireguardtypes.h"
 #include "utils/extraconfig.h"
+#include "utils/log/categories.h"
 #include "utils/ws_assert.h"
 
 #ifdef Q_OS_LINUX
@@ -78,7 +79,7 @@ void Helper_posix::changeMtu(const QString &adapter, int mtu)
     sendCommand(HelperCommand::changeMtu, adapter.toStdString(), mtu);
 }
 
-bool Helper_posix::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort, const QString &socksProxy, unsigned int socksPort, bool socksAuth, QString &outDetail)
+bool Helper_posix::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort, const QString &socksProxy, unsigned int socksPort, bool socksAuth, bool isSocksUdp, QString &outDetail)
 {
     outDetail.clear();
     CmdDnsManager dnsManager;
@@ -96,11 +97,18 @@ bool Helper_posix::executeOpenVPN(const QString &config, const QString &httpProx
         break;
     }
 #endif
-    auto result = sendCommand(HelperCommand::executeOpenVPN, config.toStdString(), httpProxy.toStdString(), httpPort,
+    // OpenVPN UDP over SOCKS: a command an older helper does not know (it answers nothing), so a helper of
+    // another version cannot launch it without the restart protection.
+    const auto command = isSocksUdp ? HelperCommand::executeOpenVPNSocksUdp : HelperCommand::executeOpenVPN;
+    auto result = sendCommand(command, config.toStdString(), httpProxy.toStdString(), httpPort,
                               socksProxy.toStdString(), socksPort, socksAuth, dnsManager);
     bool success = false;
     std::string detail;
     deserializeAnswer(result, success, detail);
+    if (isSocksUdp && result.empty()) {
+        qCCritical(LOG_BASIC) << "The helper did not answer the launch of OpenVPN UDP over SOCKS (a helper of an older "
+                                 "version does not know it); no OpenVPN is launched";
+    }
     outDetail = QString::fromStdString(detail);
     return success;
 }

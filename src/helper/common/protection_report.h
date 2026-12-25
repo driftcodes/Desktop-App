@@ -941,6 +941,9 @@ public:
             isUnknown_ = false;
         }
     }
+    // A connector asked to end its OpenVPN and that was not confirmed (the helper was restarting, or could
+    // not end it): it may still run, so the next launch ends it first.
+    void onKillUnconfirmed() { isUnknown_ = true; }
 
 private:
     bool isUnknown_ = false;

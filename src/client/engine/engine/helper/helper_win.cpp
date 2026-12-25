@@ -180,12 +180,16 @@ bool Helper_win::executeTaskKill(CmdKillTarget target)
         }
     }
 #endif
+    if (target == kTargetOpenVpn && !success) {
+        std::lock_guard<std::mutex> locker(launchOutcomeMutex_);
+        launchOutcome_.onKillUnconfirmed();
+    }
     return success;
 }
 
 bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
-                                const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
-                                unsigned long &outPid, QString &outDetail, bool &outIsAnswered,
+                                const QString &socksProxy, unsigned int socksPort, bool socksAuth, bool isSocksUdp,
+                                unsigned int &outPort, unsigned long &outPid, QString &outDetail, bool &outIsAnswered,
                                 const std::function<bool()> &isCancelled)
 {
     using protection_report::KillReply;
@@ -201,13 +205,25 @@ bool Helper_win::executeOpenVPN(const QString &config, const QString &httpProxy,
         [&](bool &isNotSent) {
             // Review of 59c7e723: the stop is checked again under the backend's lock, immediately before
             // the command is written (after any reconnect and instance probe).
-            return sendCommandUnlessCancelled(HelperCommand::executeOpenVPN, isCancelled, isNotSent, config.toStdWString(),
+            // OpenVPN UDP over SOCKS: a command an older helper does not know, so a helper of another version
+            // cannot launch it without the restart protection.
+            const auto command = isSocksUdp ? HelperCommand::executeOpenVPNSocksUdp : HelperCommand::executeOpenVPN;
+            return sendCommandUnlessCancelled(command, isCancelled, isNotSent, config.toStdWString(),
                                               httpProxy.toStdWString(), httpPort, socksProxy.toStdWString(), socksPort,
                                               socksAuth);
         });
     // The helper answers every command; an empty reply is a lost pipe or a refusal before the restore
     // (HelperBackend_win::sendCmdLocked): the helper's recovery.
     outIsAnswered = r.isAnswered();
+    if (isSocksUdp && r.isLaunchSent && !outIsAnswered) {
+        const std::string instanceReply = sendCommand(HelperCommand::getHelperInstanceId);
+        if (openvpn_launch::isLaunchCommandUnknown(instanceReply, backend()->restoredInstanceId(),
+                                                   backend()->isRestoreRequired())) {
+            outIsAnswered = true;
+            qCCritical(LOG_BASIC) << "The helper does not know the launch of OpenVPN UDP over SOCKS (another version of the "
+                                     "helper is running); no OpenVPN is launched";
+        }
+    }
     if (r.isCancelled) {
         qCInfo(LOG_BASIC) << "The connection is stopping; no OpenVPN is launched";
         return false;

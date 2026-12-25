@@ -516,8 +516,8 @@ bool OpenVPNConnection::runOpenVPN()
     unsigned int port = 0;
     unsigned long pid = 0;
     // Review of d0b6d0ab, finding 2: a stop seen after the helper's cleanup sends no launch.
-    const bool ok = helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, socksAuth, port, pid,
-                                            connectErrorDetail_, isLaunchAnswered_, [this]() { return bStopThread_.load(); });
+    const bool ok = helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, socksAuth, isSocksUdpForwarded(),
+                                            port, pid, connectErrorDetail_, isLaunchAnswered_, [this]() { return bStopThread_.load(); });
     if (ok) {
         stateVariables_.openVpnPort = port;
         stateVariables_.openVpnPid = pid;
@@ -525,7 +525,8 @@ bool OpenVPNConnection::runOpenVPN()
     return ok;
 #else
     // On POSIX the management interface is a root-owned unix domain socket (fixed path); no port.
-    return helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, socksAuth, connectErrorDetail_);
+    return helper_->executeOpenVPN(config_, httpProxy, httpPort, socksProxy, socksPort, socksAuth, isSocksUdpForwarded(),
+                                   connectErrorDetail_);
 #endif
 }
 

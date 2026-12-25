@@ -56,7 +56,7 @@ public:
     // whose outcome is unknown; so is a required cleanup the helper answered and did not confirm (review
     // of 2a44341b, finding 1). Cleanup, launch and recording the outcome run under one lock.
     bool executeOpenVPN(const QString &config, const QString &httpProxy, unsigned int httpPort,
-                        const QString &socksProxy, unsigned int socksPort, bool socksAuth, unsigned int &outPort,
+                        const QString &socksProxy, unsigned int socksPort, bool socksAuth, bool isSocksUdp, unsigned int &outPort,
                         unsigned long &outPid, QString &outDetail, bool &outIsAnswered,
                         const std::function<bool()> &isCancelled);
 
