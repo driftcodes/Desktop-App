@@ -1,3 +1,4 @@
+#include <QRegularExpression>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QtTest>
@@ -44,6 +45,8 @@ void TestConnectionManager::cleanupTestCase()
 
 void TestConnectionManager::init()
 {
+    // WS_ASSERT only logs: a call the engine never makes fails the test that made it.
+    QTest::failOnWarning(QRegularExpression("Assertion failed"));
     helper_ = new Helper(std::unique_ptr<IHelperBackend>(new FakeHelperBackend()),
                          log_utils::Logger::instance().getSpdLogger("basic"));
     networkDetectionManager_ = new FakeNetworkDetectionManager();
@@ -4253,7 +4256,14 @@ void TestConnectionManager::testHeldSessionReplacedByNewRequest()
     sim.isRestarting = false;  // the new request is not held (it is the user's own)
 
     const int createdBefore = connectionFactory_->createdCount();
-    startConnecting();  // a newer request (another location)
+    // A newer request (another location), as Engine::connectImpl() makes it: the held session is ended
+    // first, and the request follows once that is reported.
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    cm_->clickDisconnect();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(!cm_->resumeDeferredAttempt());
+    startConnecting();
     QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
     QVERIFY(!cm_->resumeDeferredAttempt());  // the held one was cancelled by it
     QTest::qWait(50);
