@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-25, after the live tests): build #34 is accepted by the reviewer as the Phase 3 VPS baseline
+**Latest (2026-12-25, Stage 2): the restart protection for OpenVPN UDP over SOCKS5 is written and pushed on
+`phase3/throne-udp`, not built** (section 11.18). It closes the fault of 11.17 item 2, which was reproduced on
+loopback with the packaged OpenVPN. **Next: the independent review of these commits.** No build #35, deployment,
+live VPN test, PR or merge before the user's word; the Stage 3 infrastructure is decided separately. No
+other part of 11.17 is changed: detection after a proxy restart, waiting for the proxy and DNS are as before.
+
+**Earlier (2026-12-25, after the live tests): build #34 is accepted by the reviewer as the Phase 3 VPS baseline
 for the tested IPv4 configuration** (section 11.16). It was built from exactly **`adc34884`**: keep that commit
 in the history. OpenVPN UDP works through Throne with ThroneCore excluded and without excluding the shared CDN
 address. Build #34 stays installed on the VPS; the UDP option is off again. The follow-up investigation
@@ -921,8 +927,15 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   (`testAttemptSignal*`). Checked live on the VPS against Throne's listener (core excluded,
   8.3 spelling: excluded; only the GUI excluded: not excluded).
 
-- **Known fault, not fixed (11.17):** after a soft restart of a session that was once connected, OpenVPN opens
-  its SOCKS control connection to the VPN server's address instead of the proxy's.
+- **Restart protection (11.18):** OpenVPN's soft restart (SIGUSR1) can open the SOCKS control connection to the
+  VPN server's address (OpenVPN issue 379). Two independent layers, for UDP over SOCKS only:
+  - helper: `--remap-usr1 SIGHUP` on the command line (`openvpn_proxy_args::args`), so a restart forgets the
+    remembered addresses and can only start at the proxy;
+  - client: one `hold release` per process (`OpenVPNConnection::sendHoldRelease`); the pause of a restart is
+    answered with `signal SIGTERM` (`stopAtRestartPause`), and ConnectionManager (unchanged) reconnects with a new
+    process. The kill timer (10 s) runs from `RECONNECTING` on, also after a wake.
+  - Launched by its own helper command, `executeOpenVPNSocksUdp`. An older helper does not know it and launches
+    nothing; a UDP config with a SOCKS proxy through `executeOpenVPN` (an older app) is refused.
 
 ### 5.14 The local proxy's UDP redirect exemption, "Rule S" (phase 3)
 - Why: the split tunnel driver rebinds every UDP socket of an excluded program to the physical adapter when
@@ -2469,6 +2482,29 @@ covered: an automatic reconnect of a hostname profile, and loading the folder.
 (5.14); the text "Restoring after a service restart (not confirmed)" (`src/windscribe-cli/strings.cpp`, and the
 tray) also appears when only the periodic protection check repairs something.
 
+### 11.18 Stage 2: restart protection for OpenVPN UDP over SOCKS5 (2026-12-25; not built, no live test)
+
+Design and loopback evidence were reviewed first (Stage 1: 11 cases with the packaged OpenVPN, all addresses in
+127.0.0.0/8). What it does: 5.13, last item. The rules behind the details:
+- **Kill timer.** `armKillTimer()` / `disarmKillTimer()` queue to the object's own thread and carry the run number
+  (`runNumber_`, one per `startConnect()`); in any other run, or once disconnected, they do nothing. The timer's
+  own expiry does nothing once the connector is disconnected: the helper's kill ends whatever OpenVPN it runs.
+- **Version mismatch (Windows).** An empty answer to `executeOpenVPNSocksUdp` is an older helper or a restarted one
+  before the restore. `openvpn_launch::isLaunchCommandUnknown` asks for the instance id afterwards: the instance
+  that holds this client's state does not know the command → an answered failure (two retries, then
+  `kLocalProcessLaunchFailure`), else the usual recovery.
+- **Kill without an answer.** `Helper_win::executeTaskKill(kTargetOpenVpn)` that is not confirmed makes the next
+  launch end the old process first (`LaunchOutcome::onKillUnconfirmed`), as an unanswered launch already did.
+- **Configuration unreadable at the SIGHUP** (deleted, emptied, unknown option, broken certificate, no remote,
+  locked): OpenVPN exits with code 1, no direct connection (2 runs each, loopback, packaged OpenVPN).
+
+Tests: `openvpnproxyargs`, `ovpndirectivewhitelist` (`usesUdp`), `openvpnlaunch`; `openvpnconnection` drives the
+real connector against a scripted management interface and helper (`FakeOpenVpn`, `ScriptedHelperBackend`);
+`connectionmanager` (`testRestartThenProcessEnd*`, `testUserStopDuringRestartStartsNoAttempt`). They were built and
+run on Windows with MSVC outside the repository. **Not compiled or run for Linux and macOS**: run
+`tools/fork-linux-tests/run_all.sh` before relying on them there. On POSIX the connector tests listen on
+`WS_OVPN_MGMT_SOCKET`; where that is a privileged directory they are skipped (in `run_all.sh` it is not).
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2527,7 +2563,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-25, after the live tests of build #34; supersedes the paragraphs below):** read section 1,
+**Current (2026-12-25, Stage 2 pushed; supersedes the paragraphs below):** read section 1, section 4's first
+"Latest" paragraph and sections 5.13, 11.17 and 11.18. Work on `phase3/throne-udp`; keep `adc34884` (build #34) in
+its history. Wait for the review of Stage 2 and the user's word: no build #35, deployment, live test, PR, merge or
+upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-25, after the live tests of build #34):** read section 1,
 section 4's first "Latest" paragraph and sections 5.13, 5.14, 11.16 and 11.17. Work on `phase3/throne-udp`; keep
 `adc34884` (build #34) in its history and `claude/adoring-fermi-qyxwb9` at the build #33 baseline. Wait for the
 reviewer's decision and the user's word: no product code, build #35, live test, PR, merge or upstream sync, F2
