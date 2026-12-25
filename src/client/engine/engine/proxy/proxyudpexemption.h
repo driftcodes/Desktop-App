@@ -42,6 +42,8 @@ public:
     {
         isConnected_ = true;
         if (apps_.empty()) {
+            // One is in place, or could not be removed, although none is wanted.
+            mayBeHeld_ = mayBeHeld_ || reported == State::kApplied || reported == State::kFailed;
             clear();
             return;
         }
@@ -100,16 +102,17 @@ private:
         for (int i = 0; i < tries && (i == 0 || state_ != State::kApplied); ++i) {
             state_ = send_(apps_);
         }
-        mayBeInPlace_ = !udp_redirect_exemption::isKnownAbsent(state_);
+        mayBeHeld_ = true;
     }
 
-    // Sent only if one may be in place, so a session without OpenVPN UDP through SOCKS5 never sends the
-    // command. Not confirmed after a second try: tried again at the next event.
+    // Sent only if the helper may hold a request, in place or not: one it could not apply yet it installs
+    // with a later redirect. So a session without OpenVPN UDP through SOCKS5 never sends the command. Not
+    // confirmed after a second try: tried again at the next event.
     void clear()
     {
-        for (int i = 0; i < 2 && mayBeInPlace_; ++i) {
+        for (int i = 0; i < 2 && mayBeHeld_; ++i) {
             state_ = send_(Apps());
-            mayBeInPlace_ = !udp_redirect_exemption::isKnownAbsent(state_);
+            mayBeHeld_ = state_ != State::kCleared;
         }
     }
 
@@ -117,7 +120,7 @@ private:
     FindApps findApps_;
     Apps apps_;
     State state_ = State::kCleared;
-    bool mayBeInPlace_ = false;
+    bool mayBeHeld_ = false;
     bool isSocksUdp_ = false;
     bool isConnected_ = false;
 };

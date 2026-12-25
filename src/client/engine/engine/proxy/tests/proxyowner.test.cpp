@@ -204,6 +204,17 @@ void testNoExemptionWithoutUdpThroughSocks()
     VERIFY(h.exemption.apps().empty() && !h.exemption.isMissing());
 }
 
+void testExemptionReportedWithoutBeingWantedIsRemoved()
+{
+    for (const State reported : {State::kApplied, State::kFailed}) {
+        FakeHelper h;
+        h.exemption.onAttempt(false);
+        VERIFY(h.sent.empty());
+        h.exemption.onConnected(reported);
+        VERIFY(h.sent == std::vector<Apps>({Apps()}) && h.exemption.state() == State::kCleared);
+    }
+}
+
 void testExemptionIsSetForTheAttemptAndKeptWhileConnected()
 {
     FakeHelper h;
@@ -288,9 +299,12 @@ void testExemptionNotInPlaceIsTriedOnceMore()
         failing.exemption.onAttempt(true);
         VERIFY(failing.takeSent() == 2 && failing.exemption.state() == state);
         VERIFY(failing.exemption.apps() == kThroneCore && failing.exemption.isMissing());
-        // Taken back afterwards if it might be there, else not even sent.
+        // Taken back afterwards whatever the answer was: the helper keeps the request, and would install it
+        // with a later redirect.
         failing.exemption.onAttempt(false);
-        VERIFY(failing.takeSent() == (udp_redirect_exemption::isKnownAbsent(state) ? 0 : 1));
+        VERIFY(failing.sent == std::vector<Apps>({Apps()}) && failing.exemption.state() == State::kCleared);
+        failing.exemption.onAttempt(false);
+        VERIFY(failing.takeSent() == 1);
 
         // Reported missing with the connected status: one more try, then the session goes on.
         FakeHelper connected;
@@ -307,7 +321,8 @@ void testExemptionNotInPlaceIsTriedOnceMore()
 
 void testFailedClearIsTriedAgainAtTheNextEvent()
 {
-    for (const State state : {State::kUnknown, State::kFailed}) {
+    // Only "cleared" ends it.
+    for (const State state : {State::kUnknown, State::kFailed, State::kApplied, State::kNotActive, State::kNotExcluded}) {
         FakeHelper h;
         h.exemption.onAttempt(true);
         h.takeSent();
@@ -407,6 +422,7 @@ int main()
     testLongPathLookupCandidates();
     testVerdictNames();
     testNoExemptionWithoutUdpThroughSocks();
+    testExemptionReportedWithoutBeingWantedIsRemoved();
     testExemptionIsSetForTheAttemptAndKeptWhileConnected();
     testExemptionIsTakenBack();
     testSplitTunnelChangeDecidesAgain();

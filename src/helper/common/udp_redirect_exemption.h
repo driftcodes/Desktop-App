@@ -6,7 +6,9 @@
 // ahead of the redirect. Its TCP, every other program and the blocks on the VPN adapter are unchanged.
 //
 // The helper's answer to setUdpRedirectExemption, and the last field of its connect status answer:
-// what is in place, read back from Windows.
+// what is in place, read back from Windows. During a VPN session the helper keeps what was asked for
+// whatever it answered, and installs it with a redirect that comes later. So only kCleared, as the answer
+// to an empty list, ends a request.
 namespace udp_redirect_exemption {
 
 enum class State {
@@ -24,7 +26,7 @@ inline State fromWire(int value)
                                                                                                   : State::kUnknown;
 }
 
-// Known not to be in place.
+// Known not to be in place now (it may still be asked for).
 inline bool isKnownAbsent(State state)
 {
     return state == State::kCleared || state == State::kNotActive || state == State::kNotExcluded;
