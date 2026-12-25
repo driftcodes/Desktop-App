@@ -101,12 +101,11 @@ during an outage test. They were asked to report whether the returned IP was the
 ## 4. Status at hand-off
 
 **Latest (2026-12-25): Phase 3 is written on branch `phase3/throne-udp`** (four commits from `9ffdf698`,
-then the corrections after the review of `d6be7580`; section 5.14); not built, not tested live. The user
+then the corrections after the review of `d6be7580`; section 5.14); built, not tested live. The user
 allowed this one extra branch; `claude/adoring-fermi-qyxwb9` stays at the build #33 baseline. The second
-review accepted `adc34884`. **Next: build #34 of exactly that commit** (dev-mode), then wait for the user.
-Starting it on 2026-12-25 was refused: HTTP 422, "Actions has been disabled for this repository", although
-the repository's Actions setting reads enabled. No
-build, PR, merge or further VPS test before the user's word.
+review accepted `adc34884`, and build #34 of exactly that commit succeeded (dev-mode; smoke test and 18/18
+unit tests passed; section 8). **Next: the user's approval for the Windows tests of section 5.14.** No
+build, install, PR, merge or further VPS test before the user's word.
 
 **Earlier (2026-12-14, late evening): two more VPS rounds on build #33 passed** (sections 11.14 and
 11.15): the remaining N1 paths (R11 recovery, proxy changed while connected, proxy changed during the
@@ -1117,7 +1116,13 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   tests passed; artifact id 16749244569, expires 2027-01-13); **#33 success** (`92007504`, after the
   N1-N3 fixes and three review rounds, dev-mode, 36 min; smoke test and 18/18 unit tests passed;
   artifact `windscribe-proxy-fork-dev-mode-9200750437a461db4476bdb14b5faf27bfd4add1`, id 16802355457,
-  41.5 MB, expires 2027-01-13; warnings as in #32).
+  41.5 MB, expires 2027-01-13; warnings as in #32); **#34 success on attempt 2** (`adc34884`, Phase 3, on
+  `phase3/throne-udp`, dev-mode, 25 min; smoke test and 18/18 unit tests passed; artifact
+  `windscribe-proxy-fork-dev-mode-adc34884414658f117f75d46ff2140ca98280bf8`, id 17858554919, 41.5 MB,
+  expires 2027-01-24). Its first dispatch was refused (HTTP 422, "Actions has been disabled for this
+  repository") until the user looked at the Actions page; attempt 1 failed after 55 min because
+  `git.zx2c4.com` answered 502 for `wireguard-windows-1.1.zip`. A new branch cannot read another branch's
+  cache, so its first run compiles every library.
 - **Without `gh` (this Windows machine):** `gh` is not installed. Run #30 was listed, dispatched and
   read with `curl` against the same REST paths, authenticated by the token Git's credential manager
   already holds for github.com (`printf 'protocol=https\nhost=github.com\n\n' | git credential fill`,
