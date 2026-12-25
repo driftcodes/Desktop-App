@@ -1,0 +1,205 @@
+#pragma once
+
+#include <optional>
+#include <utility>
+
+// How the split tunnel filters (CalloutFilter) are changed in Windows, kept free of the WFP API so that
+// a failure at any step can be tested. Every change is one transaction, and what is recorded as
+// installed follows what Windows confirmed, never what was asked for.
+namespace filter_transaction {
+
+enum class Result {
+    kDone,       // committed, and read back as wanted
+    kUnchanged,  // nothing was changed: what was in place before still is
+    kUnknown     // a commit or rollback that failed, or a read-back that did not confirm the change
+};
+
+// begin(), change(), commit(), abort() and verify() return whether they succeeded. No delete or add is
+// made without a transaction: it would take effect at once, on its own.
+template <typename Begin, typename Change, typename Commit, typename Abort, typename Verify>
+inline Result run(Begin begin, Change change, Commit commit, Abort abort, Verify verify)
+{
+    if (!begin()) {
+        return Result::kUnchanged;
+    }
+    if (!change()) {
+        return abort() ? Result::kUnchanged : Result::kUnknown;
+    }
+    if (!commit()) {
+        // A commit that reports an error may have landed. The abort only ends a transaction left open.
+        abort();
+        return Result::kUnknown;
+    }
+    return verify() ? Result::kDone : Result::kUnknown;
+}
+
+// Begins a transaction. One still open from a rollback that failed would refuse every later one: it is
+// ended first. Transactions never nest (FwpmWrapper's lock is held from begin to end).
+enum class BeginResult { kBegun, kAlreadyOpen, kFailed };
+template <typename Begin, typename Abort>
+inline bool beginEndingLeftover(Begin begin, Abort abort)
+{
+    BeginResult result = begin();
+    if (result == BeginResult::kAlreadyOpen && abort()) {
+        result = begin();
+    }
+    return result == BeginResult::kBegun;
+}
+
+// The split tunnel objects (sublayer, callouts, filters) and the per-destination list inside them.
+//
+// Backend:
+//   types Request (the parameters, compared with ==), List (the destinations, compared with ==) and
+//   Installed: { Request request; List list; bool isListActive; Ids listIds; ... the other ids }
+//   bool begin(), commit(), abort();
+//   bool removeAll();                                    everything there, by enumeration
+//   bool build(Installed &);                             from its request and list; fills in the rest
+//   bool replaceList(Installed &, const List &);         deletes listIds, adds the new ones
+//   bool isInstalled(const Installed &), isAllRemoved(); read back from Windows
+template <typename Backend>
+class FilterKeeper
+{
+public:
+    using Request = typename Backend::Request;
+    using List = typename Backend::List;
+    using Installed = typename Backend::Installed;
+
+    explicit FilterKeeper(Backend &backend) : backend_(backend) {}
+
+    // Puts the request in place, replacing what is there in the same transaction: a separate removal
+    // would commit a moment with no redirect, and a socket an excluded app opens then keeps the tunnel
+    // source for its lifetime (#2048). false: not in place. Everything is removed then, if possible.
+    bool enable(const Request &request)
+    {
+        wanted_ = request;
+        if (isInPlace(request)) {
+            return true;
+        }
+        if (installOrReconcile(request)) {
+            isRemovalPending_ = false;
+            return true;
+        }
+        if (knowledge_ == Knowledge::kNothing) {
+            wanted_.reset();
+        } else {
+            disable();
+        }
+        return false;
+    }
+
+    // Always runs, whatever is recorded. false: not confirmed gone; see retryPendingRemoval().
+    bool disable()
+    {
+        wanted_.reset();
+        Result result = remove();
+        if (result == Result::kUnknown) {
+            result = remove();
+        }
+        isRemovalPending_ = result != Result::kDone;
+        return !isRemovalPending_;
+    }
+
+    void retryPendingRemoval()
+    {
+        if (isRemovalPending_) {
+            disable();
+        }
+    }
+
+    // The latest list asked for: kept for the next enable(), and put in place now if a request is.
+    // false: not in place yet; the next call tries again, with the same list too.
+    bool setList(const List &list)
+    {
+        list_ = list;
+        if (!wanted_) {
+            return true;
+        }
+        if (knowledge_ == Knowledge::kInstalled) {
+            if (!installed_.isListActive || installed_.list == list) {
+                return true;
+            }
+            Installed next = installed_;
+            const Result result = run([this]() { return backend_.begin(); },
+                                      [&]() { return backend_.replaceList(next, list); },
+                                      [this]() { return backend_.commit(); }, [this]() { return backend_.abort(); },
+                                      [&]() { return backend_.isInstalled(next); });
+            if (result == Result::kDone) {
+                next.list = list;
+                installed_ = next;
+                return true;
+            }
+            if (result == Result::kUnchanged) {
+                return false;
+            }
+            knowledge_ = Knowledge::kUnknown;
+        }
+        const Request request = *wanted_;
+        return installOrReconcile(request);
+    }
+
+    bool isUnknown() const { return knowledge_ == Knowledge::kUnknown; }
+    // Null unless known.
+    const Installed *installed() const { return knowledge_ == Knowledge::kInstalled ? &installed_ : nullptr; }
+
+private:
+    enum class Knowledge { kUnknown, kNothing, kInstalled };
+
+    bool isInPlace(const Request &request) const
+    {
+        return knowledge_ == Knowledge::kInstalled && installed_.request == request &&
+               (!installed_.isListActive || installed_.list == list_);
+    }
+
+    // An unknown outcome is settled at once by one more build, which removes whatever is there first.
+    bool installOrReconcile(const Request &request)
+    {
+        Result result = install(request);
+        if (result == Result::kUnknown) {
+            result = install(request);
+        }
+        return result == Result::kDone;
+    }
+
+    Result install(const Request &request)
+    {
+        Installed next;
+        next.request = request;
+        next.list = list_;
+        const Result result = run([this]() { return backend_.begin(); },
+                                  [&]() {
+                                      return (knowledge_ == Knowledge::kNothing || backend_.removeAll()) && backend_.build(next);
+                                  },
+                                  [this]() { return backend_.commit(); }, [this]() { return backend_.abort(); },
+                                  [&]() { return backend_.isInstalled(next); });
+        if (result == Result::kDone) {
+            installed_ = next;
+            knowledge_ = Knowledge::kInstalled;
+        } else if (result == Result::kUnknown) {
+            knowledge_ = Knowledge::kUnknown;
+        }
+        return result;
+    }
+
+    Result remove()
+    {
+        const Result result = run([this]() { return backend_.begin(); }, [this]() { return backend_.removeAll(); },
+                                  [this]() { return backend_.commit(); }, [this]() { return backend_.abort(); },
+                                  [this]() { return backend_.isAllRemoved(); });
+        if (result == Result::kDone) {
+            knowledge_ = Knowledge::kNothing;
+        } else if (result == Result::kUnknown) {
+            knowledge_ = Knowledge::kUnknown;
+        }
+        return result;
+    }
+
+    Backend &backend_;
+    // Unknown at start: a helper that was killed leaves its objects behind.
+    Knowledge knowledge_ = Knowledge::kUnknown;
+    Installed installed_;
+    std::optional<Request> wanted_;
+    List list_;
+    bool isRemovalPending_ = false;
+};
+
+} // namespace filter_transaction

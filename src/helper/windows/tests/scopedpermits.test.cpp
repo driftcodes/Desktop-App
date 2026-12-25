@@ -13,6 +13,7 @@
 #include "scoped_permit_plan.h"
 #include "../common/protection_report.h"
 #include "../common/protection_report_io.h"
+#include "split_tunneling/filter_transaction.h"
 #include "split_tunneling/hostnames_manager/route_set.h"
 
 namespace
@@ -2081,6 +2082,449 @@ protection_report::Wanted firewallWanted()
     w.isFirewallOn = true;
     return w;
 }
+// --- The split tunnel filters' transactions (filter_transaction.h), against a scripted Windows filter
+// store: named objects that refuse to be added twice, filters by id, one transaction at a time.
+class FakeFilterStore
+{
+public:
+    struct Contents {
+        std::set<std::string> objects;
+        std::map<int, std::string> filters;
+        bool operator==(const Contents &c) const { return objects == c.objects && filters == c.filters; }
+    };
+    struct Request {
+        int address = 0;
+        bool hasList = true;
+        bool operator==(const Request &r) const { return address == r.address && hasList == r.hasList; }
+    };
+    using List = std::vector<std::string>;
+    struct Installed {
+        Request request;
+        List list;
+        bool isListActive = false;
+        std::vector<int> filterIds;
+        std::vector<int> listIds;
+    };
+    enum class CommitFailure { kDropped, kLanded };
+
+    // The next `times` calls of this step fail.
+    void fail(const std::string &step, int times = 1, int after = 0) { failures_[step] = {after, times}; }
+    CommitFailure commitFailure = CommitFailure::kDropped;
+
+    Contents now;
+    int transactions = 0;       // begun
+    int looseChanges = 0;       // made without a transaction: they take effect at once
+
+    bool begin()
+    {
+        return filter_transaction::beginEndingLeftover(
+            [this]() {
+                if (isOpen_) {
+                    return filter_transaction::BeginResult::kAlreadyOpen;
+                }
+                if (isFailing("begin")) {
+                    return filter_transaction::BeginResult::kFailed;
+                }
+                saved_ = now;
+                isOpen_ = true;
+                ++transactions;
+                return filter_transaction::BeginResult::kBegun;
+            },
+            [this]() { return abort(); });
+    }
+    bool commit()
+    {
+        if (isFailing("commit")) {
+            if (commitFailure == CommitFailure::kDropped) {
+                now = saved_;
+            }
+            isOpen_ = false;
+            return false;
+        }
+        isOpen_ = false;
+        return true;
+    }
+    bool abort()
+    {
+        if (!isOpen_ || isFailing("abort")) {
+            return false;
+        }
+        now = saved_;
+        isOpen_ = false;
+        return true;
+    }
+    bool removeAll()
+    {
+        change();
+        if (isFailing("remove")) {
+            now.objects.erase("callout");  // half of it went
+            return false;
+        }
+        now = Contents();
+        return true;
+    }
+    bool build(Installed &next)
+    {
+        for (const char *name : {"context", "callout", "sublayer"}) {
+            change();
+            if (isFailing(std::string("add ") + name) || !now.objects.insert(name).second) {
+                return false;  // Windows refuses a second one with the same key
+            }
+        }
+        const std::string address = std::to_string(next.request.address);
+        if (!addFilter("tcp " + address, next.filterIds) || !addFilter("bind " + address, next.filterIds)) {
+            return false;
+        }
+        next.isListActive = next.request.hasList;
+        return !next.isListActive || addList(next.list, next.listIds);
+    }
+    bool replaceList(Installed &next, const List &list)
+    {
+        for (int id : next.listIds) {
+            change();
+            if (isFailing("delete list")) {
+                return false;
+            }
+            now.filters.erase(id);
+        }
+        next.listIds.clear();
+        return addList(list, next.listIds);
+    }
+    bool isInstalled(const Installed &installed)
+    {
+        return !isFailing("read back") && areThere(installed.filterIds) && areThere(installed.listIds);
+    }
+    bool isAllRemoved() { return !isFailing("read back") && now.objects.count("sublayer") == 0; }
+
+    std::vector<std::string> filterNames() const
+    {
+        std::vector<std::string> names;
+        for (const auto &f : now.filters) {
+            names.push_back(f.second);
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
+
+protected:
+    void change() { looseChanges += isOpen_ ? 0 : 1; }
+    bool isFailing(const std::string &step)
+    {
+        auto it = failures_.find(step);
+        if (it == failures_.end()) {
+            return false;
+        }
+        if (it->second.first > 0) {
+            --it->second.first;
+            return false;
+        }
+        if (it->second.second == 0) {
+            return false;
+        }
+        --it->second.second;
+        return true;
+    }
+    bool addFilter(const std::string &name, std::vector<int> &ids)
+    {
+        change();
+        if (isFailing("add " + name.substr(0, name.find(' ')))) {
+            return false;
+        }
+        now.filters[++lastId_] = name;
+        ids.push_back(lastId_);
+        return true;
+    }
+    bool addList(const List &list, std::vector<int> &ids)
+    {
+        for (const auto &destination : list) {
+            if (!addFilter("list " + destination, ids)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool areThere(const std::vector<int> &ids) const
+    {
+        for (int id : ids) {
+            if (now.filters.count(id) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    Contents saved_;
+    bool isOpen_ = false;
+    int lastId_ = 0;
+    std::map<std::string, std::pair<int, int>> failures_;  // calls still to succeed, then to fail
+};
+
+using FakeKeeper = filter_transaction::FilterKeeper<FakeFilterStore>;
+using Names = std::vector<std::string>;
+
+FakeFilterStore::Request fakeRequest(int address, bool hasList = true)
+{
+    FakeFilterStore::Request r;
+    r.address = address;
+    r.hasList = hasList;
+    return r;
+}
+
+const Names kSplitOne = {"bind 1", "list a", "tcp 1"};
+const Names kSplitTwo = {"bind 2", "list a", "tcp 2"};
+
+void testTransactionOutcomes()
+{
+    using filter_transaction::Result;
+    int changes = 0;
+    int aborts = 0;
+    int reads = 0;
+    const auto outcome = [&](bool begin, bool change, bool commit, bool abort, bool verify) {
+        changes = aborts = reads = 0;
+        return filter_transaction::run([&]() { return begin; }, [&]() { ++changes; return change; },
+                                       [&]() { return commit; }, [&]() { ++aborts; return abort; },
+                                       [&]() { ++reads; return verify; });
+    };
+    VERIFY(outcome(true, true, true, true, true) == Result::kDone && aborts == 0 && reads == 1);
+    // Nothing is changed without a transaction.
+    VERIFY(outcome(false, true, true, true, true) == Result::kUnchanged && changes == 0 && aborts == 0);
+    // A failed step: as before only if the rollback succeeded.
+    VERIFY(outcome(true, false, true, true, true) == Result::kUnchanged && aborts == 1 && reads == 0);
+    VERIFY(outcome(true, false, true, false, true) == Result::kUnknown);
+    // A commit that failed is not known, whatever the rollback says; one not read back is not either.
+    VERIFY(outcome(true, true, false, true, true) == Result::kUnknown && aborts == 1);
+    VERIFY(outcome(true, true, false, false, true) == Result::kUnknown);
+    VERIFY(outcome(true, true, true, true, false) == Result::kUnknown && aborts == 0);
+}
+
+void testLeftoverTransactionIsEndedFirst()
+{
+    using filter_transaction::BeginResult;
+    bool isOpen = true;
+    int begins = 0;
+    const auto begin = [&]() {
+        ++begins;
+        return isOpen ? BeginResult::kAlreadyOpen : BeginResult::kBegun;
+    };
+    VERIFY(filter_transaction::beginEndingLeftover(begin, [&]() { isOpen = false; return true; }) && begins == 2);
+    isOpen = true;
+    begins = 0;
+    VERIFY(!filter_transaction::beginEndingLeftover(begin, []() { return false; }) && begins == 1);
+    int aborts = 0;
+    VERIFY(!filter_transaction::beginEndingLeftover([]() { return BeginResult::kFailed; }, [&]() { ++aborts; return true; }));
+    VERIFY(aborts == 0);
+}
+
+void testSplitFiltersAreReplacedInOneTransaction()
+{
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.setList({"a"}));  // held until there is something to put it in
+    VERIFY(store.transactions == 0);
+    VERIFY(keeper.enable(fakeRequest(1)) && store.filterNames() == kSplitOne);
+    VERIFY(store.transactions == 1);
+    // The same again changes nothing.
+    VERIFY(keeper.enable(fakeRequest(1)) && keeper.setList({"a"}) && store.transactions == 1);
+    VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo && store.transactions == 2);
+    VERIFY(keeper.setList({"b", "c"}) && store.filterNames() == Names({"bind 2", "list b", "list c", "tcp 2"}));
+    VERIFY(store.transactions == 3);
+    VERIFY(keeper.setList({"b", "c"}) && store.transactions == 3);
+    VERIFY(keeper.setList({"e"}) && store.filterNames() == Names({"bind 2", "list e", "tcp 2"}));
+    VERIFY(keeper.setList({"b", "c"}) && store.filterNames() == Names({"bind 2", "list b", "list c", "tcp 2"}));
+    VERIFY(keeper.disable() && store.now == FakeFilterStore::Contents());
+    // While off a list is only held, and survives for the next one.
+    int before = store.transactions;
+    VERIFY(keeper.setList({"x"}) && keeper.setList({"b", "c"}) && store.transactions == before);
+    VERIFY(keeper.enable(fakeRequest(1, true)) && store.filterNames() == Names({"bind 1", "list b", "list c", "tcp 1"}));
+    // Without per-destination filters the list is only held.
+    VERIFY(keeper.enable(fakeRequest(1, false)) && keeper.setList({"d"}) && store.filterNames() == Names({"bind 1", "tcp 1"}));
+    before = store.transactions;
+    VERIFY(keeper.enable(fakeRequest(1, false)) && store.transactions == before);
+    VERIFY(store.looseChanges == 0);
+}
+
+// Every step of a first or replacing enable() that can fail: never half in place, never reported in
+// place, and the same request succeeds as soon as Windows lets it.
+void testFailedEnableIsRetriedAndNeverHalfInstalled()
+{
+    const std::vector<std::string> steps = {"begin", "remove", "add context", "add callout", "add sublayer",
+                                            "add tcp", "add bind", "add list"};
+    for (const bool isReplacing : {false, true}) {
+        for (const bool isRollbackFailing : {false, true}) {
+            for (const auto &step : steps) {
+                FakeFilterStore store;
+                FakeKeeper keeper(store);
+                keeper.setList({"a"});
+                if (isReplacing) {
+                    VERIFY(keeper.enable(fakeRequest(1)));
+                }
+                store.fail(step, 1);
+                store.fail("abort", isRollbackFailing ? 1 : 0);
+                const bool isDone = keeper.enable(fakeRequest(2));
+                // With the rollback failed too the outcome is unknown, and settled by one more build.
+                const bool isSettled = isRollbackFailing && step != "begin";
+                if (!check(isDone == isSettled, step.c_str(), __LINE__)) {
+                    continue;
+                }
+                VERIFY(store.now == FakeFilterStore::Contents() || store.filterNames() == kSplitTwo);
+                VERIFY(store.filterNames().empty() != isDone);
+                VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo);
+                VERIFY(store.looseChanges == 0);
+            }
+        }
+    }
+}
+
+// The step keeps failing: the previous filters go too (as before this change), with one exception.
+void testFailedReplacementRemovesThePreviousFilters()
+{
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    keeper.setList({"a"});
+    VERIFY(keeper.enable(fakeRequest(1)));
+    store.fail("add bind", 5);
+    VERIFY(!keeper.enable(fakeRequest(2)) && store.now == FakeFilterStore::Contents() && keeper.installed() == nullptr);
+    VERIFY(!keeper.isUnknown());
+    // Failed with nothing there before: a list that arrives later does not put it in place.
+    VERIFY(!keeper.enable(fakeRequest(2)));
+    store.fail("add bind", 0);
+    const int before = store.transactions;
+    VERIFY(keeper.setList({"b"}) && keeper.setList({"a"}) && store.transactions == before);
+    VERIFY(keeper.enable(fakeRequest(1)));
+    // No transaction can begin: nothing can be removed either. What is there is still known, and is
+    // not mistaken for the request that failed.
+    store.fail("begin", 2);
+    VERIFY(!keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitOne);
+    VERIFY(keeper.installed() != nullptr && keeper.installed()->request.address == 1);
+    VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo);
+}
+
+void testUnconfirmedCommitIsReconciled()
+{
+    using CommitFailure = FakeFilterStore::CommitFailure;
+    for (const auto kind : {CommitFailure::kDropped, CommitFailure::kLanded}) {
+        for (const char *step : {"commit", "read back"}) {
+            FakeFilterStore store;
+            store.commitFailure = kind;
+            FakeKeeper keeper(store);
+            keeper.setList({"a"});
+            VERIFY(keeper.enable(fakeRequest(1)));
+            // Once: settled by a second build, which first removes whatever is there.
+            store.fail(step, 1);
+            VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo && !keeper.isUnknown());
+            // Again and again: not known, not reported in place, and no request is taken for granted.
+            store.fail(step, 100);
+            VERIFY(!keeper.enable(fakeRequest(3)) && keeper.isUnknown() && keeper.installed() == nullptr);
+            VERIFY(!keeper.enable(fakeRequest(2)));
+            store.fail(step, 0);
+            const int before = store.transactions;
+            VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo && store.transactions > before);
+            VERIFY(store.looseChanges == 0);
+
+            // From nothing: what may have landed is removed before the second build.
+            VERIFY(keeper.disable());
+            store.fail(step, 1);
+            VERIFY(keeper.enable(fakeRequest(1)) && store.filterNames() == kSplitOne);
+            // Not known, and the removal cannot begin: the old request is not taken for what is there.
+            store.fail(step, 2);
+            store.fail("begin", 2, 2);
+            VERIFY(!keeper.enable(fakeRequest(2)) && keeper.isUnknown());
+            store.fail("begin", 0);
+            VERIFY(keeper.enable(fakeRequest(1)) && store.filterNames() == kSplitOne);
+        }
+    }
+}
+
+void testFailedDisableIsRemovedFirstByTheNextEnable()
+{
+    for (const char *step : {"begin", "remove", "commit", "read back"}) {
+        FakeFilterStore store;
+        FakeKeeper keeper(store);
+        keeper.setList({"a"});
+        VERIFY(keeper.enable(fakeRequest(1)));
+        store.fail(step, 2);
+        check(!keeper.disable(), step, __LINE__);
+        store.fail(step, 0);
+        VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo);
+        // The removal that failed is not tried again under the filters now in place.
+        keeper.retryPendingRemoval();
+        VERIFY(store.filterNames() == kSplitTwo);
+
+        store.fail(step, 2);
+        VERIFY(!keeper.disable());
+        store.fail(step, 0);
+        keeper.retryPendingRemoval();
+        check(store.now == FakeFilterStore::Contents(), step, __LINE__);
+        const int before = store.transactions;
+        keeper.retryPendingRemoval();
+        VERIFY(store.transactions == before);
+    }
+    // A removal that may have landed: tried again at once, and the filters are not taken for in place.
+    for (const auto kind : {FakeFilterStore::CommitFailure::kDropped, FakeFilterStore::CommitFailure::kLanded}) {
+        FakeFilterStore store;
+        store.commitFailure = kind;
+        FakeKeeper keeper(store);
+        keeper.setList({"a"});
+        VERIFY(keeper.enable(fakeRequest(1)));
+        store.fail("commit", 1);
+        VERIFY(keeper.disable() && store.now == FakeFilterStore::Contents());
+        VERIFY(keeper.enable(fakeRequest(1)));
+        store.fail("commit", 2);
+        VERIFY(!keeper.disable() && keeper.isUnknown());
+        VERIFY(keeper.enable(fakeRequest(1)) && store.filterNames() == kSplitOne);
+    }
+}
+
+// The per-destination IPv6 list: a change that failed leaves the old filters, and the same list is
+// really tried again.
+void testFailedListChangeIsRetried()
+{
+    for (const char *step : {"begin", "delete list", "add list"}) {
+        FakeFilterStore store;
+        FakeKeeper keeper(store);
+        keeper.setList({"a"});
+        VERIFY(keeper.enable(fakeRequest(1)));
+        store.fail(step, 1);
+        check(!keeper.setList({"b"}), step, __LINE__);
+        VERIFY(store.filterNames() == kSplitOne && !keeper.isUnknown());
+        VERIFY(keeper.setList({"b"}) && store.filterNames() == Names({"bind 1", "list b", "tcp 1"}));
+        // Not retried by the list alone: the same enable() puts it in place too.
+        store.fail(step, 1);
+        VERIFY(!keeper.setList({"c"}));
+        VERIFY(keeper.enable(fakeRequest(1)) && store.filterNames() == Names({"bind 1", "list c", "tcp 1"}));
+        VERIFY(store.looseChanges == 0);
+    }
+    for (const auto kind : {FakeFilterStore::CommitFailure::kDropped, FakeFilterStore::CommitFailure::kLanded}) {
+        for (const char *step : {"commit", "read back"}) {
+            FakeFilterStore store;
+            store.commitFailure = kind;
+            FakeKeeper keeper(store);
+            keeper.setList({"a"});
+            VERIFY(keeper.enable(fakeRequest(1)));
+            store.fail(step, 1);
+            VERIFY(keeper.setList({"b"}) && store.filterNames() == Names({"bind 1", "list b", "tcp 1"}));
+            store.fail(step, 100);
+            VERIFY(!keeper.setList({"c"}) && keeper.isUnknown());
+            store.fail(step, 0);
+            VERIFY(keeper.setList({"c"}) && store.filterNames() == Names({"bind 1", "list c", "tcp 1"}));
+        }
+    }
+}
+
+void testObjectsOfAKilledHelperAreReplaced()
+{
+    FakeFilterStore store;
+    {
+        FakeKeeper killed(store);
+        VERIFY(killed.enable(fakeRequest(1, false)));
+    }
+    FakeKeeper keeper(store);
+    VERIFY(keeper.isUnknown());
+    keeper.retryPendingRemoval();  // nothing was asked for yet: they stay until the client restores
+    VERIFY(store.filterNames() == Names({"bind 1", "tcp 1"}));
+    VERIFY(keeper.enable(fakeRequest(2, false)) && store.filterNames() == Names({"bind 2", "tcp 2"}));
+}
+
 } // namespace
 
 void testHealthCheckDecisions()
@@ -3713,6 +4157,15 @@ int main()
     testLaunchCleanupIsConfirmed();
     testLaunchDispatchStopsBeforeWrite();
     testUnansweredReasonSurvivesDelivery();
+    testTransactionOutcomes();
+    testLeftoverTransactionIsEndedFirst();
+    testSplitFiltersAreReplacedInOneTransaction();
+    testFailedEnableIsRetriedAndNeverHalfInstalled();
+    testFailedReplacementRemovesThePreviousFilters();
+    testUnconfirmedCommitIsReconciled();
+    testFailedDisableIsRemovedFirstByTheNextEnable();
+    testFailedListChangeIsRetried();
+    testObjectsOfAKilledHelperAreReplaced();
     if (g_failures == 0) {
         printf("All scoped permit tests passed.\n");
     }

@@ -3,6 +3,7 @@
 #include <fwpmu.h>
 #include <spdlog/spdlog.h>
 
+#include "split_tunneling/filter_transaction.h"
 #include "utils/log/debug_trace.h"
 
 FwpmWrapper::FwpmWrapper()
@@ -48,12 +49,17 @@ void FwpmWrapper::unlock()
 bool FwpmWrapper::beginTransaction()
 {
     WS_DEBUG_TRACE_SCOPE("FwpmWrapper::beginTransaction");
-    DWORD dwFwAPiRetCode = FwpmTransactionBegin0(engineHandle_, NULL);
-    if (dwFwAPiRetCode != ERROR_SUCCESS) {
-        spdlog::error("FwpmWrapper::beginTransaction(), FwpmTransactionBegin0 failed, {}", dwFwAPiRetCode);
-        return false;
-    }
-    return true;
+    return filter_transaction::beginEndingLeftover(
+        [this]() {
+            const DWORD ret = FwpmTransactionBegin0(engineHandle_, NULL);
+            if (ret == ERROR_SUCCESS) {
+                return filter_transaction::BeginResult::kBegun;
+            }
+            spdlog::error("FwpmWrapper::beginTransaction(), FwpmTransactionBegin0 failed, {}", ret);
+            return ret == FWP_E_TXN_IN_PROGRESS ? filter_transaction::BeginResult::kAlreadyOpen
+                                                : filter_transaction::BeginResult::kFailed;
+        },
+        [this]() { return abortTransaction(); });
 }
 
 bool FwpmWrapper::endTransaction()

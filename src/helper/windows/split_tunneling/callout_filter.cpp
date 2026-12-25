@@ -7,6 +7,7 @@
 #include <spdlog/spdlog.h>
 
 #include "callout_filter.h"
+#include "../scoped_permit_plan.h"
 #include "../utils.h"
 #include "types/ipaddress.h"
 
@@ -146,7 +147,7 @@ static void prefixToMaskV6(UINT8 prefix, UINT8 mask[16])
 }
 
 
-CalloutFilter::CalloutFilter(FwpmWrapper &fwmpWrapper): fwmpWrapper_(fwmpWrapper), isEnabled_(false), prevLocalIp_(0), prevVpnIp_(0)
+CalloutFilter::CalloutFilter(FwpmWrapper &fwmpWrapper) : backend_(fwmpWrapper), keeper_(backend_)
 {
 }
 
@@ -160,32 +161,58 @@ bool CalloutFilter::enable(UINT32 localIp, UINT32 vpnIp,
 
     spdlog::debug("CalloutFilter::enable()");
 
-    if (isEnabled_ &&
-        localIp == prevLocalIp_ &&
-        vpnIp == prevVpnIp_ &&
-        localIpV6 == prevLocalIpV6_ &&
-        vpnIpV6 == prevVpnIpV6_ &&
-        appsIds == appsIds_ &&
-        isExclude == prevIsExclude_ &&
-        isAllowLanTraffic == prevIsAllowLanTraffic_ &&
-        vpnIfIndex == prevVpnIfIndex_)
-    {
-        return true;
+    Request request;
+    request.localIp = localIp;
+    request.vpnIp = vpnIp;
+    request.localIpV6 = localIpV6;
+    request.vpnIpV6 = vpnIpV6;
+    request.appsIds = appsIds;
+    request.ctrldAppId = ctrldAppId;
+    request.isExclude = isExclude;
+    request.isAllowLanTraffic = isAllowLanTraffic;
+    request.vpnIfIndex = vpnIfIndex;
+
+    Backend::Lock lock(backend_);
+    const bool isInPlace = keeper_.enable(request);
+    if (!isInPlace) {
+        spdlog::error("CalloutFilter::enable(), the split tunnel filters are not in place; what Windows has is {}",
+                      keeper_.isUnknown() ? "not known" : "known");
     }
+    return isInPlace;
+}
 
-    // The previous objects are replaced inside the same transaction as the add below. A separate
-    // disable() would commit a moment with no redirect, and a socket an excluded app opens then
-    // keeps the tunnel source for its lifetime (#2048).
-    const bool isReplacing = isEnabled_;
+bool CalloutFilter::disable()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
 
-    appsIds_ = appsIds;
-    prevLocalIp_ = localIp;
-    prevVpnIp_ = vpnIp;
-    prevLocalIpV6_ = localIpV6;
-    prevVpnIpV6_ = vpnIpV6;
-    prevIsExclude_ = isExclude;
-    prevIsAllowLanTraffic_ = isAllowLanTraffic;
-    prevVpnIfIndex_ = vpnIfIndex;
+    spdlog::debug("CalloutFilter::disable()");
+    Backend::Lock lock(backend_);
+    const bool isRemoved = keeper_.disable();
+    if (!isRemoved) {
+        spdlog::error("CalloutFilter::disable(), the split tunnel filters are not confirmed gone; retrying");
+    }
+    return isRemoved;
+}
+
+void CalloutFilter::retryPendingRemoval()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    Backend::Lock lock(backend_);
+    keeper_.retryPendingRemoval();
+}
+
+void CalloutFilter::setV6WhitelistIps(const std::vector<types::IpAddressRange> &ips)
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    Backend::Lock lock(backend_);
+    if (!keeper_.setList(ips)) {
+        spdlog::error("CalloutFilter::setV6WhitelistIps(), the per-destination IPv6 filters are not updated; tried again with the next list");
+    }
+}
+
+bool CalloutFilter::Backend::build(Installed &next)
+{
+    const Request &request = next.request;
 
     // The v6 redirect machinery needs the address the driver actually rewrites the app's
     // source to, and that is mode-dependent (CalloutFunctions.c, ClassifyFnV6): exclusive
@@ -201,53 +228,34 @@ bool CalloutFilter::enable(UINT32 localIp, UINT32 vpnIp,
     // which left included apps with no v6 path at all: routing sends them out the physical
     // adapter because the tunnel's ::/0 is a deliberate last-resort route (see
     // Routes::calcLastResortMetric), and Ipv6Firewall's per-app BLOCK then denies the rest.
-    const bool localV6Ok = localIpV6.isValid() && localIpV6.isV6();
-    const bool vpnV6Ok = vpnIpV6.isValid() && vpnIpV6.isV6();
-    const bool withV6 = isExclude ? localV6Ok : vpnV6Ok;
+    const bool localV6Ok = request.localIpV6.isValid() && request.localIpV6.isV6();
+    const bool vpnV6Ok = request.vpnIpV6.isValid() && request.vpnIpV6.isV6();
+    const bool withV6 = request.isExclude ? localV6Ok : vpnV6Ok;
 
     spdlog::debug("CalloutFilter::enable(), isExclude={}, withV6={} (localV6Ok={}, vpnV6Ok={})",
-                  isExclude, withV6, localV6Ok, vpnV6Ok);
+                  request.isExclude, withV6, localV6Ok, vpnV6Ok);
 
-    HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
-    fwmpWrapper_.beginTransaction();
-
-    if (isReplacing) {
-        spdlog::debug("CalloutFilter: replacing the active filters");
-        removeAllObjectsLocked(hEngine);
-        // Same bookkeeping reset as disable(): the per-destination filters went with the sublayer.
-        v6AntiLeakActive_ = false;
-        v6AntiLeakIsExclude_ = false;
-        v6AntiLeakVpnLuid_ = 0;
-        v6WhitelistFilterIds_.clear();
-    }
-
-    bool success = true;
-
-    if (!addProviderContext(hEngine, CALLOUT_PROVIDER_CONTEXT_IP_GUID, localIp, vpnIp, isExclude)) {
+    if (!addProviderContext(engineHandle_, CALLOUT_PROVIDER_CONTEXT_IP_GUID, request.localIp, request.vpnIp, request.isExclude)) {
         spdlog::error("CalloutFilter::enable(), addProviderContext failed");
-        success = false;
+        return false;
     }
-
-    if (success && withV6) {
-        if (!addProviderContextV6(hEngine, CALLOUT_PROVIDER_CONTEXT_IPV6_GUID, localIpV6, vpnIpV6, isExclude)) {
-            spdlog::error("CalloutFilter::enable(), addProviderContextV6 failed");
-            success = false;
-        }
+    if (withV6 && !addProviderContextV6(engineHandle_, CALLOUT_PROVIDER_CONTEXT_IPV6_GUID, request.localIpV6, request.vpnIpV6,
+                                        request.isExclude)) {
+        spdlog::error("CalloutFilter::enable(), addProviderContextV6 failed");
+        return false;
     }
-
-    if (success && !addCallouts(hEngine, withV6)) {
+    if (!addCallouts(engineHandle_, withV6)) {
         spdlog::error("CalloutFilter::enable(), FwpmCalloutAdd failed");
-        success = false;
+        return false;
     }
-
-    if (success && !addSubLayer(hEngine)) {
+    if (!addSubLayer(engineHandle_)) {
         spdlog::error("CalloutFilter::enable(), addSubLayer failed");
-        success = false;
+        return false;
     }
-
-    if (success && !addFilters(hEngine, !isExclude && isAllowLanTraffic, withV6, appsIds, ctrldAppId, isExclude, vpnIfIndex)) {
+    if (!addFilters(engineHandle_, !request.isExclude && request.isAllowLanTraffic, withV6, request.appsIds, request.ctrldAppId,
+                    request.isExclude, request.vpnIfIndex, next.filterIds)) {
         spdlog::error("CalloutFilter::enable(), addFilters failed");
-        success = false;
+        return false;
     }
 
     // Activate the per-destination v6 filters (see setV6WhitelistIps) and reapply any IPs
@@ -264,114 +272,70 @@ bool CalloutFilter::enable(UINT32 localIp, UINT32 vpnIp,
     // gateway despite a global address — static config or expired RA, host-route races,
     // third-party route interference), the blocked v6 falls back to v4, which the v4 host
     // routes carry outside the tunnel.
-    const bool v6InclusiveAntiLeak = !isExclude && appsIds.count() > 0;
-    const bool v6ExclusiveDestinationBlock = isExclude;
-    if (success && vpnIfIndex != 0 && (v6InclusiveAntiLeak || v6ExclusiveDestinationBlock)) {
-        NET_LUID vpnLuid = { 0 };
-        NETIO_STATUS luidRet = ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(vpnIfIndex), &vpnLuid);
-        if (luidRet == NO_ERROR) {
-            v6AntiLeakActive_ = true;
-            v6AntiLeakIsExclude_ = isExclude;
-            v6AntiLeakVpnLuid_ = vpnLuid.Value;
-            // Part of the fail-loud contract: without these filters the split tunnel
-            // either over-blocks hostname-routed destinations (inclusive) or leaks
-            // excluded destinations' v6 (exclusive), so a failed install fails enable().
-            if (!applyV6WhitelistFiltersLocked(hEngine)) {
-                success = false;
-            }
-        } else {
-            // Reachable only in exclusive mode when addFilters() didn't already convert
-            // (and fail on) the same index — no per-app v6 BLOCK was installed there.
-            // Fail enable() rather than silently leak excluded destinations' v6.
-            spdlog::error("CalloutFilter::enable(), ConvertInterfaceIndexToLuid failed for vpnIfIndex={}: {}", vpnIfIndex, luidRet);
-            success = false;
+    const bool v6InclusiveAntiLeak = !request.isExclude && request.appsIds.count() > 0;
+    const bool v6ExclusiveDestinationBlock = request.isExclude;
+    if (request.vpnIfIndex == 0 || !(v6InclusiveAntiLeak || v6ExclusiveDestinationBlock)) {
+        return true;
+    }
+    NET_LUID vpnLuid = { 0 };
+    const NETIO_STATUS luidRet = ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(request.vpnIfIndex), &vpnLuid);
+    if (luidRet != NO_ERROR) {
+        // Reachable only in exclusive mode when addFilters() didn't already convert
+        // (and fail on) the same index — no per-app v6 BLOCK was installed there.
+        // Fail enable() rather than silently leak excluded destinations' v6.
+        spdlog::error("CalloutFilter::enable(), ConvertInterfaceIndexToLuid failed for vpnIfIndex={}: {}", request.vpnIfIndex, luidRet);
+        return false;
+    }
+    next.isListActive = true;
+    next.vpnLuid = vpnLuid.Value;
+    // Part of the fail-loud contract: without these filters the split tunnel
+    // either over-blocks hostname-routed destinations (inclusive) or leaks
+    // excluded destinations' v6 (exclusive), so a failed install fails enable().
+    return addV6WhitelistFilters(engineHandle_, next.list, request.isExclude, next.vpnLuid, next.listIds);
+}
+
+bool CalloutFilter::Backend::replaceList(Installed &next, const List &list)
+{
+    // One that could not be deleted fails the change: it would stay next to the new ones, untracked.
+    const bool areRemoved = scoped_permits::deleteRecordedFilters(next.listIds, [this](UINT64 id) {
+        const DWORD ret = FwpmFilterDeleteById0(engineHandle_, id);
+        if (ret == ERROR_SUCCESS) {
+            return scoped_permits::DeleteResult::kDeleted;
         }
-    }
-
-    if (success) {
-        fwmpWrapper_.endTransaction();
-        isEnabled_ = true;
-    } else {
-        fwmpWrapper_.abortTransaction();
-        // The abort discarded everything, including any per-destination filters recorded
-        // by applyV6WhitelistFiltersLocked() above — reset the anti-leak bookkeeping to
-        // match, as disable() does. The IP list itself is kept for the next enable().
-        v6AntiLeakActive_ = false;
-        v6AntiLeakIsExclude_ = false;
-        v6AntiLeakVpnLuid_ = 0;
-        v6WhitelistFilterIds_.clear();
-    }
-    fwmpWrapper_.unlock();
-
-    if (!success && isReplacing) {
-        // The abort brought back the previous filters, whose ids and parameters no longer match
-        // the bookkeeping above. Fall back to the known disabled state, as before.
-        disable();
-    }
-
-    return success;
+        if (ret == FWP_E_FILTER_NOT_FOUND) {
+            return scoped_permits::DeleteResult::kNotFound;
+        }
+        spdlog::error("CalloutFilter::setV6WhitelistIps(), FwpmFilterDeleteById0 failed for filter {}: {}", id, ret);
+        return scoped_permits::DeleteResult::kFailed;
+    });
+    next.listIds.clear();
+    return areRemoved && addV6WhitelistFilters(engineHandle_, list, next.request.isExclude, next.vpnLuid, next.listIds);
 }
 
-void CalloutFilter::disable()
+bool CalloutFilter::Backend::isInstalled(const Installed &installed)
 {
-    std::lock_guard<std::recursive_mutex> guard(mutex_);
-
-    spdlog::debug("CalloutFilter::disable()");
-    removeAllFilters(fwmpWrapper_);
-    isEnabled_ = false;
-
-    // The whole sublayer was just dropped, so any tracked filter ids are already gone
-    // from WFP — clear our bookkeeping so we don't try to delete stale ids on the next
-    // setV6WhitelistIps(). The IP list itself is preserved: the next enable() will pick
-    // it up via applyV6WhitelistFiltersLocked().
-    v6AntiLeakActive_ = false;
-    v6AntiLeakIsExclude_ = false;
-    v6AntiLeakVpnLuid_ = 0;
-    v6WhitelistFilterIds_.clear();
+    size_t missing = 0;
+    size_t unreadable = 0;
+    Utils::lookupFilterIds(engineHandle_, installed.filterIds, missing, unreadable);
+    Utils::lookupFilterIds(engineHandle_, installed.listIds, missing, unreadable);
+    if (missing > 0 || unreadable > 0) {
+        spdlog::error("CalloutFilter: read back after the commit: {} filter(s) missing, {} not readable", missing, unreadable);
+        return false;
+    }
+    return true;
 }
 
-void CalloutFilter::setV6WhitelistIps(const std::vector<types::IpAddressRange> &ips)
+bool CalloutFilter::Backend::isAllRemoved()
 {
-    std::lock_guard<std::recursive_mutex> guard(mutex_);
-
-    if (v6WhitelistIps_ == ips) {
-        return;
-    }
-
-    // Not active yet — just hold the list for a future enable().
-    if (!v6AntiLeakActive_) {
-        v6WhitelistIps_ = ips;
-        return;
-    }
-
-    // Snapshot for rollback: committing the transaction below with only the removals in
-    // it (apply failed) would drop the per-destination filters entirely — in exclusive
-    // mode that silently leaks excluded destinations' v6 into the tunnel.
-    const std::vector<types::IpAddressRange> prevIps = std::move(v6WhitelistIps_);
-    const std::vector<UINT64> prevFilterIds = v6WhitelistFilterIds_;
-    v6WhitelistIps_ = ips;
-
-    HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
-    fwmpWrapper_.beginTransaction();
-
-    removeV6WhitelistFiltersLocked(hEngine);
-    if (applyV6WhitelistFiltersLocked(hEngine)) {
-        fwmpWrapper_.endTransaction();
-    } else {
-        // The abort restores the just-deleted filters in WFP; restore the bookkeeping to
-        // match (remove cleared the id list, apply may have recorded partial ids that no
-        // longer exist). Restoring the old IP list also keeps the equality early-return
-        // above from suppressing a retry when the same resolution arrives again.
-        fwmpWrapper_.abortTransaction();
-        v6WhitelistIps_ = prevIps;
-        v6WhitelistFilterIds_ = prevFilterIds;
-    }
-    fwmpWrapper_.unlock();
+    // The sublayer cannot go while a filter is left in it.
+    bool isGone = false;
+    return Utils::isSublayerGone(engineHandle_, SUBLAYER_CALLOUT_GUID, isGone) && isGone;
 }
 
-bool CalloutFilter::applyV6WhitelistFiltersLocked(HANDLE engineHandle)
+bool CalloutFilter::addV6WhitelistFilters(HANDLE engineHandle, const std::vector<types::IpAddressRange> &ips, bool isExclude,
+                                          UINT64 vpnLuidValue, std::vector<UINT64> &ids)
 {
-    if (!v6AntiLeakActive_ || v6WhitelistIps_.empty()) {
+    if (ips.empty()) {
         return true;
     }
 
@@ -384,39 +348,28 @@ bool CalloutFilter::applyV6WhitelistFiltersLocked(HANDLE engineHandle)
     // persistent=false in both branches: SUBLAYER_CALLOUT_GUID is transient; persistent
     // filters in a transient sublayer fail to register with FWP_E_LIFETIME_MISMATCH.
     NET_LUID vpnLuid;
-    vpnLuid.Value = v6AntiLeakVpnLuid_;
+    vpnLuid.Value = vpnLuidValue;
 
     bool ok;
-    if (v6AntiLeakIsExclude_) {
+    if (isExclude) {
         // Exclusive: BLOCK excluded destinations' v6 on the VPN LUID. Weight 4 for
         // consistency with the other anti-leak BLOCKs; nothing competes with it here.
-        ok = Utils::addFilterV6(engineHandle, &v6WhitelistFilterIds_, FWP_ACTION_BLOCK, 4,
+        ok = Utils::addFilterV6(engineHandle, &ids, FWP_ACTION_BLOCK, 4,
                                 SUBLAYER_CALLOUT_GUID,
                                 (wchar_t *)WS_PRODUCT_NAME_W L" v6 excluded destinations block on VPN",
-                                &vpnLuid, &v6WhitelistIps_, 0, 0, nullptr, false);
+                                &vpnLuid, &ips, 0, 0, nullptr, false);
     } else {
         // Inclusive: PERMIT through the anti-leak BLOCK. Weight 5 — above the BLOCK (4);
         // relative order against the per-app PERMIT (6) doesn't matter between two PERMITs.
-        ok = Utils::addFilterV6(engineHandle, &v6WhitelistFilterIds_, FWP_ACTION_PERMIT, 5,
+        ok = Utils::addFilterV6(engineHandle, &ids, FWP_ACTION_PERMIT, 5,
                                 SUBLAYER_CALLOUT_GUID,
                                 (wchar_t *)WS_PRODUCT_NAME_W L" v6 whitelist permit on VPN",
-                                &vpnLuid, &v6WhitelistIps_, 0, 0, nullptr, false);
+                                &vpnLuid, &ips, 0, 0, nullptr, false);
     }
     if (!ok) {
-        spdlog::error("CalloutFilter::applyV6WhitelistFiltersLocked(), addFilterV6 failed (isExclude={})", v6AntiLeakIsExclude_);
+        spdlog::error("CalloutFilter::addV6WhitelistFilters(), addFilterV6 failed (isExclude={})", isExclude);
     }
     return ok;
-}
-
-void CalloutFilter::removeV6WhitelistFiltersLocked(HANDLE engineHandle)
-{
-    for (UINT64 id : v6WhitelistFilterIds_) {
-        DWORD ret = FwpmFilterDeleteById0(engineHandle, id);
-        if (ret != ERROR_SUCCESS) {
-            spdlog::error("CalloutFilter::removeV6WhitelistFiltersLocked(), FwpmFilterDeleteById0 failed: {}", ret);
-        }
-    }
-    v6WhitelistFilterIds_.clear();
 }
 
 bool CalloutFilter::addProviderContext(HANDLE engineHandle, const GUID &guid, UINT32 localIp, UINT32 vpnIp, bool isExclude)
@@ -607,7 +560,7 @@ bool CalloutFilter::addSubLayer(HANDLE engineHandle)
 
 bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool withV6,
                                const AppsIds &appsIds, const AppsIds &ctrldAppId,
-                               bool isExclude, unsigned long vpnIfIndex)
+                               bool isExclude, unsigned long vpnIfIndex, std::vector<UINT64> &ids)
 {
     bool retValue = true;
 
@@ -657,6 +610,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
             spdlog::error("CalloutFilter::addFilter(), TCP redirect filter failed: {}", ret);
             return retValue;
         }
+        ids.push_back(filterId);
     }
 
     // All other non TCP-traffic for apps goes to ALE_BIND_REDIRECT_V4 filter
@@ -702,6 +656,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
             spdlog::error("CalloutFilter::addFilter(), bind filter failed: {}", ret);
             return retValue;
         }
+        ids.push_back(filterId);
     }
 
 
@@ -739,6 +694,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
             spdlog::error("CalloutFilter::addFilter(), ctrld redirect filter failed: {}", ret);
             return retValue;
         }
+        ids.push_back(filterId);
     }
 
     // --- IPv6 filters ---
@@ -786,6 +742,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
                 spdlog::error("CalloutFilter::addFilter(), TCP v6 redirect filter failed: {}", ret);
                 return retValue;
             }
+            ids.push_back(filterId);
         }
 
         // V6 non-TCP (bind) filter for apps → ALE_BIND_REDIRECT_V6
@@ -830,6 +787,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
                 spdlog::error("CalloutFilter::addFilter(), bind v6 filter failed: {}", ret);
                 return retValue;
             }
+            ids.push_back(filterId);
         }
 
         // V6 ctrld filter → ALE_CONNECT_REDIRECT_V6
@@ -866,6 +824,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
                 spdlog::error("CalloutFilter::addFilter(), ctrld v6 redirect filter failed: {}", ret);
                 return retValue;
             }
+            ids.push_back(filterId);
         }
     }
 
@@ -898,7 +857,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
         // VPN LUID, so traffic on the ISP interface is not affected.
         // persistent=false: SUBLAYER_CALLOUT_GUID itself is transient, and adding a
         // persistent filter to a transient sublayer fails with FWP_E_LIFETIME_MISMATCH.
-        bool ok = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_BLOCK, 4,
+        bool ok = Utils::addFilterV6(engineHandle, &ids, FWP_ACTION_BLOCK, 4,
                                      SUBLAYER_CALLOUT_GUID,
                                      (wchar_t *)WS_PRODUCT_NAME_W L" v6 leak block on VPN",
                                      &vpnLuid, nullptr, 0, 0, nullptr, false);
@@ -911,7 +870,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
         // tunnel too — its v6 must not be vetoed by the BLOCK above.
         AppsIds permitAppsIds = appsIds;
         permitAppsIds.addFrom(ctrldAppId);
-        ok = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 6,
+        ok = Utils::addFilterV6(engineHandle, &ids, FWP_ACTION_PERMIT, 6,
                                 SUBLAYER_CALLOUT_GUID,
                                 (wchar_t *)WS_PRODUCT_NAME_W L" v6 leak permit on VPN for apps",
                                 &vpnLuid, nullptr, 0, 0, &permitAppsIds, false);
@@ -947,7 +906,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
         // persistent=false for the same FWP_E_LIFETIME_MISMATCH reason as above. Weights match
         // the inclusive BLOCK/PERMIT pair: the LAN PERMIT (5) beats the BLOCK (4).
         AppsIds blockAppsIds = appsIds;
-        bool ok = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_BLOCK, 4,
+        bool ok = Utils::addFilterV4(engineHandle, &ids, FWP_ACTION_BLOCK, 4,
                                      SUBLAYER_CALLOUT_GUID,
                                      (wchar_t *)WS_PRODUCT_NAME_W L" v4 leak block on VPN for excluded apps",
                                      &vpnLuid, nullptr, 0, 0, &blockAppsIds, false);
@@ -955,7 +914,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
             spdlog::error("CalloutFilter::addFilters(), v4 leak BLOCK for excluded apps on VPN LUID failed");
             return false;
         }
-        ok = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_BLOCK, 4,
+        ok = Utils::addFilterV6(engineHandle, &ids, FWP_ACTION_BLOCK, 4,
                                 SUBLAYER_CALLOUT_GUID,
                                 (wchar_t *)WS_PRODUCT_NAME_W L" v6 leak block on VPN for excluded apps",
                                 &vpnLuid, nullptr, 0, 0, &blockAppsIds, false);
@@ -965,7 +924,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
         }
 
         const std::vector<types::IpAddressRange> lanRanges = toIpAddressRanges(kLanRangesV4);
-        ok = Utils::addFilterV4(engineHandle, nullptr, FWP_ACTION_PERMIT, 5,
+        ok = Utils::addFilterV4(engineHandle, &ids, FWP_ACTION_PERMIT, 5,
                                 SUBLAYER_CALLOUT_GUID,
                                 (wchar_t *)WS_PRODUCT_NAME_W L" v4 LAN permit on VPN for excluded apps",
                                 &vpnLuid, &lanRanges, 0, 0, &blockAppsIds, false);
@@ -974,7 +933,7 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
             return false;
         }
         const std::vector<types::IpAddressRange> lanRangesV6 = toIpAddressRanges(kLanRangesV6);
-        ok = Utils::addFilterV6(engineHandle, nullptr, FWP_ACTION_PERMIT, 5,
+        ok = Utils::addFilterV6(engineHandle, &ids, FWP_ACTION_PERMIT, 5,
                                 SUBLAYER_CALLOUT_GUID,
                                 (wchar_t *)WS_PRODUCT_NAME_W L" v6 LAN permit on VPN for excluded apps",
                                 &vpnLuid, &lanRangesV6, 0, 0, &blockAppsIds, false);
@@ -989,40 +948,34 @@ bool CalloutFilter::addFilters(HANDLE engineHandle, bool withTcpFilters, bool wi
 
 bool CalloutFilter::deleteSublayer(HANDLE engineHandle)
 {
-    bool b1 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_BIND_REDIRECT_V4);
-    bool b2 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_CONNECT_REDIRECT_V4);
-    bool b3 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_BIND_REDIRECT_V6);
-    bool b4 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_CONNECT_REDIRECT_V6);
-    // Anti-leak filters live on ALE_AUTH_CONNECT_V4/V6 / ALE_AUTH_RECV_ACCEPT_V4/V6 (added by
+    // The anti-leak filters live on ALE_AUTH_CONNECT_V4/V6 / ALE_AUTH_RECV_ACCEPT_V4/V6 (added by
     // Utils::addFilterV4/V6). Without explicit cleanup here FwpmSubLayerDeleteByKey0 would fail
     // with FWP_E_IN_USE on the next disable()/enable() cycle.
-    bool b5 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_AUTH_CONNECT_V6);
-    bool b6 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
-    bool b7 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_AUTH_CONNECT_V4);
-    bool b8 = Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
+    const GUID layers[] = {FWPM_LAYER_ALE_BIND_REDIRECT_V4, FWPM_LAYER_ALE_CONNECT_REDIRECT_V4,
+                           FWPM_LAYER_ALE_BIND_REDIRECT_V6, FWPM_LAYER_ALE_CONNECT_REDIRECT_V6,
+                           FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                           FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4};
+    bool areFiltersDeleted = true;
+    for (const GUID &layer : layers) {
+        Utils::deleteAllFiltersForSublayer(engineHandle, &SUBLAYER_CALLOUT_GUID, layer, &areFiltersDeleted);
+    }
     DWORD dwRet = FwpmSubLayerDeleteByKey0(engineHandle, &SUBLAYER_CALLOUT_GUID);
     if (dwRet != NO_ERROR && dwRet != FWP_E_SUBLAYER_NOT_FOUND) {
         spdlog::error("CalloutFilter::deleteSublayer(), FwpmSubLayerDeleteByKey0 failed: {}", dwRet);
     }
     // Nothing there to delete counts as removed.
-    return b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && (dwRet == NO_ERROR || dwRet == FWP_E_SUBLAYER_NOT_FOUND);
+    return areFiltersDeleted && (dwRet == NO_ERROR || dwRet == FWP_E_SUBLAYER_NOT_FOUND);
 }
 
 bool CalloutFilter::removeAllFilters(FwpmWrapper &fwmpWrapper)
 {
-    HANDLE hEngine = fwmpWrapper.getHandleAndLock();
-    // One transaction: committed only if every object went (or was not there); otherwise aborted and
-    // reported, so a caller that claims the clean-up (the -firewall_off command) does not.
-    bool isRemoved = fwmpWrapper.beginTransaction();
-    if (isRemoved) {
-        isRemoved = removeAllObjectsLocked(hEngine);
-        if (isRemoved) {
-            isRemoved = fwmpWrapper.endTransaction();
-        } else {
-            fwmpWrapper.abortTransaction();
-        }
-    }
-    fwmpWrapper.unlock();
+    // One transaction: committed only if every object went (or was not there), and read back; otherwise
+    // aborted and reported, so a caller that claims the clean-up (the -firewall_off command) does not.
+    Backend backend(fwmpWrapper);
+    Backend::Lock lock(backend);
+    const bool isRemoved = filter_transaction::run([&]() { return backend.begin(); }, [&]() { return backend.removeAll(); },
+                                                   [&]() { return backend.commit(); }, [&]() { return backend.abort(); },
+                                                   [&]() { return backend.isAllRemoved(); }) == filter_transaction::Result::kDone;
     if (!isRemoved) {
         spdlog::error("CalloutFilter::removeAllFilters(), the split tunnel callout objects could not all be removed");
     }

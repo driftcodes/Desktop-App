@@ -2,6 +2,7 @@
 
 #include "../apps_ids.h"
 #include "../fwpm_wrapper.h"
+#include "filter_transaction.h"
 #include "types/ipaddress.h"
 
 class CalloutFilter
@@ -9,12 +10,16 @@ class CalloutFilter
 public:
     explicit CalloutFilter(FwpmWrapper &fwmpWrapper);
 
+    // Every change is one transaction and is read back (filter_transaction.h). false: not in place, and
+    // what was there is removed if possible; the next call with the same parameters tries again.
     bool enable(UINT32 localIp, UINT32 vpnIp,
                 const types::IpAddress &localIpV6, const types::IpAddress &vpnIpV6,
                 const AppsIds &appsIds, const AppsIds &ctrldAppId,
                 bool isExclude, bool allowLanTraffic,
                 unsigned long vpnIfIndex);
-    void disable();
+    // false: not confirmed gone; retryPendingRemoval() (called periodically) and the next enable() remove it.
+    bool disable();
+    void retryPendingRemoval();
 
     // Remote IPs from the split tunneling hostname/CIDR list (resolved hostnames + manual
     // entries). Installs per-destination v6 filters on the VPN LUID, mode-dependent:
@@ -32,13 +37,88 @@ public:
     static bool removeAllFilters(FwpmWrapper &fwmpWrapper);
 
 private:
-    bool addProviderContext(HANDLE engineHandle, const GUID &guid, UINT32 localIp, UINT32 vpnIp, bool isExclude);
-    bool addProviderContextV6(HANDLE engineHandle, const GUID &guid, const types::IpAddress &localIp, const types::IpAddress &vpnIp, bool isExclude);
-    bool addCallouts(HANDLE engineHandle, bool withV6);
-    bool addSubLayer(HANDLE engineHandle);
-    bool addFilters(HANDLE engineHandle, bool withTcpFilters, bool withV6,
-                    const AppsIds &appsIds, const AppsIds &ctrldAppId,
-                    bool isExclude, unsigned long vpnIfIndex);
+    struct Request {
+        UINT32 localIp = 0;
+        UINT32 vpnIp = 0;
+        types::IpAddress localIpV6;
+        types::IpAddress vpnIpV6;
+        AppsIds appsIds;
+        AppsIds ctrldAppId;
+        bool isExclude = false;
+        bool isAllowLanTraffic = false;
+        unsigned long vpnIfIndex = 0;
+
+        // ctrldAppId (this service's own programs) does not decide a rebuild.
+        bool operator==(const Request &r) const
+        {
+            return localIp == r.localIp && vpnIp == r.vpnIp && localIpV6 == r.localIpV6 && vpnIpV6 == r.vpnIpV6 &&
+                   appsIds == r.appsIds && isExclude == r.isExclude && isAllowLanTraffic == r.isAllowLanTraffic &&
+                   vpnIfIndex == r.vpnIfIndex;
+        }
+    };
+
+    struct Installed {
+        Request request;
+        std::vector<types::IpAddressRange> list;
+        // Per-destination v6 filters are installed on the VPN LUID (when the list has v6 entries): in
+        // inclusive mode a PERMIT alongside the app-wide BLOCK, in exclusive mode a BLOCK. The LUID is
+        // stored as UINT64 to keep Windows-specific includes out of this header.
+        bool isListActive = false;
+        UINT64 vpnLuid = 0;
+        std::vector<UINT64> filterIds;  // all but the per-destination ones
+        std::vector<UINT64> listIds;
+    };
+
+    // The WFP calls behind filter_transaction::FilterKeeper. Used with the wrapper's lock held (Lock).
+    class Backend
+    {
+    public:
+        using Request = CalloutFilter::Request;
+        using List = std::vector<types::IpAddressRange>;
+        using Installed = CalloutFilter::Installed;
+
+        explicit Backend(FwpmWrapper &fwmpWrapper) : fwmpWrapper_(fwmpWrapper) {}
+
+        bool begin() { return fwmpWrapper_.beginTransaction(); }
+        bool commit() { return fwmpWrapper_.endTransaction(); }
+        bool abort() { return fwmpWrapper_.abortTransaction(); }
+        bool removeAll() { return removeAllObjectsLocked(engineHandle_); }
+        bool build(Installed &next);
+        bool replaceList(Installed &next, const List &list);
+        bool isInstalled(const Installed &installed);
+        bool isAllRemoved();
+
+        class Lock
+        {
+        public:
+            explicit Lock(Backend &backend) : backend_(backend)
+            {
+                backend_.engineHandle_ = backend_.fwmpWrapper_.getHandleAndLock();
+            }
+            ~Lock()
+            {
+                backend_.engineHandle_ = nullptr;
+                backend_.fwmpWrapper_.unlock();
+            }
+            Lock(const Lock &) = delete;
+            Lock &operator=(const Lock &) = delete;
+
+        private:
+            Backend &backend_;
+        };
+
+    private:
+        FwpmWrapper &fwmpWrapper_;
+        HANDLE engineHandle_ = nullptr;
+    };
+
+    static bool addProviderContext(HANDLE engineHandle, const GUID &guid, UINT32 localIp, UINT32 vpnIp, bool isExclude);
+    static bool addProviderContextV6(HANDLE engineHandle, const GUID &guid, const types::IpAddress &localIp, const types::IpAddress &vpnIp, bool isExclude);
+    static bool addCallouts(HANDLE engineHandle, bool withV6);
+    static bool addSubLayer(HANDLE engineHandle);
+    static bool addFilters(HANDLE engineHandle, bool withTcpFilters, bool withV6,
+                           const AppsIds &appsIds, const AppsIds &ctrldAppId,
+                           bool isExclude, unsigned long vpnIfIndex, std::vector<UINT64> &ids);
 
     static bool deleteSublayer(HANDLE engineHandle);
     // Deletes the sublayer with its filters, the callouts and the provider contexts. Caller must
@@ -46,36 +126,12 @@ private:
     // false if an object could not be removed (one that is not there counts as removed).
     static bool removeAllObjectsLocked(HANDLE engineHandle);
 
-    // Apply / remove the per-destination v6 filters on the VPN LUID (PERMIT in inclusive
-    // mode, BLOCK in exclusive mode — see setV6WhitelistIps). Caller must hold mutex_,
-    // an open engine handle, and an active FwpmTransaction. apply returns false when a
-    // filter failed to install; the caller must abort the transaction and roll back the
-    // v6WhitelistIps_/v6WhitelistFilterIds_ bookkeeping to match the aborted WFP state.
-    bool applyV6WhitelistFiltersLocked(HANDLE engineHandle);
-    void removeV6WhitelistFiltersLocked(HANDLE engineHandle);
+    // The per-destination v6 filters (see setV6WhitelistIps). Caller must hold an open engine handle and
+    // an active FwpmTransaction, and abort it on false.
+    static bool addV6WhitelistFilters(HANDLE engineHandle, const std::vector<types::IpAddressRange> &ips, bool isExclude,
+                                      UINT64 vpnLuidValue, std::vector<UINT64> &ids);
 
-    FwpmWrapper &fwmpWrapper_;
-
-    bool isEnabled_;
     std::recursive_mutex mutex_;
-
-    AppsIds appsIds_;
-    DWORD prevLocalIp_;
-    DWORD prevVpnIp_;
-    types::IpAddress prevLocalIpV6_;
-    types::IpAddress prevVpnIpV6_;
-    bool prevIsExclude_;
-    bool prevIsAllowLanTraffic_;
-    unsigned long prevVpnIfIndex_ = 0;
-
-    // v6 anti-leak state. v6AntiLeakActive_ is true while per-destination v6 filters may
-    // be installed on the VPN LUID: in inclusive mode a per-IP PERMIT alongside the
-    // app-wide BLOCK, in exclusive mode (v6AntiLeakIsExclude_) a per-IP BLOCK for excluded
-    // destinations. v6AntiLeakVpnLuid_ holds the LUID value (NET_LUID is a union with
-    // ULONG64 Value; storing as UINT64 keeps Windows-specific includes out of the header).
-    bool v6AntiLeakActive_ = false;
-    bool v6AntiLeakIsExclude_ = false;
-    UINT64 v6AntiLeakVpnLuid_ = 0;
-    std::vector<types::IpAddressRange> v6WhitelistIps_;
-    std::vector<UINT64> v6WhitelistFilterIds_;
+    Backend backend_;
+    filter_transaction::FilterKeeper<Backend> keeper_;
 };
