@@ -54,8 +54,8 @@ with "read, verify and change the code if needed". For each review:
     program, so excluding a shared CDN address (the ws-tls profile's server is one) lets unrelated
     programs reach that address outside the VPN. With the core excluded as an app, Throne's own TCP
     needs no IP exclusion; the next Windows round tests exactly that (core only, no CDN IP or hostname
-    exclusions). OpenVPN UDP through SOCKS5 needs the core **not** excluded (11.3), which is only
-    acceptable with a dedicated (non-shared) server address.
+    exclusions). Since the exemption of section
+    5.14 the same setup is meant to work for OpenVPN UDP through SOCKS5 as well (not tested live yet).
   - **Firewall:** **Always On**, with **Allow LAN Traffic** on.
 - **Goal:** VPN traffic goes OpenVPN TCP → Throne's HTTP proxy → VLESS. With a proxy set, nothing may
   connect directly; failures give clear errors instead of silent direct connections. Split tunneling,
@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-14, late evening): two more VPS rounds on build #33 passed** (sections 11.14 and
+**Latest (2026-12-25): Phase 3 is written on branch `phase3/throne-udp`** (four commits from `9ffdf698`,
+section 5.14); not built, not tested live. The user allowed this one extra branch;
+`claude/adoring-fermi-qyxwb9` stays at the build #33 baseline. **Next: the reviewer's code review.** No
+build, PR, merge or further VPS test before the user's word.
+
+**Earlier (2026-12-14, late evening): two more VPS rounds on build #33 passed** (sections 11.14 and
 11.15): the remaining N1 paths (R11 recovery, proxy changed while connected, proxy changed during the
 login's proxy check) all log in after one retry, so N1 is closed; and imported OpenVPN profiles
 (TorGuard TCP, mixed, UDP) pass ten regression tests through HTTP and SOCKS5, including helper
@@ -894,16 +899,60 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   (`testProxyRefusalWordingFollowsCarriage`, data-driven: HTTP, flag off/on, IPv6 proxy, WireGuard,
   IKEv2, imported profiles; `testEmptyWalkUnderUdpCapableSocksSaysOpenVpn`).
 - Proxy-owner warning (Phase 1, C1, Windows): on an OpenVPN UDP attempt through a loopback IPv4 SOCKS5
-  proxy with Exclusive split tunneling active, `Engine::onSocksUdpAttemptStarting` looks up the process
+  proxy with Exclusive split tunneling active, `Engine::findExcludedProxyApps` looks up the process
   listening on the proxy port (`proxy/proxyowner_win.cpp`: exact or wildcard listener, table read
   twice; 8.3 names expanded only for paths with '~' on a local fixed disk, so a stale network share
   never blocks the engine thread) and compares it with the enabled excluded programs
-  (`proxy/proxyowner.h`, pure). Only when every owner is excluded: a log warning and one GUI notice per
-  distinct finding (`OnceGate`). Lookup failure, ambiguity, no listener: logged only. The attempt and
+  (`proxy/proxyowner.h`, pure). Only when every owner is excluded and the exemption (5.14) is not in
+  place: a log warning and one GUI notice per distinct finding (`OnceGate`). Lookup failure, ambiguity, no listener: logged only. The attempt and
   the exclusions never change. A non-loopback relay from a loopback proxy is logged as a clue (the
   probe's association is not OpenVPN's). Tests: `proxyowner` (portable), `connectionmanager`
-  (`testSocksUdpAttemptSignals*`). Checked live on the VPS against Throne's listener (core excluded,
+  (`testAttemptSignal*`). Checked live on the VPS against Throne's listener (core excluded,
   8.3 spelling: excluded; only the GUI excluded: not excluded).
+
+### 5.14 The local proxy's UDP redirect exemption, "Rule S" (phase 3)
+- Why: the split tunnel driver rebinds every UDP socket of an excluded program to the physical adapter when
+  it is opened (`ALE_BIND_REDIRECT`), loopback ones too. TCP is redirected at connect and skips local
+  destinations, so OpenVPN TCP through an excluded Throne works and OpenVPN UDP did not.
+- What: a PERMIT for app id + UDP at the same layer and sublayer, weight above the callout's
+  (`callout_filter.cpp`). IPv6 too when that redirect is installed: both or neither. Nothing is permitted
+  that the firewall or the anti-leak blocks stop: their filters are at other layers and unchanged.
+- Helper command `setUdpRedirectExemption(apps)`; empty removes. Accepted only for excluded programs in
+  Exclusive mode during a VPN session (`scoped_permit::mayExemptFromUdpRedirect`), all of the list or none.
+  Answer (`common/udp_redirect_exemption.h`): what Windows has, read back. It is also the last field of the
+  connect status answer. It is not part of `isSplitTunnelConfirmed`: it never ends a session.
+- Transactions (`split_tunneling/filter_transaction.h`, pure): begin, every remove and add, commit and
+  rollback are checked, and the result is read back. A commit that cannot be confirmed is *unknown*:
+  everything is removed and built again, and nothing is assumed installed. A failed step never makes the
+  next request look "unchanged". A leftover transaction on the engine handle is ended first
+  (`FwpmWrapper::beginTransaction`). If replacing the filters fails, all split tunnel filters are removed,
+  as before this change.
+- Lifetime (`engine/proxy/proxyudpexemption.h`, pure; the engine only wires it): decided at every attempt
+  (`ConnectionManager::attemptStarting`, before the proxy probe), again when the split tunneling settings
+  change, removed for any other attempt (the TCP fallback) and at the end of the session. The helper also
+  drops it when a connect status says there is no session.
+- Helper restart: never recorded or replayed. Tunnel survived: sent again once the new helper took the
+  restore. Tunnel gone: only the new attempt decides.
+- Not in place after a second try: the attempt goes on, with the warning and the notice of 5.13.
+- Tests: `scopedpermits` (portable, scripted failures at every step), `proxyowner` (portable, the lifetime),
+  `connectionmanager` (`testAttemptSignal*`).
+- **To test on Windows after a build** (Throne's core excluded, no server IP in the list):
+  1. filter list during rebuilds, read by a second process: the redirect and the exemption never apart;
+  2. TCP fallback: gone before TCP dials;
+  3. cancel, disconnect, app ended by force and restarted: gone, and absent in the next TCP session;
+  4. the core removed from and returned to the Apps list during a session: it follows;
+  5. another excluded program's UDP still leaves outside the VPN;
+  6. the management exclusions' routes are not touched;
+  7. Throne restarted while connected; helper restart with a surviving and with an ended tunnel; Always On;
+  8. option off, OpenVPN TCP, HTTP proxy: as build #33;
+  9. partial IPv4/IPv6 failure, forced with real WFP: no half rule, the exclusions stay, the retry works
+     (needs a PC with IPv6);
+  10. CDN rotation with a copy of the ws-tls profile; 30 minutes on ws-tls with traffic;
+  11. capture of all UDP on the adapter during connect, reconnect, fallback, cancel and disconnect: nothing
+      to the VPN server, every other packet explained.
+- Separate, not part of this: one plain DNS query for `api.windscribe.com` was seen on the adapter after a
+  disconnect, in the only capture made **without a proxy** (API traffic is direct then). None in the 12
+  captures with the SOCKS5 proxy. UDP port 443 through a REALITY/Vision profile still gets no answer.
 
 macOS and Linux keep upstream behaviour for all of the Windows-specific protection (the SOCKS
 credentials, helper refusals and the INI rule apply to them too).
@@ -1191,13 +1240,8 @@ Proxy plan (this session):
   address/port boxes still refuse invalid input; a warning shows for invalid saved settings.
 - **UDP through SOCKS5 needs an IPv4 proxy address** (OpenVPN uses only IPv4 relays) and is Windows
   only (the flag reads false elsewhere).
-- **The firewall permit for the UDP relay is deliberately missing.** The VM trace (11.3) showed it is
-  not needed when Throne's core is not an excluded app (relay on 127.0.0.1), and useless when it is
-  (Throne's UDP broken by the split-tunnel bind redirect). UDP therefore needs the core out of the
-  Apps list and the server address in the IP list, which the user guide limits to dedicated server
-  addresses (an IP/hostname exclusion applies to every program). Making UDP work with the core
-  excluded would need a split-tunnel change (e.g. not redirecting excluded apps' loopback UDP), which
-  touches the callout driver setup: discuss with the user first.
+- **The firewall permit for the UDP relay is deliberately missing.** It is not needed: with the core not
+  excluded (11.3), or excluded and exempted from the UDP redirect (5.14), the relay is on 127.0.0.1.
 - **Automatic mode drops all UDP after one silent UDP attempt** (question 4). On the VM a profile on
   which UDP/443 got no answer (likely Xray Vision's UDP/443 refusal) cost 30 s and lost UDP although
   UDP:1194 worked. Deferred in Phase 1 (C3). Revisit only if the user

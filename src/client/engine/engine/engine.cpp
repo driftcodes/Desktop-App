@@ -773,8 +773,14 @@ void Engine::initPart2()
     udpExemption_ = std::make_unique<proxy_owner::UdpExemption>(
         [this](const proxy_owner::UdpExemption::Apps &apps) {
             const auto state = helper_->setUdpRedirectExemption(apps);
-            qCInfo(LOG_CONNECTION) << "UDP redirect exemption for" << apps.size() << "program(s):"
-                                   << udp_redirect_exemption::toString(state);
+            const bool isDone = state == (apps.empty() ? udp_redirect_exemption::State::kCleared : udp_redirect_exemption::State::kApplied);
+            if (isDone) {
+                qCInfo(LOG_CONNECTION) << "UDP redirect exemption for" << apps.size() << "program(s):"
+                                       << udp_redirect_exemption::toString(state);
+            } else {
+                qCWarning(LOG_CONNECTION) << "UDP redirect exemption for" << apps.size() << "program(s) not confirmed:"
+                                          << udp_redirect_exemption::toString(state);
+            }
             return state;
         },
         [this]() { return findExcludedProxyApps(); });
@@ -1487,22 +1493,31 @@ void Engine::onAttemptStarting(bool isSocksUdp)
 
     // Diagnostics only: Exclusive split tunneling rebinds every non-TCP socket of an excluded program to
     // the physical adapter, which breaks a local proxy's UDP relay (docs/fork-windows-build.md). Tell the
-    // user once if the program serving the proxy is excluded. Nothing about the attempt or the
-    // exclusions changes: the attempt goes ahead as configured (whether a TCP fallback follows depends on
+    // user once if the program serving the proxy is excluded and not exempted from that. Nothing about the
+    // attempt or the exclusions changes: the attempt goes ahead as configured (whether a TCP fallback follows depends on
     // the connection mode or profile; manual UDP and UDP-only profiles stop with the UDP error).
     const types::ProxySettings proxy = requestProxySettings();
     const proxy_owner::Finding finding = *proxyOwnerFinding_;
     const QString owners = finding.ownerPaths.join(", ");
-    const QString key = QString::fromLatin1(proxy_owner::toString(finding.verdict)) + "|" + QString::number(proxy.getPort()) + "|" + owners;
+    const bool isMissing = udpExemption_->isMissing();
+    const QString key = QString::fromLatin1(proxy_owner::toString(finding.verdict)) + "|" + QString::number(proxy.getPort()) + "|" + owners +
+                        (isMissing ? "|not exempted" : "");
     if (!proxyOwnerReported_.firstTime(key.toStdWString())) {
         return;   // repeated attempts and retries: reported already
     }
     switch (finding.verdict) {
     case proxy_owner::Verdict::kExcluded:
+        if (!isMissing) {
+            qCInfo(LOG_CONNECTION) << "SOCKS5 proxy served by" << owners << "- excluded in split tunneling, its UDP sockets are not moved"
+                                      " to the physical adapter during this attempt";
+            break;
+        }
         qCWarning(LOG_CONNECTION) << "The SOCKS5 proxy at" << proxy.address() + ":" + QString::number(proxy.getPort())
                                   << "is served by" << owners
                                   << "which is excluded in split tunneling (Exclusive). Its UDP sockets are moved to the physical"
-                                     " adapter, so OpenVPN UDP through this proxy is not expected to work. The attempt goes ahead"
+                                     " adapter, and the exemption from that is not in place ("
+                                  << udp_redirect_exemption::toString(udpExemption_->state())
+                                  << "), so OpenVPN UDP through this proxy is not expected to work. The attempt goes ahead"
                                      " unchanged; TCP fallback follows only where the connection settings or profile permit it.";
         emit socksUdpProxyOwnerExcluded(finding.ownerPaths.value(0));
         break;
@@ -2192,10 +2207,6 @@ void Engine::onConnectionManagerConnected()
     // From the connected status answer above. Not in place after a second try: only logged, since the
     // sockets the relay already has keep working.
     udpExemption_->onConnected(helper_->lastUdpRedirectExemption());
-    if (!udpExemption_->apps().empty() && udpExemption_->state() != udp_redirect_exemption::State::kApplied) {
-        qCWarning(LOG_CONNECTION) << "The local proxy's UDP redirect exemption is not confirmed:"
-                                  << udp_redirect_exemption::toString(udpExemption_->state());
-    }
 #endif
 
     // Wanted on is enough: a status query that fails just now must not skip the connected rules.

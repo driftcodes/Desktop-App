@@ -81,6 +81,8 @@ public:
     const Apps &apps() const { return apps_; }
     // The helper's last answer.
     State state() const { return state_; }
+    // Wanted but not in place: OpenVPN UDP through the proxy is not expected to work.
+    bool isMissing() const { return !apps_.empty() && state_ != State::kApplied; }
 
 private:
     void decide()

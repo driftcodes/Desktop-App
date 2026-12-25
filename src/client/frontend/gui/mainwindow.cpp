@@ -3924,7 +3924,8 @@ void MainWindow::onSelectedLocationRemoved()
 
 void MainWindow::onSocksUdpProxyOwnerExcluded(const QString &ownerPath)
 {
-    // Informational: the connection attempt is not changed (the engine reports each finding once).
+    // Only when the program's UDP could not be exempted from that. Informational: the connection attempt is
+    // not changed (the engine reports each finding once).
     const QString program = ownerPath.isEmpty() ? tr("your proxy program") : QFileInfo(ownerPath).fileName();
     GeneralMessageController::instance().showMessage(
         "WARNING_YELLOW",

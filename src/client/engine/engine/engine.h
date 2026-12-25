@@ -235,8 +235,9 @@ signals:
     void initCleanup(bool isUpdating);
 
     void splitTunnelingStartFailed(SPLIT_TUNNEL_START_FAIL_REASON reason = SPLIT_TUNNEL_START_FAIL_REASON_DEFAULT);
-    // Windows: the program serving the local SOCKS5 proxy is excluded in Exclusive split tunneling, so
-    // OpenVPN UDP through it is not expected to work. Emitted once per distinct finding; informational.
+    // Windows: the program serving the local SOCKS5 proxy is excluded in Exclusive split tunneling and its
+    // UDP could not be exempted from the redirect to the physical adapter, so OpenVPN UDP through it is
+    // not expected to work. Emitted once per distinct finding; informational.
     void socksUdpProxyOwnerExcluded(const QString &ownerPath);
     void systemExtensionAvailabilityChanged(bool available);
 

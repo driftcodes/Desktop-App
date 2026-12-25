@@ -291,45 +291,35 @@ Then, with a SOCKS5 proxy whose address is an IPv4 address (127.0.0.1 is fine):
 - A dead proxy, a wrong port or a wrong login stops at once, as for TCP.
 - The DCO driver stays off with a proxy, as for TCP.
 
-**Split tunneling decides whether it works (tested on Windows, 2026-12-12).** In Exclusive mode
-Windscribe moves every non-TCP socket of an **excluded program** onto your physical network adapter
-(an upstream feature of its split-tunnel driver). If Throne's core (`ThroneCore.exe`, or `sing-box.exe`
-with other Throne versions) is in the Apps list, that applies to Throne's UDP sockets too:
-- Throne's UDP relay ends up on the adapter's address (for example `192.168.x.x`, or the public address
-  on a server without a LAN) instead of `127.0.0.1`, which the firewall allows only through its LAN
-  permit, if at all. With the firewall on, OpenVPN's UDP to it can be dropped.
-- Throne's own UDP hop to its Xray core at `127.0.0.1` fails ("The requested address is not valid in
-  its context" in Throne's log), so no UDP leaves Throne at all. This happens with the firewall off too.
+**Throne's core stays in the split tunneling Apps list.** In Exclusive mode Windscribe moves every
+non-TCP socket of an **excluded program** onto your physical network adapter (an upstream feature of its
+split-tunnel driver). For a local proxy that breaks the UDP relay: it leaves `127.0.0.1`, and Throne can no
+longer reach its own core over UDP. So while an OpenVPN UDP attempt or session through the local SOCKS5
+proxy is in use, Windscribe leaves the UDP sockets of the program serving that proxy where the program
+opens them:
+- Only for that program, only if it is in the Apps list, and only for OpenVPN UDP through SOCKS5. Its TCP
+  (Throne's connection to the VLESS server) still goes outside the VPN as before, and your other excluded
+  programs are not affected.
+- It is in place before the proxy check, and removed when the attempt moves on to TCP, when you cancel or
+  disconnect, and when the program is taken off the Apps list.
+- You need **no** entry for the VLESS server in IPs & Hostnames. If you added one for UDP, remove it: such an
+  entry lets **every program** reach that address outside the VPN, and the address of a server behind a CDN
+  also serves unrelated websites.
+- If Windows does not accept the rule, the connection is attempted as configured. Windscribe then shows a
+  notice once (and logs a warning) naming the program, and the attempt ends with "did not answer … over
+  UDP" after about 30 seconds. Automatic mode, or an imported profile that also has TCP remotes, goes on
+  with OpenVPN TCP through the proxy; a manual OpenVPN UDP choice or a UDP-only profile stops.
 
-The attempt then ends with "did not answer … over UDP" after about 30 seconds. In Automatic mode, or
-for an imported profile that also has TCP remotes, Windscribe then goes on with OpenVPN TCP through the
-proxy; a manual OpenVPN UDP choice or a UDP-only profile stops with that error. With Windscribe
-disconnected the same Throne carries UDP normally.
+What does not work while connected this way, because Throne's own UDP is then blocked outside the VPN:
+- Throne profiles that use UDP themselves (Hysteria2, TUIC, WireGuard), and Throne's "direct" rules for UDP;
+- a VLESS server given by name that Throne looks up with plain UDP DNS: Throne may not find
+  the server again when it reconnects (not tested). Use the server's IP address, or DNS over HTTPS
+  or TCP in Throne.
 
-In that case Windscribe shows a notice once (and logs a warning) naming the excluded program that serves
-the proxy. It changes nothing: the connection is attempted as configured.
+OpenVPN TCP through the proxy has none of these limits.
 
-**The recommended setup stays: Throne's core in the Apps list, and OpenVPN TCP.** Leave the UDP
-option off. The test showed one way to make UDP work, but it has a privacy cost, so only use it in the
-narrow case below.
-
-**What makes UDP work, and its cost.** Take Throne's core **out** of the Apps list and put the VLESS
-server's address in IPs & Hostnames instead. Throne then offers its relay on `127.0.0.1` (already allowed
-by the firewall), and OpenVPN UDP connected through Throne with the firewall on, also with Always On.
-But an entry in IPs & Hostnames is not limited to Throne: **every program** on the PC reaches that
-address outside the VPN. A hostname entry is no narrower, because Windscribe turns it into IP addresses
-too.
-- **Never do this for a server behind a CDN or any shared address** (a `ws`/`grpc` profile through
-  Cloudflare, CloudFront and similar). Such an address also serves many unrelated websites, so a
-  browser or any other program visiting one of them would bypass the VPN and show your real address.
-  A CDN address can also change, after which Throne's own traffic enters the tunnel and connecting
-  fails.
-- Only consider it for a VLESS server on an address that serves nothing but your own server (for
-  example a REALITY server on its own VPS address). Even then, all traffic to that address from any
-  program bypasses the VPN.
-- From reading the code (not measured): the DNS leak filter lets excluded programs use the system DNS
-  servers, and Throne loses that once it is no longer in the Apps list. Profiles that use IP addresses,
-  or that resolve through Throne's own remote DNS, are not affected.
+This was tried on Windows with a hand-made copy of the rule. The built-in version has not been tested on
+Windows yet.
 
 **Seen in the test: no answer on UDP port 443.** With the REALITY profile (flow `xtls-rprx-vision`, no
 multiplexing), OpenVPN UDP to port 443 got no answer, while other UDP through the same profile worked
