@@ -101,8 +101,9 @@ during an outage test. They were asked to report whether the returned IP was the
 ## 4. Status at hand-off
 
 **Latest (2026-12-25): Phase 3 is written on branch `phase3/throne-udp`** (four commits from `9ffdf698`,
-section 5.14); not built, not tested live. The user allowed this one extra branch;
-`claude/adoring-fermi-qyxwb9` stays at the build #33 baseline. **Next: the reviewer's code review.** No
+then the corrections after the review of `d6be7580`; section 5.14); not built, not tested live. The user
+allowed this one extra branch; `claude/adoring-fermi-qyxwb9` stays at the build #33 baseline. **Next: the
+reviewer's second code review.** No
 build, PR, merge or further VPS test before the user's word.
 
 **Earlier (2026-12-14, late evening): two more VPS rounds on build #33 passed** (sections 11.14 and
@@ -925,16 +926,26 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   rollback are checked, and the result is read back. A commit that cannot be confirmed is *unknown*:
   everything is removed and built again, and nothing is assumed installed. A failed step never makes the
   next request look "unchanged". A leftover transaction on the engine handle is ended first
-  (`FwpmWrapper::beginTransaction`). If replacing the filters fails, all split tunnel filters are removed,
-  as before this change.
+  (`FwpmWrapper::beginTransaction`). A build that is not done is made once more, without the exemption if
+  only that prevented it.
+- If the filters could not be replaced and Windows confirmed that nothing changed, the previous ones stay
+  and the request still counts as failed (the next one, or the client's restore, tries again). Not when
+  they are stale (`scoped_permits::mayKeepSplitTunnelFilters`): another mode, another redirect target (the
+  physical adapter's addresses in Exclusive mode, the tunnel's in Inclusive), or a program no longer
+  excluded. Then, and when the outcome stays unknown, everything is removed.
+- The periodic retry removes filters nobody wants and settles unknown outcomes; it never removes filters
+  that are wanted, also after an earlier removal failed.
 - Lifetime (`engine/proxy/proxyudpexemption.h`, pure; the engine only wires it): decided at every attempt
   (`ConnectionManager::attemptStarting`, before the proxy probe), again when the split tunneling settings
-  change, removed for any other attempt (the TCP fallback) and at the end of the session. The helper also
-  drops it when a connect status says there is no session.
+  change, removed for any other attempt (the TCP fallback) and at the end of the session. The helper keeps
+  a request it could not apply yet and installs it with a later redirect, so the engine takes back every
+  request it made, whatever the answer was; only "cleared" ends it. The helper also drops it when a connect
+  status says there is no session.
 - Helper restart: never recorded or replayed. Tunnel survived: sent again once the new helper took the
   restore. Tunnel gone: only the new attempt decides.
 - Not in place after a second try: the attempt goes on, with the warning and the notice of 5.13.
-- Tests: `scopedpermits` (portable, scripted failures at every step), `proxyowner` (portable, the lifetime),
+- Tests: `scopedpermits` (portable, scripted failures at every step; the engine's lifetime and the helper's
+  filters together in `testNoExemptionAfterLeavingUdp`), `proxyowner` (portable, the lifetime),
   `connectionmanager` (`testAttemptSignal*`).
 - **To test on Windows after a build** (Throne's core excluded, no server IP in the list):
   1. filter list during rebuilds, read by a second process: the redirect and the exemption never apart;
