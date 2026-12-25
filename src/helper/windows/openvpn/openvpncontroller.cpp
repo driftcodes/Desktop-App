@@ -206,7 +206,8 @@ void OpenVPNController::deleteAdapter(bool bestEffort)
 
 ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::wstring &httpProxy,
                                                unsigned int httpPort, const std::wstring &socksProxy, unsigned int socksPort,
-                                               bool socksAuth, HANDLE clientPipe, unsigned int &outPort, std::string &outDetail)
+                                               bool socksAuth, bool isRestartGuarded, HANDLE clientPipe,
+                                               unsigned int &outPort, std::string &outDetail)
 {
     outPort = 0;
     outDetail.clear();
@@ -243,7 +244,8 @@ ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::
 
     std::wstring filename;
     std::wstring extraArgs;
-    if (!writeOVPNFile(config, httpProxy, httpPort, socksProxy, socksPort, socksAuth, userToken.getHandle(), filename, extraArgs)) {
+    if (!writeOVPNFile(config, httpProxy, httpPort, socksProxy, socksPort, socksAuth, isRestartGuarded,
+                       userToken.getHandle(), filename, extraArgs)) {
         return ExecuteCmdResult();
     }
 
@@ -429,8 +431,8 @@ bool OpenVPNController::resolveManagementPort(unsigned long pid, unsigned int &o
 }
 
 bool OpenVPNController::writeOVPNFile(std::wstring &config, const std::wstring &httpProxy, unsigned int httpPort,
-                                      const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, HANDLE userToken,
-                                      std::wstring &filename, std::wstring &extraArgs)
+                                      const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth,
+                                      bool isRestartGuarded, HANDLE userToken, std::wstring &filename, std::wstring &extraArgs)
 {
     // A proxy is never dropped: with the DCO adapter prepared (DCO cannot carry a proxy) or invalid
     // proxy arguments, OpenVPN is not started rather than dialing the server directly.
@@ -478,6 +480,13 @@ bool OpenVPNController::writeOVPNFile(std::wstring &config, const std::wstring &
 
     std::string filtered;
     if (!OvpnDirectiveWhitelist::filterConfig(narrowConfig, filtered)) {
+        return false;
+    }
+    // OpenVPN UDP over SOCKS only through its own command, with the restart protection.
+    const auto guardRefusal = openvpn_proxy_args::checkRestartGuard(socksProxy, isRestartGuarded,
+                                                                    OvpnDirectiveWhitelist::usesUdp(filtered));
+    if (guardRefusal != openvpn_proxy_args::Refusal::kNone) {
+        spdlog::error("writeOVPNFile: refusing to start OpenVPN: {}", openvpn_proxy_args::toString(guardRefusal));
         return false;
     }
 
@@ -540,7 +549,8 @@ bool OpenVPNController::writeOVPNFile(std::wstring &config, const std::wstring &
         // adapter (wintun is not an OpenVPN driver in this build). The app requests the matching
         // adapter before it asks us to start the daemon; check() above refused DCO with a proxy.
         // SOCKS: "stdin" only with a username (see openvpn_proxy_args.h).
-        for (const std::wstring &arg : openvpn_proxy_args::args(httpProxy, httpPort, socksProxy, socksPort, socksAuth)) {
+        for (const std::wstring &arg : openvpn_proxy_args::args(httpProxy, httpPort, socksProxy, socksPort, socksAuth,
+                                                               isRestartGuarded)) {
             extraArgs += L" " + arg;
         }
 

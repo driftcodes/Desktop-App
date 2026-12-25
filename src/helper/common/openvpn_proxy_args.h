@@ -21,6 +21,8 @@ enum class Refusal {
     kInvalidPort,      // 0 or above 65535
     kBothProxies,      // HTTP and SOCKS at once
     kDcoWithProxy,     // Windows: the DCO adapter was prepared, and DCO cannot carry a proxy
+    kRestartGuardWithoutSocks,    // the UDP-over-SOCKS launch without a SOCKS proxy
+    kSocksUdpWithoutRestartGuard, // a UDP config with a SOCKS proxy through the ordinary launch
 };
 
 inline const char *toString(Refusal r)
@@ -31,6 +33,9 @@ inline const char *toString(Refusal r)
     case Refusal::kInvalidPort: return "the proxy port is not in 1-65535";
     case Refusal::kBothProxies: return "both an HTTP and a SOCKS proxy were given";
     case Refusal::kDcoWithProxy: return "the DCO driver cannot carry a proxy";
+    case Refusal::kRestartGuardWithoutSocks: return "OpenVPN UDP over SOCKS was requested without a SOCKS proxy";
+    case Refusal::kSocksUdpWithoutRestartGuard:
+        return "OpenVPN UDP over SOCKS was requested without its restart protection (an app of another version?)";
     }
     return "unknown";
 }
@@ -61,6 +66,19 @@ Refusal check(const Str &httpProxy, unsigned int httpPort, const Str &socksProxy
     return Refusal::kNone;
 }
 
+// OpenVPN UDP through a SOCKS proxy is launched only with its restart protection (--remap-usr1 SIGHUP, see
+// args()). isRestartGuarded: the client used the command for that launch
+// (HelperCommand::executeOpenVPNSocksUdp). isUdpConfig: what the filtered config says
+// (OvpnDirectiveWhitelist::usesUdp). A client of another version that sends such a session through the
+// ordinary command is refused, not launched without the protection.
+template <class Str>
+Refusal checkRestartGuard(const Str &socksProxy, bool isRestartGuarded, bool isUdpConfig)
+{
+    if (isRestartGuarded)
+        return socksProxy.empty() ? Refusal::kRestartGuardWithoutSocks : Refusal::kNone;
+    return !socksProxy.empty() && isUdpConfig ? Refusal::kSocksUdpWithoutRestartGuard : Refusal::kNone;
+}
+
 namespace detail {
 template <class Str>
 Str lit(const char *s)
@@ -74,9 +92,14 @@ Str lit(const char *s)
 
 // The arguments after a successful check(): --http-proxy addr port auto, or --socks-proxy addr port
 // [stdin]; nothing without a proxy.
+// isRestartGuarded (OpenVPN UDP over SOCKS only): --remap-usr1 SIGHUP. On a soft restart (SIGUSR1: ping
+// timeout, TLS or proxy failure) OpenVPN keeps the address it last dialed, the VPN server's, and would
+// open the SOCKS control connection to that address instead of the proxy: a direct TCP connection
+// (OpenVPN issue 379). SIGHUP drops the remembered addresses, so a restart can only start at the proxy.
+// It is on the command line because the config-file allowlists reject remap-usr1.
 template <class Str>
 std::vector<Str> args(const Str &httpProxy, unsigned int httpPort, const Str &socksProxy, unsigned int socksPort,
-                      bool socksAuth)
+                      bool socksAuth, bool isRestartGuarded)
 {
     using detail::lit;
     if (!httpProxy.empty())
@@ -85,6 +108,10 @@ std::vector<Str> args(const Str &httpProxy, unsigned int httpPort, const Str &so
         std::vector<Str> out = {lit<Str>("--socks-proxy"), socksProxy, lit<Str>(std::to_string(socksPort).c_str())};
         if (socksAuth)
             out.push_back(lit<Str>("stdin"));
+        if (isRestartGuarded) {
+            out.push_back(lit<Str>("--remap-usr1"));
+            out.push_back(lit<Str>("SIGHUP"));
+        }
         return out;
     }
     return {};

@@ -16,6 +16,7 @@ inline const char *logPath()
 // executeOpenVPN places it before --config so a fatal in the file is captured.
 bool writeOVPNFile(const std::string &dnsScript, const std::string &config, const std::string &httpProxy,
                    unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort, bool socksAuth,
+                   bool isRestartGuarded,
                    const std::string &mgmtClientUser, std::vector<std::string> &extraArgs);
 
 } //namespace OVPN

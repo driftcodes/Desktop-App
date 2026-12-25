@@ -33,8 +33,8 @@ std::string processCommand(HelperCommand cmdId, const std::string &pars, uid_t c
     // second client's command can no longer overwrite the uid mid-flight. clientUid is (uid_t)-1 when
     // the server could not determine the peer uid; executeOpenVPN treats that as fatal rather than
     // securing the socket to the wrong user.
-    if (cmdId == HelperCommand::executeOpenVPN) {
-        return executeOpenVPN(pars, clientUid);
+    if (cmdId == HelperCommand::executeOpenVPN || cmdId == HelperCommand::executeOpenVPNSocksUdp) {
+        return executeOpenVPN(pars, clientUid, cmdId == HelperCommand::executeOpenVPNSocksUdp);
     }
 
     const auto command = kCommands.find(cmdId);
@@ -155,7 +155,7 @@ std::string changeMtu(const std::string &pars)
     return std::string();
 }
 
-std::string executeOpenVPN(const std::string &pars, uid_t clientUid)
+std::string executeOpenVPN(const std::string &pars, uid_t clientUid, bool isRestartGuarded)
 {
     std::string config, httpProxy, socksProxy;
     unsigned int httpPort, socksPort;
@@ -196,7 +196,7 @@ std::string executeOpenVPN(const std::string &pars, uid_t clientUid)
     OvpnMgmt::killOpenVPN();
 
     std::vector<std::string> extraArgs;
-    if (!OVPN::writeOVPNFile(script, config, httpProxy, httpPort, socksProxy, socksPort, socksAuth, mgmtClientUser, extraArgs)) {
+    if (!OVPN::writeOVPNFile(script, config, httpProxy, httpPort, socksProxy, socksPort, socksAuth, isRestartGuarded, mgmtClientUser, extraArgs)) {
         spdlog::error("Could not write OpenVPN config");
         return serializeResult(false, std::string());
     }

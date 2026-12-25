@@ -195,6 +195,39 @@ void testLoopbackWrapperRemote()
     VERIFY(OvpnDirectiveWhitelist::hasLoopbackWrapperRemote("<connection>\nremote 127.0.0.1 1194\n</connection>\n"));
 }
 
+// UDP or TCP, by the client's rule for an imported profile: a remote's own protocol, else the last "proto",
+// else udp. The helper refuses UDP over SOCKS sent without its restart protection by it.
+void testUsesUdp()
+{
+    using OvpnDirectiveWhitelist::usesUdp;
+    // what the client writes for its own locations
+    VERIFY(usesUdp("client\r\nremote 5.6.7.8\r\nport 443\r\nproto udp\r\n"));
+    VERIFY(!usesUdp("client\r\nremote 5.6.7.8\r\nport 443\r\nproto tcp-client\r\n"));
+    // imported profiles
+    VERIFY(usesUdp("remote 5.6.7.8 443\n"));
+    VERIFY(usesUdp("remote 5.6.7.8 443 udp\nproto tcp\n"));
+    VERIFY(!usesUdp("proto udp\nremote 5.6.7.8 443 tcp\n"));
+    VERIFY(!usesUdp("proto tcp\nremote 5.6.7.8 443\n"));
+    VERIFY(usesUdp("--proto udp4\nremote 5.6.7.8 443\n"));
+    VERIFY(usesUdp("remote 5.6.7.8 443 tcp\nremote 5.6.7.9 443 udp\n"));
+    VERIFY(usesUdp("<connection>\nremote 5.6.7.8 443 udp\n</connection>\n"));
+    VERIFY(!usesUdp("<connection>\nremote 5.6.7.8 443 tcp-client\n</connection>\n"));
+    VERIFY(usesUdp("remote 5.6.7.8 443 \"udp\"\n"));
+    // comments and inline data do not count
+    VERIFY(!usesUdp("proto tcp\n# proto udp\n; remote 1.2.3.4 443 udp\nremote 5.6.7.8 443 # udp\n"));
+    VERIFY(!usesUdp("proto tcp\n<ca>\nproto udp\nremote 1.2.3.4 443 udp\n</ca>\nremote 5.6.7.8 443\n"));
+    VERIFY(usesUdp(""));
+}
+
+// The helper's own restart protection is a command-line option: a profile cannot set or undo it.
+void testRemapUsr1IsNotAProfileOption()
+{
+    std::string out;
+    VERIFY(filters("remap-usr1 SIGTERM\n--remap-usr1 SIGHUP\nremote 5.6.7.8 443\n", out));
+    VERIFY(!contains(out, "remap-usr1"));
+    VERIFY(contains(out, "remote 5.6.7.8 443"));
+}
+
 // Blocked directives at the top level are always stripped; allowed ones pass.
 void testTopLevelDirectiveFiltering()
 {
@@ -388,6 +421,8 @@ int main()
     testBareDoubleDashRejected();
     testTopLevelDirectiveFiltering();
     testLoopbackWrapperRemote();
+    testUsesUdp();
+    testRemapUsr1IsNotAProfileOption();
     testDhcpOptionValueFiltering();
     testDnsDirectiveFiltering();
     testAntiCensorshipIParamsPassThrough();

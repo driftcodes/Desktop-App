@@ -74,8 +74,8 @@ std::string processCommand(HelperCommand cmdId, const std::string &pars, HANDLE 
     }
     // These commands need the caller's pipe so they can act as that user. Dispatched directly
     // rather than through kCommands (whose handlers take only the serialized parameters).
-    if (cmdId == HelperCommand::executeOpenVPN) {
-        return executeOpenVPN(pars, clientPipe);
+    if (cmdId == HelperCommand::executeOpenVPN || cmdId == HelperCommand::executeOpenVPNSocksUdp) {
+        return executeOpenVPN(pars, clientPipe, cmdId == HelperCommand::executeOpenVPNSocksUdp);
     }
     if (cmdId == HelperCommand::setIKEv2IPSecParameters) {
         return setIKEv2IPSecParameters(pars, clientPipe);
@@ -253,7 +253,7 @@ std::string changeMtu(const std::string &pars)
     return std::string();
 }
 
-std::string executeOpenVPN(const std::string &pars, HANDLE clientPipe)
+std::string executeOpenVPN(const std::string &pars, HANDLE clientPipe, bool isRestartGuarded)
 {
     WS_DEBUG_TRACE_SCOPE("executeOpenVPN");
 
@@ -276,7 +276,7 @@ std::string executeOpenVPN(const std::string &pars, HANDLE clientPipe)
     unsigned int port = 0;
     std::string detail;
     const auto res = OpenVPNController::instance().runOpenvpn(config, httpProxy, httpPort, socksProxy, socksPort, socksAuth,
-                                                              clientPipe, port, detail);
+                                                              isRestartGuarded, clientPipe, port, detail);
     // Return the OS-assigned management port and the OpenVPN PID so the engine can verify it
     // connects to the genuine, helper-spawned OpenVPN process. detail is set only when OpenVPN
     // exits before binding that port.

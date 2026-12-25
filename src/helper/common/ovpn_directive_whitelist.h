@@ -713,13 +713,11 @@ inline bool filterConfig(const std::string &config, std::string &out)
     return true;
 }
 
-// Whether the config dials a local wrapper (stunnel/wstunnel): an actual "remote 127.0.0.1" directive,
-// not the text anywhere (a comment, inline data such as an <auth-user-pass> block, or
-// "remote 127.0.0.10"). <connection> blocks hold directives, so their remote lines count. Run on the
-// filtered config, which is what OpenVPN reads. The Windows helper then routes all IPv4 into the
-// tunnel. The client's firewall decision (customconfigs::hasLoopbackWrapperRemote) is a separate
-// implementation of the same rule, with the same test cases.
-inline bool hasLoopbackWrapperRemote(const std::string &config)
+// Calls onDirective(words) for every directive line of the config: words[0] is the name without a leading
+// "--", quotes are removed and a comment ends the line. Inline data (<ca> and the like) is skipped;
+// <connection> blocks hold directives, so their lines count.
+template <typename OnDirective>
+void forEachDirective(const std::string &config, OnDirective &&onDirective)
 {
     std::istringstream stream(config);
     std::string line;
@@ -746,25 +744,62 @@ inline bool hasLoopbackWrapperRemote(const std::string &config)
             continue;
         }
 
-        std::istringstream words(trimmed);
-        std::string directive;
-        std::string host;
-        if (!(words >> directive)) {
+        std::istringstream stringWords(trimmed);
+        std::vector<std::string> words;
+        std::string word;
+        while (stringWords >> word && word[0] != '#' && word[0] != ';') {
+            word.erase(std::remove(word.begin(), word.end(), '"'), word.end());
+            word.erase(std::remove(word.begin(), word.end(), '\''), word.end());
+            words.push_back(word);
+        }
+        if (words.empty()) {
             continue;
         }
-        if (directive.rfind("--", 0) == 0) {
-            directive.erase(0, 2);
+        if (words[0].rfind("--", 0) == 0) {
+            words[0].erase(0, 2);
         }
-        if (directive != "remote" || !(words >> host)) {
-            continue;
-        }
-        host.erase(std::remove(host.begin(), host.end(), '"'), host.end());
-        host.erase(std::remove(host.begin(), host.end(), '\''), host.end());
-        if (host == "127.0.0.1") {
-            return true;
-        }
+        onDirective(words);
     }
-    return false;
+}
+
+// Whether the config connects over UDP: a remote whose own protocol is udp, or a remote without one when
+// the last "proto" (OpenVPN's default: udp) is. The same rule the client applies to an imported profile
+// (OvpnCustomConfig::process). Used to refuse OpenVPN UDP over SOCKS sent without its restart protection.
+inline bool usesUdp(const std::string &config)
+{
+    bool isGlobalUdp = true;
+    bool hasRemote = false;
+    bool hasUdpRemote = false;
+    bool hasRemoteWithoutProto = false;
+    forEachDirective(config, [&](const std::vector<std::string> &words) {
+        const auto isUdp = [](const std::string &proto) { return proto.rfind("udp", 0) == 0; };
+        if (words[0] == "proto" && words.size() > 1) {
+            isGlobalUdp = isUdp(words[1]);
+        } else if (words[0] == "remote" && words.size() > 1) {
+            hasRemote = true;
+            if (words.size() > 3) {
+                hasUdpRemote = hasUdpRemote || isUdp(words[3]);
+            } else {
+                hasRemoteWithoutProto = true;
+            }
+        }
+    });
+    return hasUdpRemote || ((hasRemoteWithoutProto || !hasRemote) && isGlobalUdp);
+}
+
+// Whether the config dials a local wrapper (stunnel/wstunnel): an actual "remote 127.0.0.1" directive,
+// not the text anywhere (a comment, inline data such as an <auth-user-pass> block, or
+// "remote 127.0.0.10"). <connection> blocks hold directives, so their remote lines count. Run on the
+// filtered config, which is what OpenVPN reads. The Windows helper then routes all IPv4 into the
+// tunnel. The client's firewall decision (customconfigs::hasLoopbackWrapperRemote) is a separate
+// implementation of the same rule, with the same test cases.
+inline bool hasLoopbackWrapperRemote(const std::string &config)
+{
+    bool isFound = false;
+    forEachDirective(config, [&](const std::vector<std::string> &words) {
+        isFound = isFound || (words[0] == "remote" && words.size() > 1 && words[1] == "127.0.0.1");
+    });
+    return isFound;
 }
 
 } // namespace OvpnDirectiveWhitelist

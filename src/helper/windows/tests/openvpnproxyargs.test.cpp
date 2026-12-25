@@ -55,7 +55,7 @@ void testNoProxyIsAccepted()
 {
     VERIFY(checkS("", 0, "", 0, false) == Refusal::kNone);
     VERIFY(checkS("", 0, "", 0, true) == Refusal::kNone);    // DCO without a proxy is fine
-    VERIFY(openvpn_proxy_args::args<std::string>("", 0, "", 0, true).empty());
+    VERIFY(openvpn_proxy_args::args<std::string>("", 0, "", 0, true, false).empty());
 }
 
 void testValidProxiesAreAccepted()
@@ -89,23 +89,62 @@ void testDcoWithProxyIsRefused()
 
 void testHttpArgs()
 {
-    const auto a = openvpn_proxy_args::args<std::string>("127.0.0.1", 2080, "", 0, true);
+    const auto a = openvpn_proxy_args::args<std::string>("127.0.0.1", 2080, "", 0, true, false);
     VERIFY((a == std::vector<std::string>{"--http-proxy", "127.0.0.1", "2080", "auto"}));
 }
 
 void testSocksArgsPassStdinOnlyWithUsername()
 {
-    const auto noAuth = openvpn_proxy_args::args<std::string>("", 0, "127.0.0.1", 2080, false);
+    const auto noAuth = openvpn_proxy_args::args<std::string>("", 0, "127.0.0.1", 2080, false, false);
     VERIFY((noAuth == std::vector<std::string>{"--socks-proxy", "127.0.0.1", "2080"}));
-    const auto auth = openvpn_proxy_args::args<std::string>("", 0, "127.0.0.1", 2080, true);
+    const auto auth = openvpn_proxy_args::args<std::string>("", 0, "127.0.0.1", 2080, true, false);
     VERIFY((auth == std::vector<std::string>{"--socks-proxy", "127.0.0.1", "2080", "stdin"}));
+}
+
+void testRestartGuardArgs()
+{
+    // OpenVPN UDP over SOCKS only: a soft restart becomes a SIGHUP (it starts at the proxy again).
+    const auto guarded = openvpn_proxy_args::args<std::string>("", 0, "127.0.0.1", 2080, false, true);
+    VERIFY((guarded == std::vector<std::string>{"--socks-proxy", "127.0.0.1", "2080", "--remap-usr1", "SIGHUP"}));
+    // "stdin" stays --socks-proxy's third value
+    const auto auth = openvpn_proxy_args::args<std::string>("", 0, "127.0.0.1", 2080, true, true);
+    VERIFY((auth == std::vector<std::string>{"--socks-proxy", "127.0.0.1", "2080", "stdin", "--remap-usr1", "SIGHUP"}));
+    const auto wide = openvpn_proxy_args::args<std::wstring>(L"", 0, L"127.0.0.1", 2080, false, true);
+    VERIFY((wide == std::vector<std::wstring>{L"--socks-proxy", L"127.0.0.1", L"2080", L"--remap-usr1", L"SIGHUP"}));
+
+    // TCP over SOCKS, HTTP and no proxy: not there.
+    for (const auto &a : {openvpn_proxy_args::args<std::string>("", 0, "127.0.0.1", 2080, true, false),
+                          openvpn_proxy_args::args<std::string>("127.0.0.1", 2080, "", 0, true, false),
+                          openvpn_proxy_args::args<std::string>("", 0, "", 0, true, false)}) {
+        for (const auto &arg : a)
+            VERIFY(arg != "--remap-usr1" && arg != "SIGHUP");
+    }
+}
+
+void testRestartGuardRefusals()
+{
+    using openvpn_proxy_args::checkRestartGuard;
+    const std::string none;
+    const std::string socks = "127.0.0.1";
+    // the UDP-over-SOCKS command needs a SOCKS proxy
+    VERIFY(checkRestartGuard(none, true, true) == Refusal::kRestartGuardWithoutSocks);
+    VERIFY(checkRestartGuard(none, true, false) == Refusal::kRestartGuardWithoutSocks);
+    VERIFY(checkRestartGuard(socks, true, true) == Refusal::kNone);
+    // an older client: UDP over SOCKS through the ordinary command, without the protection
+    VERIFY(checkRestartGuard(socks, false, true) == Refusal::kSocksUdpWithoutRestartGuard);
+    // everything else through the ordinary command is unchanged
+    VERIFY(checkRestartGuard(socks, false, false) == Refusal::kNone);
+    VERIFY(checkRestartGuard(none, false, true) == Refusal::kNone);
+    VERIFY(checkRestartGuard(none, false, false) == Refusal::kNone);
+    VERIFY(std::string(openvpn_proxy_args::toString(Refusal::kRestartGuardWithoutSocks)) != "unknown");
+    VERIFY(std::string(openvpn_proxy_args::toString(Refusal::kSocksUdpWithoutRestartGuard)) != "unknown");
 }
 
 void testWideStrings()
 {
     VERIFY(openvpn_proxy_args::check(std::wstring(), 0, std::wstring(L"127.0.0.1"), 2080, false, isIpW) == Refusal::kNone);
     VERIFY(openvpn_proxy_args::check(std::wstring(), 0, std::wstring(L"127.0.0.1"), 2080, true, isIpW) == Refusal::kDcoWithProxy);
-    const auto a = openvpn_proxy_args::args<std::wstring>(L"", 0, L"127.0.0.1", 2080, true);
+    const auto a = openvpn_proxy_args::args<std::wstring>(L"", 0, L"127.0.0.1", 2080, true, false);
     VERIFY((a == std::vector<std::wstring>{L"--socks-proxy", L"127.0.0.1", L"2080", L"stdin"}));
     VERIFY(openvpn_proxy_args::isLoopbackProxy(std::wstring(L"127.0.0.1")));
     VERIFY(!openvpn_proxy_args::isLoopbackProxy(std::wstring(L"192.168.1.1")));
@@ -130,6 +169,8 @@ int main()
     testDcoWithProxyIsRefused();
     testHttpArgs();
     testSocksArgsPassStdinOnlyWithUsername();
+    testRestartGuardArgs();
+    testRestartGuardRefusals();
     testWideStrings();
     testLoopbackProxy();
 

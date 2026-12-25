@@ -14,6 +14,7 @@ namespace OVPN
 
 bool writeOVPNFile(const std::string &dnsScript, const std::string &config, const std::string &httpProxy,
                    unsigned int httpPort, const std::string &socksProxy, unsigned int socksPort, bool socksAuth,
+                   bool isRestartGuarded,
                    const std::string &mgmtClientUser, std::vector<std::string> &extraArgs)
 {
     // open()'s mode is ignored on pre-existing files; unlink first to force the intended perms.
@@ -29,6 +30,13 @@ bool writeOVPNFile(const std::string &dnsScript, const std::string &config, cons
 
     std::string filtered;
     if (!OvpnDirectiveWhitelist::filterConfig(config, filtered)) {
+        return false;
+    }
+    // OpenVPN UDP over SOCKS only through its own command, with the restart protection.
+    const auto refusal = openvpn_proxy_args::checkRestartGuard(socksProxy, isRestartGuarded,
+                                                               OvpnDirectiveWhitelist::usesUdp(filtered));
+    if (refusal != openvpn_proxy_args::Refusal::kNone) {
+        spdlog::error("writeOVPNFile: refusing to start OpenVPN: {}", openvpn_proxy_args::toString(refusal));
         return false;
     }
     int fd = open(WS_POSIX_CONFIG_DIR "/config.ovpn", O_CREAT | O_WRONLY | O_TRUNC, S_IRUSR | S_IWUSR);
@@ -80,7 +88,8 @@ bool writeOVPNFile(const std::string &dnsScript, const std::string &config, cons
     }
 
     // SOCKS: "stdin" only with a username (see openvpn_proxy_args.h).
-    const std::vector<std::string> proxyArgs = openvpn_proxy_args::args(httpProxy, httpPort, socksProxy, socksPort, socksAuth);
+    const std::vector<std::string> proxyArgs = openvpn_proxy_args::args(httpProxy, httpPort, socksProxy, socksPort, socksAuth,
+                                                                        isRestartGuarded);
     extraArgs.insert(extraArgs.end(), proxyArgs.begin(), proxyArgs.end());
 
     // Behind a proxy, OpenVPN's "remote" for routing purposes is the proxy address; redirect-gateway

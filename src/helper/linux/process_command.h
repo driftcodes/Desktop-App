@@ -10,7 +10,7 @@ std::string getHelperVersion(const std::string &pars);
 std::string setSplitTunnelingSettings(const std::string &pars);
 std::string sendConnectStatus(const std::string &pars);
 std::string changeMtu(const std::string &pars);
-std::string executeOpenVPN(const std::string &pars, uid_t clientUid);
+std::string executeOpenVPN(const std::string &pars, uid_t clientUid, bool isRestartGuarded);
 std::string executeTaskKill(const std::string &pars);
 std::string startWireGuard(const std::string &pars);
 std::string stopWireGuard(const std::string &pars);

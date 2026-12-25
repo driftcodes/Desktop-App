@@ -114,7 +114,13 @@ enum class HelperCommand {
     restoreClientState,
 
     // Windows: the local proxy's exemption from the split tunnel UDP redirect (udp_redirect_exemption.h)
-    setUdpRedirectExemption
+    setUdpRedirectExemption,
+
+    // All platforms: executeOpenVPN (same parameters and reply) for OpenVPN UDP through a SOCKS proxy, with
+    // the restart protection that needs (openvpn_proxy_args.h). A command of its own rather than a flag at
+    // the end of executeOpenVPN's parameters: an older helper would ignore the flag and launch without the
+    // protection, whereas it does not know this command and launches nothing.
+    executeOpenVPNSocksUdp
 };
 
 

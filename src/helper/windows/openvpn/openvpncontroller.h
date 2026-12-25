@@ -32,9 +32,10 @@ public:
     // On failure, outDetail carries the daemon's fatal text when OpenVPN exited before binding its
     // management port. It is empty for every other failure.
     // socksAuth: pass "stdin" with the SOCKS proxy (a username is set; the engine answers the prompt).
+    // isRestartGuarded: OpenVPN UDP over SOCKS, launched with its restart protection (openvpn_proxy_args.h).
     ExecuteCmdResult runOpenvpn(std::wstring &config, const std::wstring &httpProxy, unsigned int httpPort,
-                                const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, HANDLE clientPipe,
-                                unsigned int &outPort, std::string &outDetail);
+                                const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth,
+                                bool isRestartGuarded, HANDLE clientPipe, unsigned int &outPort, std::string &outDetail);
 
 private:
     explicit OpenVPNController();
@@ -53,8 +54,8 @@ private:
     void releaseHandleIfEnded();
 
     bool writeOVPNFile(std::wstring &config, const std::wstring &httpProxy, unsigned int httpPort,
-                       const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, HANDLE userToken,
-                       std::wstring &filename, std::wstring &extraArgs);
+                       const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth, bool isRestartGuarded,
+                       HANDLE userToken, std::wstring &filename, std::wstring &extraArgs);
 
     // Polls the TCP table for the loopback management socket OpenVPN (pid) is listening on.
     // outDetail receives the daemon's fatal text when the process exits before binding.
