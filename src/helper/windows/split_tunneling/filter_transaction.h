@@ -62,6 +62,8 @@ inline bool beginEndingLeftover(Begin begin, Abort abort)
 //   bool build(Installed &);                             from its request and list; fills in the rest
 //   bool replaceList(Installed &, const List &);         deletes listIds, adds the new ones
 //   bool isInstalled(const Installed &), isAllRemoved(); read back from Windows (not the exemption)
+//   bool mayKeep(const Request &previous, const Request &next);  whether the previous filters may stay
+//                                                        when the next ones could not replace them
 //   bool mayExempt(const Request &, const Exemption &);  only excluded programs, only in Exclusive mode
 //   bool addExemption(const Installed &, const Exemption &, Ids &);  false: some may have been added
 //   bool deleteFilters(const Ids &);                     false: one could not be deleted
@@ -80,11 +82,17 @@ public:
 
     // Puts the request in place, replacing what is there in the same transaction: a separate removal
     // would commit a moment with no redirect, and a socket an excluded app opens then keeps the tunnel
-    // source for its lifetime (#2048). false: not in place. Everything is removed then, if possible.
-    // The exemption alone missing does not count: see exemptionState().
+    // source for its lifetime (#2048). false: not in place. If nothing was changed, the filters of the
+    // request before stay, unless they are stale (Backend::mayKeep); otherwise everything is removed, if
+    // possible. The next call tries again, with the same request too. The exemption alone missing does
+    // not count: see exemptionState().
     bool enable(const Request &request)
     {
+        const bool wasWanted = wanted_.has_value();
         wanted_ = request;
+        // A removal that failed before was of filters nobody wanted. What is there from here on is
+        // wanted, or replaced, or removed below.
+        isRemovalPending_ = false;
         if (isInPlace(request)) {
             // An exemption that failed before is tried again.
             syncExemption();
@@ -93,15 +101,17 @@ public:
             }
         }
         if (installOrReconcile(request)) {
-            isRemovalPending_ = false;
             return true;
         }
         if (knowledge_ == Knowledge::kNothing) {
             wanted_.reset();
+        } else if (knowledge_ == Knowledge::kInstalled && wasWanted && backend_.mayKeep(installed_.request, request)) {
+            // An exemption no longer wanted does not stay with them.
+            syncExemption();
         } else {
             disable();
         }
-        return false;
+        return isInPlace(request);
     }
 
     // Always runs, whatever is recorded. false: not confirmed gone; see retryPendingRemoval().
@@ -116,10 +126,16 @@ public:
         return !isRemovalPending_;
     }
 
+    // Called periodically: removes what should be gone, and settles an outcome that is not known by
+    // building what is wanted again. Never removes filters that are wanted.
     void retryPendingRemoval()
     {
-        if (isRemovalPending_) {
-            disable();
+        if (!wanted_) {
+            if (isRemovalPending_) {
+                disable();
+            }
+        } else if (knowledge_ == Knowledge::kUnknown || !isExemptionKnown_) {
+            syncExemption();
         }
     }
 
@@ -154,7 +170,8 @@ public:
         return installOrReconcile(request);
     }
 
-    // The programs to exempt while the redirect is installed; empty: none.
+    // The programs to exempt while the redirect is installed; empty: none. Kept until the next call or
+    // forgetExemption(), whatever the answer: a redirect installed later is built with it.
     ExemptionState setExemption(const Exemption &exemption)
     {
         wantedExemption_ = exemption;
@@ -203,7 +220,8 @@ private:
     }
 
     // In a build: a failure of the exemption alone keeps the rest, without it, but never one address
-    // family of it. false: that is not possible either; the whole build is rolled back.
+    // family of it. false: that is not possible either; the whole build is rolled back, and made again
+    // without the exemption (installOrReconcile).
     bool addExemptionToBuild(Installed &next)
     {
         const Exemption exemption = exemptionFor(next.request);
@@ -211,9 +229,9 @@ private:
             return true;
         }
         if (!backend_.addExemption(next, exemption, next.exemptionIds)) {
-            const bool isRemoved = backend_.deleteFilters(next.exemptionIds);
+            isExemptionBlocking_ = !backend_.deleteFilters(next.exemptionIds);
             next.exemptionIds.clear();
-            return isRemoved;
+            return !isExemptionBlocking_;
         }
         next.exemption = exemption;
         return true;
@@ -233,7 +251,7 @@ private:
         }
         if (knowledge_ == Knowledge::kUnknown || !isExemptionKnown_) {
             const Request request = *wanted_;
-            install(request);
+            installOrReconcile(request);
             return;
         }
         const Exemption exemption = exemptionFor(installed_.request);
@@ -259,17 +277,15 @@ private:
         }
     }
 
-    // An unknown outcome is settled at once by one more build, which removes whatever is there first.
+    // One more build if the first is not done. After an unknown outcome it removes whatever is there
+    // first; after one that changed nothing it is a plain second try.
     bool installOrReconcile(const Request &request)
     {
-        Result result = install(request);
-        if (result == Result::kUnknown) {
-            result = install(request);
-        }
-        return result == Result::kDone;
+        isExemptionBlocking_ = false;
+        return install(request, true) == Result::kDone || install(request, !isExemptionBlocking_) == Result::kDone;
     }
 
-    Result install(const Request &request)
+    Result install(const Request &request, bool isWithExemption)
     {
         Installed next;
         next.request = request;
@@ -277,7 +293,7 @@ private:
         const Result result = run([this]() { return backend_.begin(); },
                                   [&]() {
                                       return (knowledge_ == Knowledge::kNothing || backend_.removeAll()) && backend_.build(next) &&
-                                             addExemptionToBuild(next);
+                                             (!isWithExemption || addExemptionToBuild(next));
                                   },
                                   [this]() { return backend_.commit(); }, [this]() { return backend_.abort(); },
                                   [&]() { return backend_.isInstalled(next); });
@@ -310,6 +326,8 @@ private:
     Installed installed_;
     // false: the filters of installed_.exemption alone are in doubt.
     bool isExemptionKnown_ = true;
+    // The last build was rolled back because of the exemption alone.
+    bool isExemptionBlocking_ = false;
     std::optional<Request> wanted_;
     List list_;
     Exemption wantedExemption_;

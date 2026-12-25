@@ -366,6 +366,26 @@ inline bool mayExemptFromUdpRedirect(bool isExclusive, const std::vector<AppId> 
     return true;
 }
 
+// Whether the split tunnel filters in place may stay when the ones that should replace them could not be
+// installed. Removing them would send the programs they cover the wrong way at once (Exclusive: into the
+// tunnel; Inclusive: outside it), so they stay unless they are stale:
+// - the mode changed: they would do the opposite of what is wanted;
+// - the redirect target changed (Exclusive: the physical adapter's addresses; Inclusive: the tunnel's
+//   addresses or interface): they would bind programs to an address that may be gone;
+// - Exclusive, a program is no longer excluded: it would keep bypassing the VPN.
+// A program added since is not covered yet, and the request still counts as failed.
+template <typename AppId>
+inline bool mayKeepSplitTunnelFilters(bool wasExclusive, bool isExclusive, bool isSameTarget,
+                                      const std::vector<AppId> &previousApps, const std::vector<AppId> &apps)
+{
+    if (wasExclusive != isExclusive || !isSameTarget) {
+        return false;
+    }
+    return !isExclusive || std::all_of(previousApps.begin(), previousApps.end(), [&apps](const AppId &app) {
+        return std::find(apps.begin(), apps.end(), app) != apps.end();
+    });
+}
+
 // Removing a sublayer with all its filters (Utils::deleteSublayerAndAllFilters), inside the caller's
 // transaction: only if every filter was listed and deleted (or already gone) and then the sublayer
 // itself. WFP commits whatever operations did succeed, so a caller that commits after a partial

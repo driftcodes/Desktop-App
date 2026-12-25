@@ -15,6 +15,8 @@
 #include "../common/protection_report_io.h"
 #include "split_tunneling/filter_transaction.h"
 #include "split_tunneling/hostnames_manager/route_set.h"
+// The engine's side of the exemption, for the tests of both together.
+#include "../../../client/engine/engine/proxy/proxyudpexemption.h"
 
 namespace
 {
@@ -1168,7 +1170,7 @@ void testFailedBootSettingWriteIsRetried()
 }
 
 // Ipv6Firewall's block and lift, with Windows reduced to what it holds (driven as Ipv6Firewall does:
-// a request, then the step its sync asks for; retryPending() repeats the step).
+// a request, then the step its sync asks for; retryPendingRemoval() repeats the step).
 struct FakeIpv6Firewall {
     scoped_permits::Ipv6BlockSync sync;
     bool isBlockInWindows = false;    // the persistent sublayer and its blocks
@@ -2204,6 +2206,12 @@ public:
     {
         return !isFailing("read back") && areThere(installed.filterIds) && areThere(installed.listIds);
     }
+    // The address stands for the redirect target.
+    bool mayKeep(const Request &previous, const Request &next) const
+    {
+        return scoped_permits::mayKeepSplitTunnelFilters(previous.isExclusive, next.isExclusive, previous.address == next.address,
+                                                         previous.excludedApps, next.excludedApps);
+    }
     bool mayExempt(const Request &request, const Exemption &apps) const
     {
         return scoped_permits::mayExemptFromUdpRedirect(request.isExclusive, request.excludedApps, apps);
@@ -2385,40 +2393,41 @@ void testSplitFiltersAreReplacedInOneTransaction()
     VERIFY(store.looseChanges == 0);
 }
 
-// Every step of a first or replacing enable() that can fail: never half in place, never reported in
-// place, and the same request succeeds as soon as Windows lets it.
+// The steps of a first or replacing enable() that can fail before the commit.
+const Names kBuildSteps = {"begin", "remove", "add context", "add callout", "add sublayer", "add tcp", "add bind", "add list"};
+
+// Never half in place, never reported in place, and the same request succeeds as soon as Windows lets it.
 void testFailedEnableIsRetriedAndNeverHalfInstalled()
 {
-    const std::vector<std::string> steps = {"begin", "remove", "add context", "add callout", "add sublayer",
-                                            "add tcp", "add bind", "add list"};
     for (const bool isReplacing : {false, true}) {
         for (const bool isRollbackFailing : {false, true}) {
-            for (const auto &step : steps) {
-                FakeFilterStore store;
-                FakeKeeper keeper(store);
-                keeper.setList({"a"});
-                if (isReplacing) {
-                    VERIFY(keeper.enable(fakeRequest(1)));
+            for (const auto &step : kBuildSteps) {
+                for (const int failures : {1, 2}) {
+                    FakeFilterStore store;
+                    FakeKeeper keeper(store);
+                    keeper.setList({"a"});
+                    if (isReplacing) {
+                        VERIFY(keeper.enable(fakeRequest(1)));
+                    }
+                    store.fail(step, failures);
+                    store.fail("abort", isRollbackFailing ? 1 : 0);
+                    // Once: made up for by a second build. Twice: not in place, and the previous filters
+                    // (for another address: stale) are gone.
+                    const bool isDone = keeper.enable(fakeRequest(2));
+                    if (!check(isDone == (failures == 1), step.c_str(), __LINE__)) {
+                        continue;
+                    }
+                    VERIFY(isDone ? store.filterNames() == kSplitTwo : store.now == FakeFilterStore::Contents());
+                    VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo);
+                    VERIFY(store.looseChanges == 0);
                 }
-                store.fail(step, 1);
-                store.fail("abort", isRollbackFailing ? 1 : 0);
-                const bool isDone = keeper.enable(fakeRequest(2));
-                // With the rollback failed too the outcome is unknown, and settled by one more build.
-                const bool isSettled = isRollbackFailing && step != "begin";
-                if (!check(isDone == isSettled, step.c_str(), __LINE__)) {
-                    continue;
-                }
-                VERIFY(store.now == FakeFilterStore::Contents() || store.filterNames() == kSplitTwo);
-                VERIFY(store.filterNames().empty() != isDone);
-                VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo);
-                VERIFY(store.looseChanges == 0);
             }
         }
     }
 }
 
-// The step keeps failing: the previous filters go too (as before this change), with one exception.
-void testFailedReplacementRemovesThePreviousFilters()
+// The step keeps failing and the previous filters are stale (another redirect address): they go too.
+void testStaleFiltersAreRemovedWhenNotReplaced()
 {
     FakeFilterStore store;
     FakeKeeper keeper(store);
@@ -2435,10 +2444,123 @@ void testFailedReplacementRemovesThePreviousFilters()
     VERIFY(keeper.enable(fakeRequest(1)));
     // No transaction can begin: nothing can be removed either. What is there is still known, and is
     // not mistaken for the request that failed.
-    store.fail("begin", 2);
+    store.fail("begin", 3);
     VERIFY(!keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitOne);
     VERIFY(keeper.installed() != nullptr && keeper.installed()->request.address == 1);
     VERIFY(keeper.enable(fakeRequest(2)) && store.filterNames() == kSplitTwo);
+    // Nobody asks again: the periodic retry removes them.
+    store.fail("begin", 3);
+    VERIFY(!keeper.enable(fakeRequest(1)) && store.filterNames() == kSplitTwo);
+    keeper.retryPendingRemoval();
+    VERIFY(store.now == FakeFilterStore::Contents());
+}
+
+// Review of d6be7580, P2: a replacement that could not begin, or was rolled back, leaves the previous
+// filters in place if they are still valid; the new request counts as failed until it is in place.
+void testFailedReplacementKeepsValidPreviousFilters()
+{
+    for (const auto &step : kBuildSteps) {
+        FakeFilterStore store;
+        FakeKeeper keeper(store);
+        keeper.setList({"a"});
+        VERIFY(keeper.enable(fakeRequest(1)) && keeper.setExemption({"throne"}) == udp_redirect_exemption::State::kApplied);
+        const auto before = store.now;
+        FakeFilterStore::Request wider = fakeRequest(1);
+        wider.excludedApps.push_back("added");
+        store.fail(step, 4);
+        for (int i = 0; i < 2; ++i) {
+            if (!check(!keeper.enable(wider), step.c_str(), __LINE__)) {
+                break;
+            }
+            VERIFY(store.now == before && !keeper.isUnknown());
+            VERIFY(keeper.installed() != nullptr && !(keeper.installed()->request == wider));
+            // What is reported is about the filters in place.
+            VERIFY(keeper.exemptionState() == udp_redirect_exemption::State::kApplied);
+            // They are wanted: the periodic retry leaves them alone.
+            keeper.retryPendingRemoval();
+            VERIFY(store.now == before);
+        }
+        // The same request is really tried again, and replaces them.
+        VERIFY(keeper.enable(wider) && keeper.installed()->request == wider && !(store.now == before));
+        VERIFY(keeper.exemptionState() == udp_redirect_exemption::State::kApplied && store.looseChanges == 0);
+    }
+    // Back to the previous request after such a failure: in place already.
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(fakeRequest(1)));
+    FakeFilterStore::Request wider = fakeRequest(1);
+    wider.excludedApps.push_back("added");
+    store.fail("begin", 2);
+    VERIFY(!keeper.enable(wider));
+    const int transactions = store.transactions;
+    VERIFY(keeper.enable(fakeRequest(1)) && store.transactions == transactions);
+    // Its list can still be changed.
+    store.fail("begin", 2);
+    VERIFY(!keeper.enable(wider));
+    VERIFY(keeper.setList({"b"}) && store.filterNames() == Names({"bind 1", "list b", "tcp 1"}));
+    VERIFY(keeper.disable() && store.now == FakeFilterStore::Contents());
+}
+
+void testWhichPreviousFiltersAreStale()
+{
+    using Apps = std::vector<std::string>;
+    using scoped_permits::mayKeepSplitTunnelFilters;
+    const Apps one = {"throne"};
+    const Apps two = {"throne", "other"};
+    // Exclusive: a program added, or the same ones in another order; never one withdrawn.
+    VERIFY(mayKeepSplitTunnelFilters(true, true, true, one, one) && mayKeepSplitTunnelFilters(true, true, true, one, two));
+    VERIFY(mayKeepSplitTunnelFilters(true, true, true, two, Apps({"other", "throne"})));
+    VERIFY(!mayKeepSplitTunnelFilters(true, true, true, two, one) && !mayKeepSplitTunnelFilters(true, true, true, one, Apps()));
+    // Inclusive: one withdrawn stays inside the tunnel until the next try, the others are not let out.
+    VERIFY(mayKeepSplitTunnelFilters(false, false, true, two, one) && mayKeepSplitTunnelFilters(false, false, true, one, two));
+    // Another adapter, another mode.
+    VERIFY(!mayKeepSplitTunnelFilters(true, true, false, one, one) && !mayKeepSplitTunnelFilters(false, false, false, one, one));
+    VERIFY(!mayKeepSplitTunnelFilters(true, false, true, one, one) && !mayKeepSplitTunnelFilters(false, true, true, one, one));
+
+    // In the keeper: rolled back, but not kept.
+    FakeFilterStore::Request withdrawn = fakeRequest(1);
+    withdrawn.excludedApps = {"throne"};
+    FakeFilterStore::Request inclusive = fakeRequest(1);
+    inclusive.isExclusive = false;
+    for (const auto &next : {fakeRequest(2), withdrawn, inclusive}) {
+        for (const char *step : {"begin", "add bind"}) {
+            FakeFilterStore store;
+            FakeKeeper keeper(store);
+            VERIFY(keeper.enable(fakeRequest(1)));
+            store.fail(step, 2);
+            VERIFY(!keeper.enable(next));
+            check(store.now == FakeFilterStore::Contents(), step, __LINE__);
+            VERIFY(keeper.enable(next) && keeper.installed()->request == next);
+        }
+    }
+}
+
+// Not known what is in place: never kept as the previous filters, and settled by a rebuild.
+void testUnknownReplacementIsNotKept()
+{
+    FakeFilterStore::Request wider = fakeRequest(1);
+    wider.excludedApps.push_back("added");
+    for (const auto kind : {FakeFilterStore::CommitFailure::kDropped, FakeFilterStore::CommitFailure::kLanded}) {
+        FakeFilterStore store;
+        store.commitFailure = kind;
+        FakeKeeper keeper(store);
+        VERIFY(keeper.enable(fakeRequest(1)));
+        // The commit is not confirmed, and the second build cannot begin: removed.
+        store.fail("commit", 1);
+        store.fail("begin", 1, 1);
+        VERIFY(!keeper.enable(wider) && store.now == FakeFilterStore::Contents() && !keeper.isUnknown());
+        VERIFY(keeper.enable(wider));
+        // A change of the list that stays unknown is settled by the periodic retry, with what is wanted.
+        store.fail("commit", 3);
+        VERIFY(!keeper.setList({"b"}) && keeper.isUnknown());
+        keeper.retryPendingRemoval();
+        VERIFY(!keeper.isUnknown() && keeper.installed()->request == wider);
+        VERIFY(store.filterNames() == Names({"bind 1", "list b", "tcp 1"}));
+        const int transactions = store.transactions;
+        keeper.retryPendingRemoval();
+        VERIFY(store.transactions == transactions && store.looseChanges == 0);
+        VERIFY(keeper.setList({}));
+    }
 }
 
 void testUnconfirmedCommitIsReconciled()
@@ -2515,6 +2637,50 @@ void testFailedDisableIsRemovedFirstByTheNextEnable()
         VERIFY(!keeper.disable() && keeper.isUnknown());
         VERIFY(keeper.enable(fakeRequest(1)) && store.filterNames() == kSplitOne);
     }
+}
+
+// Review of d6be7580, P1: a removal that failed is over once the filters are wanted again, also when the
+// request is the identical one and nothing has to be changed for it.
+void testFailedDisableDoesNotRemoveFiltersWantedAgain()
+{
+    for (const char *step : {"begin", "remove", "commit", "read back"}) {
+        for (const auto kind : {FakeFilterStore::CommitFailure::kDropped, FakeFilterStore::CommitFailure::kLanded}) {
+            FakeFilterStore store;
+            store.commitFailure = kind;
+            FakeKeeper keeper(store);
+            keeper.setList({"a"});
+            VERIFY(keeper.enable(fakeRequest(1)) && keeper.setExemption({"throne"}) == udp_redirect_exemption::State::kApplied);
+            store.fail(step, 2);
+            check(!keeper.disable(), step, __LINE__);
+            store.fail(step, 0);
+            VERIFY(keeper.enable(fakeRequest(1)));
+            const auto wanted = store.now;
+            VERIFY(wanted.filters.size() == 5);
+            for (int i = 0; i < 3; ++i) {
+                keeper.retryPendingRemoval();
+            }
+            check(store.now == wanted, step, __LINE__);
+            VERIFY(keeper.enable(fakeRequest(1)) && store.now == wanted);
+            // A later removal is not lost.
+            store.fail(step, 2);
+            VERIFY(!keeper.disable());
+            store.fail(step, 0);
+            keeper.retryPendingRemoval();
+            VERIFY(store.now == FakeFilterStore::Contents());
+        }
+    }
+    // Not wanted when the next request fails: the removal goes on, whatever could be kept otherwise.
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(fakeRequest(1)));
+    store.fail("begin", 1);
+    VERIFY(!keeper.disable());
+    FakeFilterStore::Request wider = fakeRequest(1);
+    wider.excludedApps.push_back("added");
+    store.fail("begin", 3);
+    VERIFY(!keeper.enable(wider) && !store.filterNames().empty());
+    keeper.retryPendingRemoval();
+    VERIFY(store.now == FakeFilterStore::Contents());
 }
 
 // The per-destination IPv6 list: a change that failed leaves the old filters, and the same list is
@@ -2702,13 +2868,129 @@ void testFailedExemptionKeepsTheExclusions()
         VERIFY(store.now.filters.count(before.begin()->first) == 1);
         VERIFY(keeper.exemptionState() == ExemptionState::kApplied);
     }
-    // The half already added cannot be taken back: all of it is rolled back, and then removed.
+    // The half already added cannot be taken back: all of it is rolled back, and built without it.
     FakeFilterStore store;
     FakeKeeper keeper(store);
     VERIFY(keeper.enable(exclusiveRequest(2)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
     store.fail("add exempt6", 1);
     store.fail("delete exemption", 1);
-    VERIFY(!keeper.enable(exclusiveRequest(1)) && store.now == FakeFilterStore::Contents());
+    VERIFY(keeper.enable(exclusiveRequest(1)) && store.filterNames() == kNotExempted);
+    VERIFY(keeper.exemptionState() == ExemptionState::kFailed && store.looseChanges == 0);
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied && store.filterNames() == kExempted);
+    // A failure of something else does not cost it: the second build has it too, also after the above.
+    store.fail("add bind", 1);
+    VERIFY(keeper.enable(exclusiveRequest(2)) && keeper.exemptionState() == ExemptionState::kApplied);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && keeper.exemptionState() == ExemptionState::kApplied);
+    // Again and again: the exclusions do not depend on it.
+    store.fail("add exempt6", 100);
+    store.fail("delete exemption", 100);
+    VERIFY(keeper.enable(exclusiveRequest(2)) && store.filterNames() == Names({"bind 2", "tcp 2"}));
+}
+
+void testExemptionNoLongerWantedDoesNotStayWithKeptFilters()
+{
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    VERIFY(keeper.enable(exclusiveRequest(1)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    keeper.forgetExemption();
+    FakeFilterStore::Request wider = exclusiveRequest(1);
+    wider.excludedApps.push_back("added");
+    store.fail("add bind", 2);
+    VERIFY(!keeper.enable(wider) && store.filterNames() == kNotExempted);
+    VERIFY(keeper.exemptionState() == ExemptionState::kCleared);
+}
+
+// Review of d6be7580, P3: the engine's side (proxyudpexemption.h) and the helper's together. Every way out
+// of OpenVPN UDP leaves no exemption, in place or asked for, whatever the helper answered before.
+void testNoExemptionAfterLeavingUdp()
+{
+    using EngineRule = proxy_owner::UdpExemption;
+    enum class Start { kNoRedirect, kNotExcluded, kInPlace, kFailed, kUnknown };
+    enum class Leaving { kTcpAttempt, kSessionEnd, kNoLongerServing };
+    for (const auto start : {Start::kNoRedirect, Start::kNotExcluded, Start::kInPlace, Start::kFailed, Start::kUnknown}) {
+        for (const auto leaving : {Leaving::kTcpAttempt, Leaving::kSessionEnd, Leaving::kNoLongerServing}) {
+            for (const int stage : {0, 1, 2}) {  // before connected, connected, reconnecting
+                FakeFilterStore store;
+                FakeKeeper keeper(store);
+                FakeFilterStore::Request request = exclusiveRequest(1);
+                EngineRule::Apps serving = {L"throne"};
+                EngineRule engine(
+                    [&](const EngineRule::Apps &apps) {
+                        return keeper.setExemption(apps.empty() ? FakeFilterStore::Exemption() : kThrone);
+                    },
+                    [&]() { return serving; });
+                VERIFY(keeper.disable());
+                ExemptionState expected = ExemptionState::kApplied;
+                switch (start) {
+                case Start::kNoRedirect:
+                    expected = ExemptionState::kNotActive;
+                    break;
+                case Start::kNotExcluded:
+                    request.excludedApps = {"other"};
+                    VERIFY(keeper.enable(request));
+                    request.excludedApps = {"other", "throne"};
+                    expected = ExemptionState::kNotExcluded;
+                    break;
+                case Start::kInPlace:
+                    VERIFY(keeper.enable(request));
+                    break;
+                case Start::kFailed:
+                    VERIFY(keeper.enable(request));
+                    store.fail("add exempt4", 2);
+                    expected = ExemptionState::kFailed;
+                    break;
+                case Start::kUnknown:
+                    VERIFY(keeper.enable(request));
+                    store.fail("commit", 3);
+                    expected = ExemptionState::kUnknown;
+                    break;
+                }
+                engine.onAttempt(true);
+                VERIFY(engine.state() == expected);
+                if (stage >= 1) {
+                    VERIFY(keeper.enable(request));
+                    engine.onConnected(keeper.exemptionState());
+                    VERIFY(engine.state() == ExemptionState::kApplied);
+                }
+                if (stage == 2) {
+                    engine.onTunnelLost();
+                }
+                switch (leaving) {
+                case Leaving::kTcpAttempt:
+                    engine.onAttempt(false);
+                    break;
+                case Leaving::kSessionEnd:
+                    engine.onSessionEnded();
+                    break;
+                case Leaving::kNoLongerServing:
+                    serving.clear();
+                    engine.onSplitTunnelChanged();
+                    break;
+                }
+                VERIFY(engine.state() == ExemptionState::kCleared);
+                // The TCP session's own status and settings, and a rebuild for another adapter.
+                for (const int address : {1, 2}) {
+                    request.address = address;
+                    VERIFY(keeper.enable(request));
+                    engine.onConnected(keeper.exemptionState());
+                    VERIFY(keeper.exemptionState() == ExemptionState::kCleared && store.filterNames().size() == 2);
+                }
+            }
+        }
+    }
+    // The clear itself fails: tried again at the next event, here the TCP session's connected status.
+    FakeFilterStore store;
+    FakeKeeper keeper(store);
+    EngineRule engine(
+        [&](const EngineRule::Apps &apps) { return keeper.setExemption(apps.empty() ? FakeFilterStore::Exemption() : kThrone); },
+        []() { return EngineRule::Apps{L"throne"}; });
+    VERIFY(keeper.enable(exclusiveRequest(1)));
+    engine.onAttempt(true);
+    store.fail("begin", 2);
+    engine.onAttempt(false);
+    VERIFY(engine.state() == ExemptionState::kFailed && store.filterNames() == kExempted);
+    engine.onConnected(keeper.exemptionState());
+    VERIFY(engine.state() == ExemptionState::kCleared && store.filterNames() == kNotExempted);
 }
 
 void testFailedExemptionChangeIsRetried()
@@ -2798,6 +3080,15 @@ void testExemptionIsReadBack()
     VERIFY(!keeper.enable(exclusiveRequest(1)) && keeper.isUnknown());
     store.fail("commit", 0);
     VERIFY(keeper.enable(exclusiveRequest(1)) && keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    // Settled in one call although the first build fails, and by the periodic retry if nobody asks.
+    store.fail("read back exemption", 1);
+    VERIFY(keeper.exemptionState() == ExemptionState::kUnknown);
+    store.fail("add bind", 1);
+    VERIFY(keeper.setExemption(kThrone) == ExemptionState::kApplied);
+    store.fail("read back exemption", 1);
+    VERIFY(keeper.exemptionState() == ExemptionState::kUnknown);
+    keeper.retryPendingRemoval();
+    VERIFY(keeper.exemptionState() == ExemptionState::kApplied && store.filterNames() == kExempted);
     // Taken out by someone else later on: noticed when asked, and built again.
     for (auto it = store.now.filters.begin(); it != store.now.filters.end(); ++it) {
         if (it->second == "exempt4 throne") {
@@ -4458,7 +4749,13 @@ int main()
     testLeftoverTransactionIsEndedFirst();
     testSplitFiltersAreReplacedInOneTransaction();
     testFailedEnableIsRetriedAndNeverHalfInstalled();
-    testFailedReplacementRemovesThePreviousFilters();
+    testStaleFiltersAreRemovedWhenNotReplaced();
+    testFailedReplacementKeepsValidPreviousFilters();
+    testWhichPreviousFiltersAreStale();
+    testUnknownReplacementIsNotKept();
+    testFailedDisableDoesNotRemoveFiltersWantedAgain();
+    testExemptionNoLongerWantedDoesNotStayWithKeptFilters();
+    testNoExemptionAfterLeavingUdp();
     testUnconfirmedCommitIsReconciled();
     testFailedDisableIsRemovedFirstByTheNextEnable();
     testFailedListChangeIsRetried();

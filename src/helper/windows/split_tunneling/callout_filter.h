@@ -10,8 +10,10 @@ class CalloutFilter
 public:
     explicit CalloutFilter(FwpmWrapper &fwmpWrapper);
 
-    // Every change is one transaction and is read back (filter_transaction.h). false: not in place, and
-    // what was there is removed if possible; the next call with the same parameters tries again.
+    // Every change is one transaction and is read back (filter_transaction.h). false: not in place. The
+    // filters of the call before stay if they are known to be unchanged and are not stale
+    // (scoped_permits::mayKeepSplitTunnelFilters), otherwise everything is removed if possible. The next
+    // call with the same parameters tries again.
     bool enable(UINT32 localIp, UINT32 vpnIp,
                 const types::IpAddress &localIpV6, const types::IpAddress &vpnIpV6,
                 const AppsIds &appsIds, const AppsIds &ctrldAppId,
@@ -103,6 +105,7 @@ private:
         bool replaceList(Installed &next, const List &list);
         bool isInstalled(const Installed &installed);
         bool isAllRemoved();
+        bool mayKeep(const Request &previous, const Request &next) const;
         bool mayExempt(const Request &request, const Exemption &exemption) const;
         bool addExemption(const Installed &installed, const Exemption &exemption, std::vector<UINT64> &ids);
         bool deleteFilters(const std::vector<UINT64> &ids);

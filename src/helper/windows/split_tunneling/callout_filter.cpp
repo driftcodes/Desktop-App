@@ -175,8 +175,9 @@ bool CalloutFilter::enable(UINT32 localIp, UINT32 vpnIp,
     Backend::Lock lock(backend_);
     const bool isInPlace = keeper_.enable(request);
     if (!isInPlace) {
-        spdlog::error("CalloutFilter::enable(), the split tunnel filters are not in place; what Windows has is {}",
-                      keeper_.isUnknown() ? "not known" : "known");
+        spdlog::error("CalloutFilter::enable(), the split tunnel filters are not in place; {}",
+                      keeper_.isUnknown() ? "what Windows has is not known"
+                                          : keeper_.installed() ? "the previous ones stay" : "none are");
     }
     return isInPlace;
 }
@@ -337,16 +338,29 @@ bool CalloutFilter::Backend::isAllRemoved()
     return Utils::isSublayerGone(engineHandle_, SUBLAYER_CALLOUT_GUID, isGone) && isGone;
 }
 
+static std::vector<std::string> toList(const AppsIds &apps)
+{
+    std::vector<std::string> ids;
+    for (size_t i = 0; i < apps.count(); ++i) {
+        const FWP_BYTE_BLOB *id = apps.getAppId(i);
+        ids.emplace_back(reinterpret_cast<const char *>(id->data), id->size);
+    }
+    return ids;
+}
+
+bool CalloutFilter::Backend::mayKeep(const Request &previous, const Request &next) const
+{
+    // What the driver rewrites the source address to; see build(). In exclusive mode the tunnel only
+    // decides where the blocks are: the redirect stays right when it connects or changes.
+    const bool isSameTarget = next.isExclude ? previous.localIp == next.localIp && previous.localIpV6 == next.localIpV6
+                                             : previous.vpnIp == next.vpnIp && previous.vpnIpV6 == next.vpnIpV6 &&
+                                                   previous.vpnIfIndex == next.vpnIfIndex;
+    return scoped_permits::mayKeepSplitTunnelFilters(previous.isExclude, next.isExclude, isSameTarget, toList(previous.appsIds),
+                                                     toList(next.appsIds));
+}
+
 bool CalloutFilter::Backend::mayExempt(const Request &request, const Exemption &exemption) const
 {
-    const auto toList = [](const AppsIds &apps) {
-        std::vector<std::string> ids;
-        for (size_t i = 0; i < apps.count(); ++i) {
-            const FWP_BYTE_BLOB *id = apps.getAppId(i);
-            ids.emplace_back(reinterpret_cast<const char *>(id->data), id->size);
-        }
-        return ids;
-    };
     return scoped_permits::mayExemptFromUdpRedirect(request.isExclude, toList(request.appsIds), toList(exemption.appsIds));
 }
 
