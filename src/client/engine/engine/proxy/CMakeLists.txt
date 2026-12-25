@@ -1,6 +1,7 @@
 target_sources(engine PRIVATE
     proxycarriage.h
     proxyowner.h
+    proxyudpexemption.h
     proxyservercontroller.cpp
     proxyservercontroller.h
     socks5handshake.h

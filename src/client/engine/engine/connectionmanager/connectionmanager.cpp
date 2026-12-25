@@ -893,9 +893,7 @@ void ConnectionManager::onHostnamesResolved()
     }
 
     qCInfo(LOG_CONNECTION) << "Connecting to IP:" << currentConnectionDescr_.ip << " protocol:" << currentConnectionDescr_.protocol.toLongString() << " port:" << currentConnectionDescr_.port;
-    if (isSocksUdpAttempt()) {
-        emit socksUdpAttemptStarting();
-    }
+    emit attemptStarting(isSocksUdpAttempt());
     if (!lastRequest_.openVpn.amneziawgPreset.isEmpty()) {
         qCInfo(LOG_CONNECTION) << "Using protocol tweaks, preset:" << lastRequest_.openVpn.amneziawgPreset;
     }

@@ -56,7 +56,6 @@
     #include "engine/adaptermetricscontroller_win.h"
     #include "engine/dnsinfo_win.h"
     #include <QHostAddress>
-    #include "proxy/proxyowner_win.h"
     #include "utils/bfe_service_win.h"
     #include "utils/executable_signature/executable_signature.h"
     #include "utils/network_utils/network_utils_win.h"
@@ -771,6 +770,14 @@ void Engine::initPart2()
     testVPNTunnel_ = new TestVPNTunnel(this);
     connect(testVPNTunnel_, &TestVPNTunnel::testsFinished, connectionManager_, &ConnectionManager::onTunnelTestResult);
 #ifdef Q_OS_WIN
+    udpExemption_ = std::make_unique<proxy_owner::UdpExemption>(
+        [this](const proxy_owner::UdpExemption::Apps &apps) {
+            const auto state = helper_->setUdpRedirectExemption(apps);
+            qCInfo(LOG_CONNECTION) << "UDP redirect exemption for" << apps.size() << "program(s):"
+                                   << udp_redirect_exemption::toString(state);
+            return state;
+        },
+        [this]() { return findExcludedProxyApps(); });
     proxiedDnsLeakFilter_ = std::make_unique<firewall_policy::ProxiedDnsLeakFilter>(
         [this](firewall_policy::DnsLeakFilter filter) { return sendProxiedDnsLeakFilter(filter); },
         [this](quint64 token, int delayMs) {
@@ -802,7 +809,7 @@ void Engine::initPart2()
     connect(connectionManager_, &ConnectionManager::disconnected, this, &Engine::onConnectionManagerDisconnected);
     connect(connectionManager_, &ConnectionManager::reconnecting, this, &Engine::onConnectionManagerReconnecting);
     connect(connectionManager_, &ConnectionManager::errorDuringConnection, this, &Engine::onConnectionManagerError);
-    connect(connectionManager_, &ConnectionManager::socksUdpAttemptStarting, this, &Engine::onSocksUdpAttemptStarting);
+    connect(connectionManager_, &ConnectionManager::attemptStarting, this, &Engine::onAttemptStarting);
     connect(connectionManager_, &ConnectionManager::statisticsUpdated, this, &Engine::onConnectionManagerStatisticsUpdated);
     connect(connectionManager_, &ConnectionManager::interfaceUpdated, this, &Engine::onConnectionManagerInterfaceUpdated);
     connect(connectionManager_, &ConnectionManager::testTunnelResult, this, &Engine::onConnectionManagerTestTunnelResult);
@@ -1168,6 +1175,9 @@ void Engine::restoreHelperState(const std::string &instanceId)
             qCWarning(LOG_BASIC) << "The tunnel did not survive the helper's restart; reconnecting once the restore is confirmed";
             reconnectAfterRestore_.onTunnelGone();
         }
+        if (udpExemption_) {
+            udpExemption_->onHelperRestored(result.isTunnelGone);
+        }
     }
     const int nextDelayMs = protectionHealth_.onRestoreResult(instanceId, result.isTaken, result.hasReport, result.report,
                                                               helper_->wantedProtection());
@@ -1439,23 +1449,49 @@ void Engine::connectClickImpl(const LocationID &locationId, const types::Connect
     connectImpl(locationId, connectionSettings, pinnedNode);
 }
 
-void Engine::onSocksUdpAttemptStarting()
+#ifdef Q_OS_WIN
+proxy_owner::UdpExemption::Apps Engine::findExcludedProxyApps()
+{
+    proxyOwnerFinding_.reset();
+    if (!isSplitTunnelActive_ || !isSplitTunnelExclude_ || splitTunnelFiles_.isEmpty()) {
+        return {};
+    }
+    const types::ProxySettings proxy = requestProxySettings();
+    const QHostAddress address(proxy.address());
+    if (proxy.option() != PROXY_OPTION_SOCKS || address.protocol() != QAbstractSocket::IPv4Protocol || !address.isLoopback()) {
+        return {};
+    }
+    proxyOwnerFinding_ = proxy_owner::findProxyOwner(proxy.address(), static_cast<quint16>(proxy.getPort()), splitTunnelFiles_);
+    if (proxyOwnerFinding_->verdict != proxy_owner::Verdict::kExcluded) {
+        return {};
+    }
+    QStringList paths = proxyOwnerFinding_->ownerPaths;
+    paths.removeDuplicates();
+    proxy_owner::UdpExemption::Apps apps;
+    for (const QString &path : std::as_const(paths)) {
+        apps.push_back(path.toStdWString());
+    }
+    return apps;
+}
+#endif
+
+void Engine::onAttemptStarting(bool isSocksUdp)
 {
 #ifdef Q_OS_WIN
+    // Decided, and confirmed by the helper, before the attempt opens anything at the proxy; for any other
+    // attempt (the TCP fallback included) an exemption left from before is removed here.
+    udpExemption_->onAttempt(isSocksUdp);
+    if (!isSocksUdp || !proxyOwnerFinding_) {
+        return;
+    }
+
     // Diagnostics only: Exclusive split tunneling rebinds every non-TCP socket of an excluded program to
     // the physical adapter, which breaks a local proxy's UDP relay (docs/fork-windows-build.md). Tell the
     // user once if the program serving the proxy is excluded. Nothing about the attempt or the
     // exclusions changes: the attempt goes ahead as configured (whether a TCP fallback follows depends on
     // the connection mode or profile; manual UDP and UDP-only profiles stop with the UDP error).
-    if (!isSplitTunnelActive_ || !isSplitTunnelExclude_ || splitTunnelFiles_.isEmpty()) {
-        return;
-    }
     const types::ProxySettings proxy = requestProxySettings();
-    const QHostAddress address(proxy.address());
-    if (proxy.option() != PROXY_OPTION_SOCKS || address.protocol() != QAbstractSocket::IPv4Protocol || !address.isLoopback()) {
-        return;
-    }
-    const proxy_owner::Finding finding = proxy_owner::findProxyOwner(proxy.address(), static_cast<quint16>(proxy.getPort()), splitTunnelFiles_);
+    const proxy_owner::Finding finding = *proxyOwnerFinding_;
     const QString owners = finding.ownerPaths.join(", ");
     const QString key = QString::fromLatin1(proxy_owner::toString(finding.verdict)) + "|" + QString::number(proxy.getPort()) + "|" + owners;
     if (!proxyOwnerReported_.firstTime(key.toStdWString())) {
@@ -2152,6 +2188,15 @@ void Engine::onConnectionManagerConnected()
     case firewall_policy::SplitTunnelStartAction::kContinue:
         break;
     }
+#ifdef Q_OS_WIN
+    // From the connected status answer above. Not in place after a second try: only logged, since the
+    // sockets the relay already has keep working.
+    udpExemption_->onConnected(helper_->lastUdpRedirectExemption());
+    if (!udpExemption_->apps().empty() && udpExemption_->state() != udp_redirect_exemption::State::kApplied) {
+        qCWarning(LOG_CONNECTION) << "The local proxy's UDP redirect exemption is not confirmed:"
+                                  << udp_redirect_exemption::toString(udpExemption_->state());
+    }
+#endif
 
     // Wanted on is enough: a status query that fails just now must not skip the connected rules.
     if (firewall_policy::shouldApplyConnectedFirewall(firewallController_->isFirewallWanted(),
@@ -3193,6 +3238,11 @@ void Engine::setSplitTunnelingSettingsImpl(bool isActive, bool isExclude, const 
     splitTunnelHosts_ = hosts;
     helper_->setSplitTunnelingSettings(isActive, isExclude, engineSettings_.isAllowLanTraffic(), files, ips, hosts);
 
+#ifdef Q_OS_WIN
+    if (udpExemption_) {
+        udpExemption_->onSplitTunnelChanged();
+    }
+#endif
 #ifdef Q_OS_MACOS
     // Identical resends are deduped by the manager; a real change restarts the session so the new
     // start options deliver it.
@@ -3889,6 +3939,13 @@ void Engine::onConnectStateChanged(CONNECT_STATE state, DISCONNECT_REASON reason
     }
 
 #ifdef Q_OS_WIN
+    if (udpExemption_) {
+        if (state == CONNECT_STATE_CONNECTING) {
+            udpExemption_->onTunnelLost();
+        } else if (state != CONNECT_STATE_CONNECTED) {
+            udpExemption_->onSessionEnded();
+        }
+    }
     updateProxiedDnsLeakProtection(state, reason);
 #endif
     // A reconnect or location switch never passes through here; the request's settings last until then.

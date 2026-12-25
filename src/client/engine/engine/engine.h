@@ -22,6 +22,7 @@
 #include "sessionretryscheduler.h"
 #include "requestproxysettings.h"
 #include "proxy/proxyowner.h"
+#include "proxy/proxyudpexemption.h"
 #include "shutdownawarewait.h"
 #include "api_responses/notification.h"
 #include "bridgeapi/bridgeapimanager.h"
@@ -47,6 +48,7 @@
 
 #if defined(Q_OS_WIN)
     #include "measurementcpuusage.h"
+    #include "proxy/proxyowner_win.h"
     #include "utils/crashhandler.h"
 #elif defined(Q_OS_MACOS)
     #include "autoupdater/autoupdaterhelper_mac.h"
@@ -314,7 +316,7 @@ private slots:
     void onConnectionManagerDisconnected(DISCONNECT_REASON reason);
     void onConnectionManagerReconnecting();
     void onConnectionManagerError(ConnectError err, const CurrentConnectionDescr &descr, const QString &errorDetail);
-    void onSocksUdpAttemptStarting();
+    void onAttemptStarting(bool isSocksUdp);
     void onConnectionManagerInternetConnectivityChanged(bool connectivity);
     void onConnectionManagerStatisticsUpdated(quint64 bytesIn, quint64 bytesOut, bool isTotalBytes);
     void onConnectionManagerInterfaceUpdated(const QString &interfaceName);
@@ -415,7 +417,13 @@ private:
     QStringList splitTunnelIps_;
     QStringList splitTunnelHosts_;
 #ifdef Q_OS_WIN
-    // Findings of the proxy-owner check already reported (see onSocksUdpAttemptStarting).
+    // The local proxy's exemption from the split tunnel UDP redirect, for OpenVPN UDP through it.
+    std::unique_ptr<proxy_owner::UdpExemption> udpExemption_;
+    // The programs to exempt: those serving the request's proxy, if all of them are excluded.
+    proxy_owner::UdpExemption::Apps findExcludedProxyApps();
+    // What the last lookup found; no value: it does not apply (no local SOCKS5 proxy, or no exclusions).
+    std::optional<proxy_owner::Finding> proxyOwnerFinding_;
+    // Findings of the proxy-owner check already reported (see onAttemptStarting).
     proxy_owner::OnceGate proxyOwnerReported_;
 #endif
     // Set when the engine stops a session itself with an error (see onConnectionManagerConnected).

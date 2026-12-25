@@ -10,6 +10,7 @@
 #include "helper_base.h"
 #include "../firewall/firewallpolicy.h"
 #include "../../../../helper/common/protection_report.h"
+#include "../../../../helper/common/udp_redirect_exemption.h"
 #include "types/protocol.h"
 
 class AdapterGatewayInfo;
@@ -38,6 +39,11 @@ public:
                            bool isVpnSessionActive = false);
     // The split tunneling settings the helper reported applying with the last sendConnectStatus.
     firewall_policy::SplitTunnelState lastAppliedSplitTunnel() const { return lastAppliedSplitTunnel_; }
+    // The programs exempted from the split tunnel UDP redirect (udp_redirect_exemption.h); empty: none.
+    // What is in place then; kUnknown: also no answer. Not recorded, so a restore never replays it.
+    udp_redirect_exemption::State setUdpRedirectExemption(const std::vector<std::wstring> &apps);
+    // Its state the helper reported with the last sendConnectStatus.
+    udp_redirect_exemption::State lastUdpRedirectExemption() const { return lastUdpRedirectExemption_; }
     void changeMtu(const QString &adapter, int mtu);
     // OpenVPN chooses its own management port; on success outPort/outPid receive the OS-assigned
     // management port and the OpenVPN PID, which the engine uses to verify the management peer.
@@ -191,6 +197,7 @@ private:
     void parseConnectStatusAnswer(const std::string &result, bool &success);
 
     firewall_policy::SplitTunnelState lastAppliedSplitTunnel_;
+    udp_redirect_exemption::State lastUdpRedirectExemption_ = udp_redirect_exemption::State::kUnknown;
     // Run #32, N2: an unanswered OpenVPN launch, ended before the next one (used from connector threads).
     std::mutex launchOutcomeMutex_;
     protection_report::LaunchOutcome launchOutcome_;

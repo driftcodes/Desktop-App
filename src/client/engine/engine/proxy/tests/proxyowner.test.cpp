@@ -5,6 +5,7 @@
 #include <cstdlib>
 
 #include "engine/proxy/proxyowner.h"
+#include "engine/proxy/proxyudpexemption.h"
 
 namespace {
 
@@ -131,6 +132,269 @@ void testVerdictNames()
     VERIFY(std::string(toString(Verdict::kLookupFailed)) == "lookup failed");
 }
 
+// --- The local proxy's UDP redirect exemption: when it is asked for and taken back (proxyudpexemption.h).
+using State = UdpExemption::State;
+using Apps = UdpExemption::Apps;
+
+const Apps kThroneCore = {L"C:\\Throne\\ThroneCore.exe"};
+
+// The helper as the engine sees it. A real one keeps the last list it could apply; script: the next
+// answers, before it answers normally again.
+struct FakeHelper {
+    std::vector<Apps> sent;
+    std::vector<State> script;
+    Apps inPlace;
+    Apps serving = kThroneCore;   // the excluded programs serving the proxy
+    int lookups = 0;
+
+    UdpExemption exemption{[this](const Apps &apps) { return answer(apps); },
+                           [this]() {
+                               ++lookups;
+                               return serving;
+                           }};
+
+    State answer(const Apps &apps)
+    {
+        sent.push_back(apps);
+        if (!script.empty()) {
+            const State state = script.front();
+            script.erase(script.begin());
+            return state;
+        }
+        inPlace = apps;
+        return apps.empty() ? State::kCleared : State::kApplied;
+    }
+    int takeSent()
+    {
+        const int n = static_cast<int>(sent.size());
+        sent.clear();
+        return n;
+    }
+    // A UDP attempt that connected with the exemption in place.
+    void connectUdp()
+    {
+        exemption.onAttempt(true);
+        exemption.onConnected(State::kApplied);
+        takeSent();
+    }
+};
+
+void testNoExemptionWithoutUdpThroughSocks()
+{
+    // The option off, OpenVPN TCP, an HTTP proxy, no proxy, WireGuard: no attempt is UDP through SOCKS5.
+    // The command is never sent, whatever happens in the session.
+    FakeHelper h;
+    h.exemption.onAttempt(false);
+    h.exemption.onConnected(State::kCleared);
+    h.exemption.onSplitTunnelChanged();
+    h.exemption.onHelperRestored(false);
+    h.exemption.onTunnelLost();
+    h.exemption.onAttempt(false);
+    h.exemption.onHelperRestored(true);
+    h.exemption.onSessionEnded();
+    h.exemption.onSplitTunnelChanged();
+    VERIFY(h.sent.empty() && h.lookups == 0);
+    // UDP through SOCKS5, but the proxy's program is not (known to be) excluded.
+    h.serving.clear();
+    h.exemption.onAttempt(true);
+    h.exemption.onConnected(State::kCleared);
+    h.exemption.onSplitTunnelChanged();
+    h.exemption.onSessionEnded();
+    VERIFY(h.sent.empty() && h.lookups == 2);
+    VERIFY(h.exemption.apps().empty());
+}
+
+void testExemptionIsSetForTheAttemptAndKeptWhileConnected()
+{
+    FakeHelper h;
+    h.exemption.onAttempt(true);   // returns only once the helper answered: before the proxy is asked
+    VERIFY(h.sent == std::vector<Apps>({kThroneCore}) && h.inPlace == kThroneCore);
+    VERIFY(h.exemption.state() == State::kApplied && h.exemption.apps() == kThroneCore);
+    h.exemption.onConnected(State::kApplied);
+    VERIFY(h.takeSent() == 1);
+    // A reconnect: what is in place stays until its attempt, which looks the program up again.
+    h.exemption.onTunnelLost();
+    VERIFY(h.sent.empty() && h.inPlace == kThroneCore);
+    const Apps updated = {L"C:\\Throne\\new\\ThroneCore.exe"};
+    h.serving = updated;
+    h.exemption.onAttempt(true);
+    VERIFY(h.sent == std::vector<Apps>({updated}) && h.lookups == 2);
+}
+
+void testExemptionIsTakenBack()
+{
+    // Before the TCP fallback dials, and any other attempt.
+    FakeHelper fallback;
+    fallback.exemption.onAttempt(true);
+    fallback.takeSent();
+    fallback.exemption.onAttempt(false);
+    VERIFY(fallback.sent == std::vector<Apps>({Apps()}) && fallback.inPlace.empty());
+    VERIFY(fallback.exemption.apps().empty() && fallback.exemption.state() == State::kCleared);
+    fallback.exemption.onConnected(State::kCleared);
+    fallback.exemption.onSessionEnded();
+    VERIFY(fallback.takeSent() == 1);   // once is enough
+    // Cancel or an error while connecting; a disconnect. Told twice (disconnecting, disconnected).
+    for (const bool isConnected : {false, true}) {
+        FakeHelper h;
+        h.exemption.onAttempt(true);
+        if (isConnected) {
+            h.exemption.onConnected(State::kApplied);
+        }
+        h.takeSent();
+        h.exemption.onSessionEnded();
+        VERIFY(h.sent == std::vector<Apps>({Apps()}) && h.inPlace.empty() && h.exemption.apps().empty());
+        h.exemption.onSessionEnded();
+        h.exemption.onSplitTunnelChanged();
+        VERIFY(h.takeSent() == 1);
+    }
+    // An attempt whose proxy is not served by an excluded program any more.
+    FakeHelper h;
+    h.connectUdp();
+    h.serving.clear();
+    h.exemption.onAttempt(true);
+    VERIFY(h.sent == std::vector<Apps>({Apps()}) && h.inPlace.empty());
+}
+
+void testSplitTunnelChangeDecidesAgain()
+{
+    for (const bool isConnected : {false, true}) {
+        FakeHelper h;
+        h.exemption.onAttempt(true);
+        if (isConnected) {
+            h.exemption.onConnected(State::kApplied);
+        }
+        h.takeSent();
+        h.serving.clear();                      // taken off the exclusions
+        h.exemption.onSplitTunnelChanged();
+        VERIFY(h.sent == std::vector<Apps>({Apps()}) && h.inPlace.empty());
+        h.takeSent();
+        h.serving = kThroneCore;                // and put back
+        h.exemption.onSplitTunnelChanged();
+        VERIFY(h.sent == std::vector<Apps>({kThroneCore}) && h.inPlace == kThroneCore);
+    }
+}
+
+void testExemptionNotInPlaceIsTriedOnceMore()
+{
+    for (const State state : {State::kUnknown, State::kFailed, State::kNotActive, State::kNotExcluded}) {
+        FakeHelper h;
+        h.script = {state};
+        h.exemption.onAttempt(true);
+        VERIFY(h.takeSent() == 2 && h.exemption.state() == State::kApplied);
+
+        // Still not: the attempt goes on, and says so.
+        FakeHelper failing;
+        failing.script = {state, state};
+        failing.exemption.onAttempt(true);
+        VERIFY(failing.takeSent() == 2 && failing.exemption.state() == state);
+        VERIFY(failing.exemption.apps() == kThroneCore);
+        // Taken back afterwards if it might be there, else not even sent.
+        failing.exemption.onAttempt(false);
+        VERIFY(failing.takeSent() == (udp_redirect_exemption::isKnownAbsent(state) ? 0 : 1));
+
+        // Reported missing with the connected status: one more try, then the session goes on.
+        FakeHelper connected;
+        connected.exemption.onAttempt(true);
+        connected.takeSent();
+        connected.exemption.onConnected(state);
+        VERIFY(connected.sent == std::vector<Apps>({kThroneCore}) && connected.exemption.state() == State::kApplied);
+        connected.takeSent();
+        connected.script = {state, state};
+        connected.exemption.onConnected(state);
+        VERIFY(connected.takeSent() == 1 && connected.exemption.state() == state);
+    }
+}
+
+void testFailedClearIsTriedAgainAtTheNextEvent()
+{
+    for (const State state : {State::kUnknown, State::kFailed}) {
+        FakeHelper h;
+        h.exemption.onAttempt(true);
+        h.takeSent();
+        h.script = {state};
+        h.exemption.onAttempt(false);
+        VERIFY(h.takeSent() == 2 && h.inPlace.empty());
+
+        for (int event = 0; event < 4; ++event) {
+            FakeHelper left;
+            left.exemption.onAttempt(true);
+            left.takeSent();
+            left.script = {state, state};
+            left.exemption.onAttempt(false);     // the attempt goes on
+            VERIFY(left.sent == std::vector<Apps>({Apps(), Apps()}));
+            left.takeSent();
+            switch (event) {
+            case 0: left.exemption.onAttempt(false); break;
+            case 1: left.exemption.onConnected(State::kFailed); break;
+            case 2: left.exemption.onSplitTunnelChanged(); break;
+            case 3: left.exemption.onSessionEnded(); break;
+            }
+            VERIFY(left.sent == std::vector<Apps>({Apps()}) && left.inPlace.empty());
+        }
+    }
+}
+
+void testHelperRestartWithASurvivingTunnel()
+{
+    // The helper was killed, OpenVPN and the tunnel survived: sent again once the new helper took this
+    // client's state, with the proxy's program looked up again.
+    FakeHelper h;
+    h.connectUdp();
+    const int lookups = h.lookups;
+    h.inPlace.clear();
+    h.exemption.onHelperRestored(false);
+    VERIFY(h.sent == std::vector<Apps>({kThroneCore}) && h.inPlace == kThroneCore && h.lookups == lookups + 1);
+    h.takeSent();
+    // Another restart: again. Not in place after a second try: the session goes on.
+    h.script = {State::kUnknown, State::kFailed};
+    h.exemption.onHelperRestored(false);
+    VERIFY(h.takeSent() == 2 && h.exemption.state() == State::kFailed && h.exemption.apps() == kThroneCore);
+    // A TCP session gets none.
+    FakeHelper tcp;
+    tcp.exemption.onAttempt(false);
+    tcp.exemption.onConnected(State::kCleared);
+    tcp.exemption.onHelperRestored(false);
+    VERIFY(tcp.sent.empty());
+}
+
+void testHelperRestartThatEndedTheTunnel()
+{
+    // Nothing for the old session, also when the restore needs another round; the new attempt decides.
+    FakeHelper h;
+    h.connectUdp();
+    h.inPlace.clear();
+    h.exemption.onHelperRestored(true);
+    h.exemption.onHelperRestored(false);
+    VERIFY(h.sent.empty());
+    h.exemption.onTunnelLost();
+    h.exemption.onHelperRestored(false);
+    VERIFY(h.sent.empty());
+    h.exemption.onAttempt(true);
+    VERIFY(h.sent == std::vector<Apps>({kThroneCore}) && h.inPlace == kThroneCore);
+    // A tunnel lost, or replaced by a new attempt, before the restore: not a surviving one either.
+    for (const bool isNewAttempt : {false, true}) {
+        FakeHelper lost;
+        lost.connectUdp();
+        if (isNewAttempt) {
+            lost.exemption.onAttempt(true);
+        } else {
+            lost.exemption.onTunnelLost();
+        }
+        lost.takeSent();
+        lost.exemption.onHelperRestored(false);
+        VERIFY(lost.sent.empty());
+    }
+    // Restored while an attempt is on: that attempt has decided, the next one does again.
+    h.takeSent();
+    h.exemption.onHelperRestored(false);
+    VERIFY(h.sent.empty());
+    // The user disconnected meanwhile: nothing comes back.
+    h.exemption.onSessionEnded();
+    h.takeSent();
+    h.exemption.onHelperRestored(false);
+    VERIFY(h.sent.empty() && h.inPlace.empty());
+}
+
 } // namespace
 
 int main()
@@ -141,6 +405,14 @@ int main()
     testOnceGate();
     testLongPathLookupCandidates();
     testVerdictNames();
+    testNoExemptionWithoutUdpThroughSocks();
+    testExemptionIsSetForTheAttemptAndKeptWhileConnected();
+    testExemptionIsTakenBack();
+    testSplitTunnelChangeDecidesAgain();
+    testExemptionNotInPlaceIsTriedOnceMore();
+    testFailedClearIsTriedAgainAtTheNextEvent();
+    testHelperRestartWithASurvivingTunnel();
+    testHelperRestartThatEndedTheTunnel();
     if (g_failures == 0) {
         std::printf("All proxy owner tests passed.\n");
         return EXIT_SUCCESS;

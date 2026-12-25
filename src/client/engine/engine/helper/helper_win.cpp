@@ -133,7 +133,9 @@ void Helper_win::parseConnectStatusAnswer(const std::string &result, bool &succe
     std::vector<std::wstring> ips;
     std::vector<std::wstring> hosts;
     bool areRoutesApplied = false;
-    deserializeAnswer(result, success, isEnabled, isExclude, apps, areAppsResolved, ips, hosts, areRoutesApplied);
+    int udpExemption = 0;
+    deserializeAnswer(result, success, isEnabled, isExclude, apps, areAppsResolved, ips, hosts, areRoutesApplied, udpExemption);
+    lastUdpRedirectExemption_ = udp_redirect_exemption::fromWire(udpExemption);
     lastAppliedSplitTunnel_ = firewall_policy::SplitTunnelState();
     lastAppliedSplitTunnel_.isActive = isEnabled;
     lastAppliedSplitTunnel_.isExclusive = isExclude;
@@ -148,6 +150,13 @@ void Helper_win::parseConnectStatusAnswer(const std::string &result, bool &succe
     for (const auto &host : hosts) {
         lastAppliedSplitTunnel_.hosts << QString::fromStdWString(host);
     }
+}
+
+udp_redirect_exemption::State Helper_win::setUdpRedirectExemption(const std::vector<std::wstring> &apps)
+{
+    int state = 0;
+    deserializeAnswer(sendCommand(HelperCommand::setUdpRedirectExemption, apps), state);
+    return udp_redirect_exemption::fromWire(state);
 }
 
 void Helper_win::changeMtu(const QString &adapter, int mtu)

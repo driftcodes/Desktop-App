@@ -202,8 +202,10 @@ private slots:
     void testInvalidProxySettingsRefuseBeforeAnyConnector();
     void testUdpThroughSocksNeedsTheFlag();
     void testUdpThroughHttpProxyIsRefused();
-    void testSocksUdpAttemptSignalsForUdpThroughSocks();
-    void testSocksUdpAttemptSignalNotForTcp();
+    void testAttemptSignalForUdpThroughSocks();
+    void testAttemptSignalForOtherAttempts_data();
+    void testAttemptSignalForOtherAttempts();
+    void testAttemptSignalForTheTcpFallback();
     void testSocksUdpUnavailableMovesOnToTcp_data();
     void testSocksUdpUnavailableMovesOnToTcp();
     void testSocksUdpUnavailableWithoutTcpStops();
