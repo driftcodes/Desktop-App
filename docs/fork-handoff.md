@@ -100,8 +100,17 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-25): Phase 3 is written on branch `phase3/throne-udp`** (four commits from `9ffdf698`,
-then the corrections after the review of `d6be7580`; section 5.14); built, not tested live. The user
+**Latest (2026-12-25, after the live tests): build #34 is accepted by the reviewer as the Phase 3 VPS baseline
+for the tested IPv4 configuration** (section 11.16). It was built from exactly **`adc34884`**: keep that commit
+in the history. OpenVPN UDP works through Throne with ThroneCore excluded and without excluding the shared CDN
+address. Build #34 stays installed on the VPS; the UDP option is off again. The follow-up investigation
+(section 11.17) found **a possible direct connection after OpenVPN's own restart** (imported UDP profiles
+without `persist-tun`; from the source, not tested): fix it before such profiles are used with UDP over
+SOCKS5. **Next: the reviewer's decision on the proposals in 11.17.** No build #35, product code, live test,
+PR, merge or upstream sync before the user's word.
+
+**Earlier (2026-12-25): Phase 3 is written on branch `phase3/throne-udp`** (four commits from `9ffdf698`,
+then the corrections after the review of `d6be7580`; section 5.14); built, at that time not tested live. The user
 allowed this one extra branch; `claude/adoring-fermi-qyxwb9` stays at the build #33 baseline. The second
 review accepted `adc34884`, and build #34 of exactly that commit succeeded (dev-mode; smoke test and 18/18
 unit tests passed; section 8). **Next: the user's approval for the Windows tests of section 5.14.** No
@@ -912,6 +921,9 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   (`testAttemptSignal*`). Checked live on the VPS against Throne's listener (core excluded,
   8.3 spelling: excluded; only the GUI excluded: not excluded).
 
+- **Known fault, not fixed (11.17):** after a soft restart of a session that was once connected, OpenVPN opens
+  its SOCKS control connection to the VPN server's address instead of the proxy's.
+
 ### 5.14 The local proxy's UDP redirect exemption, "Rule S" (phase 3)
 - Why: the split tunnel driver rebinds every UDP socket of an excluded program to the physical adapter when
   it is opened (`ALE_BIND_REDIRECT`), loopback ones too. TCP is redirected at connect and skips local
@@ -941,7 +953,8 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   (`FilterKeeper::retryPendingRemoval`) does not try it again: it looks at unknown outcomes only. The
   exemption then stays until the next event that asks (a settings change, an attempt, a connect status),
   which does clear it. To do: also retry when what is in place is not what is wanted
-  (`installed_.exemption` against `exemptionFor(installed_.request)`), with a test.
+  (`installed_.exemption` against `exemptionFor(installed_.request)`), with a test. Seen live in R1 (11.16):
+  the periodic check did not remove the leftover rule during the attempt; the connect status did. Maintenance.
 - Lifetime (`engine/proxy/proxyudpexemption.h`, pure; the engine only wires it): decided at every attempt
   (`ConnectionManager::attemptStarting`, before the proxy probe), again when the split tunneling settings
   change, removed for any other attempt (the TCP fallback) and at the end of the session. The helper keeps
@@ -954,7 +967,7 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
 - Tests: `scopedpermits` (portable, scripted failures at every step; the engine's lifetime and the helper's
   filters together in `testNoExemptionAfterLeavingUdp`), `proxyowner` (portable, the lifetime),
   `connectionmanager` (`testAttemptSignal*`).
-- **To test on Windows after a build** (Throne's core excluded, no server IP in the list):
+- **Windows test list** (results of build #34 in 11.16; Throne's core excluded, no server IP in the list):
   1. filter list during rebuilds, read by a second process: the redirect and the exemption never apart;
   2. TCP fallback: gone before TCP dials;
   3. cancel, disconnect, app ended by force and restarted: gone, and absent in the next TCP session;
@@ -2381,6 +2394,81 @@ the same proxy as before), logged in from the saved session, disconnected, firew
 Connection and Off, connection mode Auto, location torguard-udp, Throne ws-tls running; registry
 backups `windscribe2-before.reg` in both folders; watchdogs stopped.
 
+### 11.16 Phase 3 live results, run #34 build (2026-12-25)
+
+Tested commit **`adc34884`**, VPS, IPv4 only, Throne SOCKS5 on 127.0.0.1:2080 with ThroneCore excluded.
+**Accepted by the reviewer as the VPS baseline.** In every proxied run 0 packets went from the adapter to a VPN
+server (positive control without a proxy: 1,810 UDP packets and 1 TCP connection start seen). No crash.
+
+**Passed**
+- UDP 1194 on the REALITY profile 3 of 3, UDP 1194 and 443 on ws-tls, each with a forced reconnect or a new port.
+- TCP with the option off; option off + UDP refused; HTTP proxy; TCP over SOCKS5 with a forced reconnect; no proxy.
+- Fallback to TCP: 3 of 3 with a test proxy, once real (UDP 443 on REALITY). Rule S gone before TCP dials.
+- Cancel, disconnect, app killed: Rule S gone, absent in the next TCP session.
+- Exclusions changed while connected: Rule S follows ThroneCore, unrelated changes leave it alone.
+- Another excluded program's UDP still leaves outside the VPN, 3 of 3; excluded + exempted: 0 packets out.
+- 30 minutes on ws-tls, 36 of 36 checks. Shared CDN address and port reached through the VPN by a normal program.
+- Service restarted during a session, and with OpenVPN ended first: safe, new session, Rule S back after 2.6 s.
+- Forced failure to delete Rule S: R1 3 of 3, R2, R3 (third try). The attempt is refused when the rule stays.
+- Imported profiles: UDP and TCP TorGuard, PIA, Windscribe config, except the attempt below.
+
+**Passed with a limit**
+- Throne restarted (profile and whole program): never direct, but about 2 minutes without traffic (11.17).
+- Management exclusions: both routes present in every session; no live RDP connection after 10:33 to prove it with.
+- In the forced-failure cases Rule S outlived the start of the TCP tunnel by about 0.17 s, before "Connected".
+
+**Failed or inconclusive attempts**
+- torguard-mixed, first of three: connected, no traffic (11.17). Cause not proven.
+- T4a (1), T12 (1), R3 (2): set-up or observation mistakes, repeated successfully.
+
+**Not tested / still open**
+- CDN rotation on a *working* tunnel (Throne changed servers, but the tunnel had not recovered yet).
+- Adoption of a surviving tunnel: OpenVPN ends with the service, so the case did not occur.
+- IPv6, Always On, home-network validation.
+- Forced failures of begin, commit and rollback on real Windows; Throne profiles that use UDP themselves.
+
+**Deviations:** build #34 was installed before preflight; round B ran on the owner's word before the review of
+round A; the CDN test used the other profile instead of a copy with a second address.
+
+### 11.17 Follow-up investigation of run #34 (2026-12-25; saved evidence and source only)
+
+**1. Recovery after Throne restarts.**
+- OpenVPN has its own SOCKS control TCP connection and relay; Windscribe's probe uses another, short one.
+- The loss is reported at once: `read UDPv4: Connection reset by peer (WSAECONNRESET) (code=10054)`, first line
+  within 3.4 s, third at most 2.0 s later, 206-457 lines in the runs. It never appeared in a run without a Throne
+  stop. OpenVPN only logs it, never looks at the control connection again, and waits for the pushed
+  `ping-restart 120`. Windscribe gets the lines and has no rule for them.
+- An unreachable proxy ends the session (`kProxyUnreachable`, hard stop), also while reconnecting. So faster
+  detection alone would turn the delay into a stopped session while Throne is still down.
+
+**2. New fault: a soft restart dials the VPN server.** `phase2_socks_client()` (OpenVPN `socket.c`) connects to
+`lsa->current_remote`, then replaces that list with the VPN server's address. `initialization_sequence_completed`
+sets `no_advance`, so `do_close_link_socket()` keeps the list on a soft SIGUSR1, and the next control connection
+goes to the VPN server.
+- Seen in both automatic restarts: 2 SYNs each, on the VPN adapter only, because `persist-tun` kept the routes.
+- The main firewall does not stop it: it permits the connecting IP for the VPN programs.
+- A profile without `persist-tun` (the TorGuard UDP profiles) loses its routes *before* the reconnect, so a short
+  direct TCP connection to the VPN server is expected there. **Not tested.** OpenVPN TCP is not affected.
+
+**3. Proposed, waiting for review (nothing implemented):**
+- First: in a UDP-over-SOCKS session never release OpenVPN's hold after `RECONNECTING`, end the process and start
+  a new one; plus an OpenVPN patch that forgets the replaced address.
+- Then, together: treat 3 relay errors within 5 s without received data as a dropped tunnel; and after an
+  established session wait for the proxy (every 2 s, at most 2 minutes, firewall on, no direct fallback).
+
+**4. torguard-mixed.** 189 packets went into the tunnel, 0 came back, also for a connection without DNS. Endpoint,
+login, routes, Throne's UDP and filters were as in the good runs. That server did not push `compress`; the other
+36 saved TorGuard connections all did. Likely that server's fault, not proven. Retest: the same server
+by address, UDP and TCP, with a good server as control.
+
+**5. Imported hostnames.** Looked up by the Windscribe process itself (A and AAAA, plain DNS to 1.1.1.1), once per
+attempt, 12-17 ms before dialling, firewall already on. None while connected or after disconnecting. Known behaviour (5.1). Not
+covered: an automatic reconnect of a hostname profile, and loading the folder.
+
+**6. Maintenance items (not changed):** the periodic check should also remove a Rule S that is no longer wanted
+(5.14); the text "Restoring after a service restart (not confirmed)" (`src/windscribe-cli/strings.cpp`, and the
+tray) also appears when only the periodic protection check repairs something.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2439,8 +2527,13 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-14, after the remaining N1 tests and the imported OpenVPN round; supersedes the
-paragraphs below):** read section 1, section 4's first "Latest" paragraph and sections 11.13-11.15.
+**Current (2026-12-25, after the live tests of build #34; supersedes the paragraphs below):** read section 1,
+section 4's first "Latest" paragraph and sections 5.13, 5.14, 11.16 and 11.17. Work on `phase3/throne-udp`; keep
+`adc34884` (build #34) in its history and `claude/adoring-fermi-qyxwb9` at the build #33 baseline. Wait for the
+reviewer's decision and the user's word: no product code, build #35, live test, PR, merge or upstream sync, F2
+stays deferred, never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-14, after the remaining N1 tests and the imported OpenVPN round):** read section 1, section 4's first "Latest" paragraph and sections 11.13-11.15.
 Build #33 passes everything tested; N1-N3 are closed. Wait for the user: Phase 3 (or anything else)
 starts only on their word; no PR or merge, no new build unless they say "start the build", F2 stays
 deferred, never cmake or ninja in the local `build/`.
