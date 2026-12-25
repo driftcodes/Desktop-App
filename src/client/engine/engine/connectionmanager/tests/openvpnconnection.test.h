@@ -5,6 +5,9 @@
 
 #include "engine/connectionmanager/connectors/iconnection.h"
 #include "engine/helper/helper.h"
+#include "types/protocol.h"
+
+class OpenVPNConnection;
 
 // Unit tests for the deterministic parts of OpenVPNConnection: prepare() (MSS calculation, ovpn
 // config generation arguments, the credential pick), management-reply parsing, management-command
@@ -66,8 +69,31 @@ private slots:
     void testPrepareUdpWithSocksUdpTimeout();
     void testPrepareUdpWithSocksLoginSilenceIsHandshakeFailure();
     void testSocksUdpNoResponseLine();
+    void testSocksUdpIsOffByDefault();
+    void testSocksUdpLaunchHasItsOwnCommand();
+    void testSocksUdpOneReleasePerProcess();
+    void testSocksUdpSecondPauseEndsProcess();
+    void testOtherSessionsReleaseEveryPause();
+    void testSocksUdpNewProcessIsReleasedAgain();
+    void testSocksUdpHangIsKilled_data();
+    void testSocksUdpHangIsKilled();
+    void testLateKillTimerRequestsAreDropped();
+    void testSocksUdpCancelAroundRestart_data();
+    void testSocksUdpCancelAroundRestart();
+    void testSocksUdpRestartWhileHelperRestarts();
+    void testSocksUdpUnconfirmedKillPrecedesNextLaunch();
+    void testSocksUdpWithOlderHelperIsNotLaunched();
+#ifdef Q_OS_WIN
+    void testSocksUdpLaunchWhileHelperRestartsIsARecovery();
+#endif
+    void testGenuineEndsAreUnchanged_data();
+    void testGenuineEndsAreUnchanged();
+    void testAuthFailureIsUnchanged();
+    void testSocksUdpReloadFailureEndsAttempt();
 private:
     Helper *helper_ = nullptr;
 
     AttemptEnvironment makeEnv();
+    // Starts conn as after a successful prepare().
+    void dial(OpenVPNConnection &conn, types::Protocol protocol);
 };

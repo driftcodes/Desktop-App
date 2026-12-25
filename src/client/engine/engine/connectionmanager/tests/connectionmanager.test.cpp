@@ -2208,6 +2208,111 @@ void TestConnectionManager::testDuplicateConnectorErrorsConsumeOneEndpoint()
     QCOMPARE(connectionFactory_->createdCount(), 1);
 }
 
+void TestConnectionManager::testRestartThenProcessEndCountsOnce_data()
+{
+    QTest::addColumn<QString>("state");
+    QTest::addColumn<bool>("isEndpointList");
+    QTest::addColumn<bool>("isQueuedTogether");
+    QTest::addColumn<int>("failures");
+    for (const bool isEndpointList : {false, true}) {
+        for (const bool isQueuedTogether : {false, true}) {
+            const char *list = isEndpointList ? "endpoint list" : "regular";
+            const char *order = isQueuedTogether ? "queued together" : "one after the other";
+            QTest::addRow("connecting, %s, %s", list, order) << "connecting" << isEndpointList << isQueuedTogether << 1;
+            QTest::addRow("reconnecting, %s, %s", list, order) << "reconnecting" << isEndpointList << isQueuedTogether << 1;
+            // a tunnel that was up: its loss costs no endpoint
+            QTest::addRow("connected, %s, %s", list, order) << "connected" << isEndpointList << isQueuedTogether << 0;
+        }
+    }
+}
+
+void TestConnectionManager::testRestartThenProcessEndCountsOnce()
+{
+    // OpenVPN UDP over SOCKS ends its process at the pause of a restart: RECONNECTING, then the process's
+    // end (reported twice here). One failure at most, one new attempt, for either kind of strategy.
+    QFETCH(QString, state);
+    QFETCH(bool, isEndpointList);
+    QFETCH(bool, isQueuedTogether);
+    QFETCH(int, failures);
+
+    attemptStrategyFactory_->setRetryOnAttemptFailure(isEndpointList);
+    FakeConnection *conn = startConnecting();
+    QVERIFY(conn);
+    QTRY_COMPARE(conn->startConnectCount(), 1);
+    if (state == "reconnecting") {
+        conn->driveError(ConnectError::kTransientTunnelFailure);
+        QTRY_COMPARE(connectionFactory_->createdCount(), 2);
+        conn = connectionFactory_->lastCreated();
+        QTRY_COMPARE(conn->startConnectCount(), 1);
+        QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    } else if (state == "connected") {
+        conn->driveConnected(vpnAdapterInfo());
+        QTRY_COMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    }
+    conn->setAutoEmitDisconnected(false);
+    const int failuresBefore = attemptStrategyFactory_->lastCreated()->putFailedConnectionCount();
+    const int createdBefore = connectionFactory_->createdCount();
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+
+    conn->driveReconnecting();
+    if (!isQueuedTogether) {
+        QTRY_COMPARE(conn->startDisconnectCount(), 1);
+    }
+    conn->driveDisconnected();
+    conn->driveDisconnected();
+
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QTRY_COMPARE(connectionFactory_->lastCreated()->startConnectCount(), 1);
+    QTest::qWait(20);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QCOMPARE(attemptStrategyFactory_->lastCreated()->putFailedConnectionCount(), failuresBefore + failures);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QCOMPARE(disconnectedSpy.count(), 0);
+}
+
+void TestConnectionManager::testRestartThenProcessEndAfterWakeRedialsOnce()
+{
+    // After a wake the connector's restart is left to the connector (no failure counted). It ends its
+    // process itself, and that redials once.
+    FakeConnection *conn = connectIkev2();
+    conn->setAutoEmitDisconnected(false);
+    sleepEvents_->driveWake();
+    QCOMPARE(cm_->reconnectCause_, ConnectionManager::ReconnectCause::Wake);
+    const int createdBefore = connectionFactory_->createdCount();
+    const int stopsBefore = conn->startDisconnectCount();
+
+    conn->driveReconnecting();
+    QTest::qWait(10);
+    QCOMPARE(conn->startDisconnectCount(), stopsBefore);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+
+    conn->driveDisconnected();
+    conn->driveDisconnected();
+    QTRY_COMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QTRY_COMPARE(connectionFactory_->lastCreated()->startConnectCount(), 1);
+    QTest::qWait(20);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore + 1);
+    QCOMPARE(attemptStrategyFactory_->lastCreated()->putFailedConnectionCount(), 0);
+}
+
+void TestConnectionManager::testUserStopDuringRestartStartsNoAttempt()
+{
+    FakeConnection *conn = connectIkev2();
+    conn->setAutoEmitDisconnected(false);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    const int createdBefore = connectionFactory_->createdCount();
+
+    conn->driveReconnecting();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    cm_->clickDisconnect();
+    conn->driveDisconnected();
+
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QTest::qWait(20);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QCOMPARE(connectionFactory_->createdCount(), createdBefore);
+}
+
 void TestConnectionManager::testOfflineTransitionsWhileDialed()
 {
     platformPolicy_->setReconnectOnOnlineStateChange(true);

@@ -369,6 +369,9 @@ void OpenVPNConnection::startConnect()
     bStopThread_ = true;
     wait();
     bStopThread_ = false;
+    // Whatever the previous run queued or started for its own process ends here.
+    ++runNumber_;
+    killControllerTimer_.stop();
 
     setCurrentState(STATUS_CONNECTING);
     // The connection state (config, credentials, proxy) was populated by prepare().
@@ -451,9 +454,27 @@ void OpenVPNConnection::setCurrentState(CONNECTION_STATUS state)
 void OpenVPNConnection::setCurrentStateAndEmitDisconnected(OpenVPNConnection::CONNECTION_STATUS state)
 {
     if (currentState_.exchange(state) != STATUS_DISCONNECTED) {
-        QTimer::singleShot(0, &killControllerTimer_, SLOT(stop()));
+        disarmKillTimer();
         emit disconnected();
     }
+}
+
+void OpenVPNConnection::armKillTimer()
+{
+    QMetaObject::invokeMethod(this, [this, run = runNumber_.load()]() {
+        if (run == runNumber_ && !isDisconnected() && !killControllerTimer_.isActive()) {
+            killControllerTimer_.start(KILL_TIMEOUT);
+        }
+    }, Qt::QueuedConnection);
+}
+
+void OpenVPNConnection::disarmKillTimer()
+{
+    QMetaObject::invokeMethod(this, [this, run = runNumber_.load()]() {
+        if (run == runNumber_) {
+            killControllerTimer_.stop();
+        }
+    }, Qt::QueuedConnection);
 }
 
 void OpenVPNConnection::setCurrentStateAndEmitError(OpenVPNConnection::CONNECTION_STATUS state, ConnectError err)
@@ -586,6 +607,12 @@ void OpenVPNConnection::run()
 
 void OpenVPNConnection::onKillControllerTimer()
 {
+    if (isDisconnected()) {
+        // This run has ended (its stop of the timer is still queued). The helper's kill ends whatever OpenVPN
+        // it runs, which may be a newer connector's by now.
+        killControllerTimer_.stop();
+        return;
+    }
     qCInfo(LOG_CONNECTION) << "openvpn process not finished after " << KILL_TIMEOUT << "ms";
     qCInfo(LOG_CONNECTION) << "kill the openvpn process";
     killControllerTimer_.stop();
@@ -785,7 +812,7 @@ void OpenVPNConnection::funcConnectToOpenVPN(const boost::system::error_code& er
         if (!verifyOpenVpnPeer())
         {
             qCCritical(LOG_CONNECTION) << "OpenVPN management peer verification failed; aborting connection";
-            QTimer::singleShot(0, &killControllerTimer_, SLOT(stop()));
+            disarmKillTimer();
             stateVariables_.socket.reset();
             helper_->executeTaskKill(kTargetOpenVpn);
             setCurrentStateAndEmitError(STATUS_DISCONNECTED, ConnectError::kLocalProcessNotResponding);
@@ -861,7 +888,14 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
         }
         if (serverReply.contains("HOLD:Waiting for hold release", Qt::CaseInsensitive))
         {
-            boost::asio::write(*stateVariables_.socket, boost::asio::buffer("state on all\n"), boost::asio::transfer_all(), write_error);
+            if (isSocksUdpForwarded() && stateVariables_.isHoldReleased)
+            {
+                stopAtRestartPause(write_error);
+            }
+            else
+            {
+                boost::asio::write(*stateVariables_.socket, boost::asio::buffer("state on all\n"), boost::asio::transfer_all(), write_error);
+            }
         }
         else if (serverReply.startsWith("END") && stateVariables_.bWasStateNotification)
         {
@@ -878,7 +912,7 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
         }
         else if (serverReply.contains("SUCCESS: bytecount interval changed", Qt::CaseInsensitive))
         {
-            boost::asio::write(*stateVariables_.socket, boost::asio::buffer("hold release\n"), boost::asio::transfer_all(), write_error);
+            sendHoldRelease(write_error);
         }
         else if (serverReply.contains("PASSWORD:Need 'Auth' username/password", Qt::CaseInsensitive))
         {
@@ -1061,6 +1095,13 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
 #ifdef Q_OS_WIN
                 adapterReadyTimer_.cancel();
 #endif
+                if (isSocksUdpForwarded())
+                {
+                    // This process ends at its next pause (stopAtRestartPause()). Bounded from here, so that
+                    // one that hangs before the pause ends too, and also after a wake, when ConnectionManager
+                    // leaves the connector alone.
+                    armKillTimer();
+                }
                 emit reconnecting();
             }
         }
@@ -1096,7 +1137,7 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
             {
                 qCInfo(LOG_CONNECTION) << "Localhost proxy (stunnel/wstunnel) connection refused, force-killing OpenVPN immediately";
                 // We are on the io_context worker thread; marshal stop() to the timer's (engine) thread.
-                QTimer::singleShot(0, &killControllerTimer_, SLOT(stop()));
+                disarmKillTimer();
                 helper_->executeTaskKill(kTargetOpenVpn);
                 setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
                 return;
@@ -1154,6 +1195,44 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
         qCInfo(LOG_CONNECTION) << "Read from openvpn socket connection failed, error:" << QString::fromStdString(err.message());
         setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
     }
+}
+
+void OpenVPNConnection::sendHoldRelease(boost::system::error_code &write_error)
+{
+    // OpenVPN UDP over SOCKS: one release per process, however often its trigger is answered (repeated, or
+    // late, in the pause of a restart), and none once the connection is stopping.
+    if (isSocksUdpForwarded())
+    {
+        if (stateVariables_.isHoldReleased)
+        {
+            qCWarning(LOG_CONNECTION) << "OpenVPN UDP over SOCKS: this process was already released once; not releasing it again";
+            return;
+        }
+        if (bStopThread_ || stateVariables_.bSigTermSent)
+        {
+            qCInfo(LOG_CONNECTION) << "OpenVPN UDP over SOCKS: the connection is stopping; not releasing the process";
+            return;
+        }
+    }
+    stateVariables_.isHoldReleased = true;
+    boost::asio::write(*stateVariables_.socket, boost::asio::buffer("hold release\n"), boost::asio::transfer_all(), write_error);
+}
+
+void OpenVPNConnection::stopAtRestartPause(boost::system::error_code &write_error)
+{
+    // OpenVPN UDP over SOCKS never restarts within one process: OpenVPN's soft restart can open the SOCKS
+    // control connection to the VPN server's own address (OpenVPN issue 379). The helper's --remap-usr1
+    // SIGHUP prevents that too; either one is enough. ConnectionManager reconnects with a new process.
+    armKillTimer();
+    if (stateVariables_.isRestartStopSent)
+    {
+        return;
+    }
+    qCInfo(LOG_CONNECTION) << "OpenVPN UDP over SOCKS: OpenVPN paused to restart; ending the process instead";
+    // Sent even if a stop was sent before: that one may have been taken before the restart.
+    boost::asio::write(*stateVariables_.socket, boost::asio::buffer("signal SIGTERM\n"), boost::asio::transfer_all(), write_error);
+    stateVariables_.isRestartStopSent = true;
+    stateVariables_.bSigTermSent = true;
 }
 
 void OpenVPNConnection::funcDisconnect()

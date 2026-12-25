@@ -136,6 +136,10 @@ private slots:
     void testWakeRedialAfterDisconnectCompletes();
     void testConnectorReconnectingWhileConnectingConsumesEndpoint();
     void testDuplicateConnectorErrorsConsumeOneEndpoint();
+    void testRestartThenProcessEndCountsOnce_data();
+    void testRestartThenProcessEndCountsOnce();
+    void testRestartThenProcessEndAfterWakeRedialsOnce();
+    void testUserStopDuringRestartStartsNoAttempt();
     void testOfflineTransitionsWhileDialed();
     void testOnlineChangePreDialIsNoOp();
     void testReconnectionCapExpiryDuringRestWait();

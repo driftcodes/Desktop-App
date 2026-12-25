@@ -1,3 +1,6 @@
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QMutex>
 #include <QSignalSpy>
 #include <QTcpServer>
 #include <QtTest>
@@ -1078,6 +1081,678 @@ void TestOpenVPNConnection::testSocksUdpNoResponseLine()
     QVERIFY(!OpenVPNConnection::isSocksUdpNoResponseLine(">LOG:1792769252,,TLS Error: TLS handshake failed"));
     QVERIFY(!OpenVPNConnection::isSocksUdpNoResponseLine(">LOG:1792769252,,VERIFY ERROR: depth=0, error=certificate has expired"));
     QVERIFY(!OpenVPNConnection::isSocksUdpNoResponseLine(">LOG:1792769252,,TLS Error: TLS object -> incoming plaintext read error"));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// OpenVPN UDP over SOCKS never restarts within one process (OpenVPN issue 379). These run the real connector
+// (its thread, timers and launch path) against a scripted helper and a scripted OpenVPN management interface.
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr char kHoldLine[] = ">HOLD:Waiting for hold release:0";
+constexpr char kReconnectingLine[] = ">STATE:1798231476,RECONNECTING,ping-restart,,,,,";
+constexpr char kBytecountAnswer[] = "SUCCESS: bytecount interval changed";
+constexpr char kRelease[] = "hold release";
+constexpr char kSigTerm[] = "signal SIGTERM";
+
+// OpenVPN's end of the management interface: a loopback TCP port, or (POSIX) the unix socket. Answers the
+// connector's commands as OpenVPN does, except where a test turns that off.
+class FakeOpenVpn : public QObject
+{
+public:
+    FakeOpenVpn()
+    {
+        connect(&server_, &Server::newConnection, this, [this]() {
+            socket_ = server_.nextPendingConnection();
+            connectionCount_++;
+            buffer_.clear();
+            connect(socket_.data(), &QIODevice::readyRead, this, &FakeOpenVpn::onReadyRead);
+            say(">INFO:OpenVPN Management Interface Version 6 -- type 'help' for more info");
+            say(kHoldLine);
+        });
+    }
+    ~FakeOpenVpn() override { disconnect(&server_, nullptr, this, nullptr); }
+
+    bool listen()
+    {
+#ifdef Q_OS_WIN
+        return server_.listen(QHostAddress::LocalHost, 0);
+#else
+        const QString path = QFileInfo(QString::fromUtf8(WS_OVPN_MGMT_SOCKET)).absoluteFilePath();
+        Server::removeServer(path);
+        return server_.listen(path);
+#endif
+    }
+    unsigned int port() const
+    {
+#ifdef Q_OS_WIN
+        return server_.serverPort();
+#else
+        return 0;
+#endif
+    }
+
+    void say(const QByteArray &line)
+    {
+        if (socket_) {
+            socket_->write(line + "\r\n");
+            socket_->flush();
+        }
+    }
+    // The process ends: the management connection closes.
+    void end()
+    {
+        if (socket_) {
+            socket_->close();
+            socket_->deleteLater();
+            socket_ = nullptr;
+        }
+    }
+    int count(const QByteArray &command) const { return commands_.count(command); }
+    int connectionCount() const { return connectionCount_; }
+    void setAnswersBytecount(bool value) { answersBytecount_ = value; }
+    void setEndsOnSigTerm(bool value) { endsOnSigTerm_ = value; }
+
+    // Waits until the connector has handled everything said so far: the answer to "log on" makes it send
+    // "bytecount 1" in every state, so one more of those is a barrier.
+    bool sync()
+    {
+        const bool wasAnswering = answersBytecount_;
+        answersBytecount_ = false;
+        const int before = count("bytecount 1");
+        say("SUCCESS: real-time log notification set to ON");
+        const bool isDone = QTest::qWaitFor([&]() { return count("bytecount 1") > before; }, 5000);
+        answersBytecount_ = wasAnswering;
+        return isDone;
+    }
+
+private:
+#ifdef Q_OS_WIN
+    using Server = QTcpServer;
+    using Socket = QTcpSocket;
+#else
+    using Server = QLocalServer;
+    using Socket = QLocalSocket;
+#endif
+
+    void onReadyRead()
+    {
+        if (!socket_) {
+            return;
+        }
+        // The connector sends its string literals with their terminating NUL; OpenVPN ignores it.
+        buffer_ += socket_->readAll().replace('\0', QByteArray());
+        for (int i = buffer_.indexOf('\n'); i >= 0; i = buffer_.indexOf('\n')) {
+            const QByteArray command = buffer_.left(i).trimmed();
+            buffer_.remove(0, i + 1);
+            commands_ << command;
+            if (command == "state on all") {
+                say("SUCCESS: real-time state notification set to ON");
+                say("END");
+            } else if (command == "log on") {
+                say("SUCCESS: real-time log notification set to ON");
+            } else if (command == "bytecount 1" && answersBytecount_) {
+                say(kBytecountAnswer);
+            } else if (command == kRelease) {
+                say("SUCCESS: hold release succeeded");
+            } else if (command == kSigTerm) {
+                say("SUCCESS: signal SIGTERM thrown");
+                if (endsOnSigTerm_) {
+                    end();
+                    return;
+                }
+            }
+        }
+    }
+
+    Server server_;
+    QPointer<Socket> socket_;
+    QByteArray buffer_;
+    QList<QByteArray> commands_;
+    int connectionCount_ = 0;
+    bool answersBytecount_ = true;
+    bool endsOnSigTerm_ = false;
+};
+
+// The helper: records the commands (they come from the connector's thread and from the owner's) and answers
+// the ones a launch needs. kSilent answers nothing, as while the helper restarts. kOlderVersion does not
+// know executeOpenVPNSocksUdp and answers that one with nothing.
+class ScriptedHelperBackend : public FakeHelperBackend
+{
+public:
+    enum class Mode { kNormal, kSilent, kOlderVersion };
+
+    std::string sendCmd(int cmdId, const std::string & /*data*/) override
+    {
+        QMutexLocker locker(&mutex_);
+        commands_ << cmdId;
+        if (mode_ == Mode::kSilent) {
+            return std::string();
+        }
+        switch (static_cast<HelperCommand>(cmdId)) {
+        case HelperCommand::executeOpenVPNSocksUdp:
+            if (mode_ == Mode::kOlderVersion) {
+                return std::string();
+            }
+            return launched();
+        case HelperCommand::executeOpenVPN:
+            return launched();
+        case HelperCommand::createOpenVpnAdapter:
+            return serializeResult(true);
+        case HelperCommand::getHelperInstanceId:
+            return serializeResult(std::string("instance-1"), false);
+        case HelperCommand::executeTaskKill:
+#ifdef Q_OS_WIN
+            return serializeResult(true, 0ul, std::wstring());
+#else
+            return serializeResult(true);
+#endif
+        default:
+            return std::string();
+        }
+    }
+    std::string restoredInstanceId() const override { return "instance-1"; }
+    bool isRestoreRequired() const override { return isRestoreRequired_; }
+
+    void setMode(Mode mode) { QMutexLocker locker(&mutex_); mode_ = mode; }
+    void setRestoreRequired(bool value) { isRestoreRequired_ = value; }
+    void setPort(unsigned int port) { QMutexLocker locker(&mutex_); port_ = port; }
+    int count(HelperCommand command) const { QMutexLocker locker(&mutex_); return commands_.count(static_cast<int>(command)); }
+    // The launches and the kills, in order.
+    QList<HelperCommand> launchesAndKills() const
+    {
+        QMutexLocker locker(&mutex_);
+        QList<HelperCommand> result;
+        for (int id : commands_) {
+            const auto command = static_cast<HelperCommand>(id);
+            if (command == HelperCommand::executeOpenVPN || command == HelperCommand::executeOpenVPNSocksUdp ||
+                command == HelperCommand::executeTaskKill) {
+                result << command;
+            }
+        }
+        return result;
+    }
+
+private:
+    std::string launched() const
+    {
+#ifdef Q_OS_WIN
+        // The connector checks that the management peer is the launched process: this one.
+        return serializeResult(true, port_, static_cast<unsigned long>(QCoreApplication::applicationPid()), std::string());
+#else
+        return serializeResult(true, std::string());
+#endif
+    }
+
+    mutable QMutex mutex_;
+    QList<int> commands_;
+    Mode mode_ = Mode::kNormal;
+    std::atomic<bool> isRestoreRequired_{false};
+    unsigned int port_ = 0;
+};
+
+// A connector ready to dial through a SOCKS5 proxy (prepare() and its proxy probe are tested above).
+struct RestartRig
+{
+    explicit RestartRig(types::Protocol protocol = types::Protocol::OPENVPN_UDP)
+        : backend(new ScriptedHelperBackend()),
+          helper(std::unique_ptr<IHelperBackend>(backend), log_utils::Logger::instance().getSpdLogger("basic")),
+          protocol(protocol),
+          conn(makeConnection())
+    {
+    }
+    ~RestartRig()
+    {
+        openVpn.end();
+        // The connector's thread ends with the management connection; its destructor waits for it.
+        (void)QTest::qWaitFor([this]() { return conn->isDisconnected(); }, 5000);
+    }
+
+    std::unique_ptr<OpenVPNConnection> makeConnection()
+    {
+        OpenVpnSessionParams params = makeSocksSessionParams(1080, "", "");
+        params.isSocksUdpEnabled = true;
+        return std::make_unique<OpenVPNConnection>(nullptr, &helper, protocol, params);
+    }
+
+    ScriptedHelperBackend *backend;
+    Helper helper;
+    types::Protocol protocol;
+    FakeOpenVpn openVpn;
+    std::unique_ptr<OpenVPNConnection> conn;
+};
+
+#define START_RIG(rig)                                                                                   \
+    do {                                                                                                 \
+        if (!(rig).openVpn.listen()) {                                                                   \
+            QSKIP("the management socket's path is not writable for this user (a privileged directory)"); \
+        }                                                                                                \
+        (rig).backend->setPort((rig).openVpn.port());                                                    \
+        dial(*(rig).conn, (rig).protocol);                                                               \
+    } while (0)
+
+} // namespace
+
+void TestOpenVPNConnection::dial(OpenVPNConnection &conn, types::Protocol protocol)
+{
+    conn.descr_ = makeUdpDescr();
+    conn.descr_.protocol = protocol;
+    conn.config_ = "dev tun\n";
+    conn.startConnect();
+}
+
+void TestOpenVPNConnection::testSocksUdpIsOffByDefault()
+{
+    QVERIFY(!OpenVpnSessionParams().isSocksUdpEnabled);
+    OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, makeSocksSessionParams(1080, "", ""));
+    conn.descr_ = makeUdpDescr();
+    QVERIFY(!conn.isSocksUdpForwarded());
+}
+
+void TestOpenVPNConnection::testSocksUdpLaunchHasItsOwnCommand()
+{
+    // The restart protection is the helper's; an older helper does not know this command (it launches nothing).
+    {
+        RestartRig rig;
+        START_RIG(rig);
+        QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+        QCOMPARE(rig.backend->count(HelperCommand::executeOpenVPNSocksUdp), 1);
+        QCOMPARE(rig.backend->count(HelperCommand::executeOpenVPN), 0);
+    }
+    {
+        RestartRig rig(types::Protocol::OPENVPN_TCP);
+        START_RIG(rig);
+        QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+        QCOMPARE(rig.backend->count(HelperCommand::executeOpenVPNSocksUdp), 0);
+        QCOMPARE(rig.backend->count(HelperCommand::executeOpenVPN), 1);
+    }
+}
+
+void TestOpenVPNConnection::testSocksUdpOneReleasePerProcess()
+{
+    RestartRig rig;
+    rig.openVpn.setEndsOnSigTerm(false);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+
+    // Repeated answers while it runs.
+    rig.openVpn.say(kBytecountAnswer);
+    rig.openVpn.say(kBytecountAnswer);
+    QVERIFY(rig.openVpn.sync());
+    QCOMPARE(rig.openVpn.count(kRelease), 1);
+
+    // A late one between the restart and its pause, and one during the pause (the one that freed the
+    // process, and led to a direct connection, in the loopback tests).
+    rig.openVpn.say(kReconnectingLine);
+    rig.openVpn.say(kBytecountAnswer);
+    rig.openVpn.say(kHoldLine);
+    rig.openVpn.say(kBytecountAnswer);
+    QVERIFY(rig.openVpn.sync());
+    QCOMPARE(rig.openVpn.count(kRelease), 1);
+}
+
+void TestOpenVPNConnection::testSocksUdpSecondPauseEndsProcess()
+{
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    QSignalSpy reconnectingSpy(rig.conn.get(), &IConnection::reconnecting);
+    QSignalSpy errorSpy(rig.conn.get(), &IConnection::error);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+
+    // No startDisconnect(): after a wake, ConnectionManager leaves the connector alone.
+    rig.openVpn.say(kReconnectingLine);
+    rig.openVpn.say(kHoldLine);
+    rig.openVpn.say(kHoldLine);
+    QVERIFY(rig.openVpn.sync());
+    QCOMPARE(rig.openVpn.count(kSigTerm), 1);
+    QCOMPARE(rig.openVpn.count("state on all"), 1);
+    QCOMPARE(rig.openVpn.count(kRelease), 1);
+    QCOMPARE(reconnectingSpy.count(), 1);
+    QCOMPARE(disconnectedSpy.count(), 0);
+
+    rig.openVpn.end();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QTest::qWait(20);
+    QCOMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QVERIFY(!rig.conn->killControllerTimer_.isActive());
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 0);
+}
+
+void TestOpenVPNConnection::testOtherSessionsReleaseEveryPause()
+{
+    // OpenVPN TCP through the same proxy restarts within its process, as before.
+    RestartRig rig(types::Protocol::OPENVPN_TCP);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+
+    rig.openVpn.say(kReconnectingLine);
+    QVERIFY(rig.openVpn.sync());
+    QTest::qWait(20);
+    QVERIFY(!rig.conn->killControllerTimer_.isActive());
+
+    rig.openVpn.say(kHoldLine);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 2);
+    QCOMPARE(rig.openVpn.count("state on all"), 2);
+    QCOMPARE(rig.openVpn.count(kSigTerm), 0);
+}
+
+void TestOpenVPNConnection::testSocksUdpNewProcessIsReleasedAgain()
+{
+    // Same connector, second process: its own release, and nothing of the first run's timer.
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.say(kReconnectingLine);
+    QTRY_VERIFY(rig.conn->killControllerTimer_.isActive());
+    rig.openVpn.end();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+
+    rig.conn->killControllerTimer_.start(30);  // as if the first run's were still counting
+    dial(*rig.conn, rig.protocol);
+    QTRY_COMPARE(rig.openVpn.connectionCount(), 2);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 2);
+    QTest::qWait(100);
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 0);
+    QCOMPARE(disconnectedSpy.count(), 1);
+}
+
+void TestOpenVPNConnection::testSocksUdpHangIsKilled_data()
+{
+    QTest::addColumn<bool>("reachesPause");
+    QTest::newRow("hangs after RECONNECTING, before the pause") << false;
+    QTest::newRow("pauses and ignores the stop") << true;
+}
+
+void TestOpenVPNConnection::testSocksUdpHangIsKilled()
+{
+    // Without a startDisconnect(), as after a wake: the connector bounds the process itself.
+    QFETCH(bool, reachesPause);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 3, 0)
+    // "Timers cannot be started from another thread" and the like.
+    QTest::failOnWarning(QRegularExpression("[Tt]imers? cannot be"));
+#endif
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    QVERIFY(!rig.conn->killControllerTimer_.isActive());
+
+    rig.openVpn.say(kReconnectingLine);
+    if (reachesPause) {
+        rig.openVpn.say(kHoldLine);
+        QTRY_COMPARE(rig.openVpn.count(kSigTerm), 1);
+    }
+    QTRY_VERIFY(rig.conn->killControllerTimer_.isActive());
+    QCOMPARE(rig.conn->killControllerTimer_.interval(), OpenVPNConnection::KILL_TIMEOUT);
+    QCOMPARE(rig.conn->killControllerTimer_.thread(), QThread::currentThread());
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 0);
+
+    // Neither another pause nor ConnectionManager's own stop extends it.
+    const int remaining = rig.conn->killControllerTimer_.remainingTime();
+    QTest::qWait(30);
+    rig.openVpn.say(kHoldLine);
+    QVERIFY(rig.openVpn.sync());
+    QCoreApplication::processEvents();
+    rig.conn->startDisconnect();
+    QVERIFY(rig.conn->killControllerTimer_.remainingTime() < remaining);
+
+    rig.conn->killControllerTimer_.start(1);  // not the whole 10 s
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 1);
+    QCOMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.end();  // killed
+    QTest::qWait(50);
+    QCOMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 1);
+}
+
+void TestOpenVPNConnection::testLateKillTimerRequestsAreDropped()
+{
+    RestartRig rig;
+    OpenVPNConnection &conn = *rig.conn;
+
+    // Queued by a run that has ended meanwhile.
+    conn.currentState_ = OpenVPNConnection::STATUS_CONNECTED_TO_SOCKET;
+    conn.armKillTimer();
+    conn.currentState_ = OpenVPNConnection::STATUS_DISCONNECTED;
+    QCoreApplication::processEvents();
+    QVERIFY(!conn.killControllerTimer_.isActive());
+
+    // Queued by an earlier run while a newer one is up.
+    conn.currentState_ = OpenVPNConnection::STATUS_CONNECTED_TO_SOCKET;
+    conn.armKillTimer();
+    ++conn.runNumber_;
+    QCoreApplication::processEvents();
+    QVERIFY(!conn.killControllerTimer_.isActive());
+
+    // An earlier run's "stop the timer" does not take the newer run's timer away; the run's own does.
+    conn.disarmKillTimer();
+    ++conn.runNumber_;
+    conn.killControllerTimer_.start(OpenVPNConnection::KILL_TIMEOUT);
+    QCoreApplication::processEvents();
+    QVERIFY(conn.killControllerTimer_.isActive());
+    conn.disarmKillTimer();
+    QCoreApplication::processEvents();
+    QVERIFY(!conn.killControllerTimer_.isActive());
+
+    // Expires after its run ended: no kill, which could end a newer connector's process.
+    conn.currentState_ = OpenVPNConnection::STATUS_DISCONNECTED;
+    conn.killControllerTimer_.start(1);
+    QTRY_VERIFY(!conn.killControllerTimer_.isActive());
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 0);
+
+    // Queued by a connector that is deleted before it is delivered.
+    {
+        std::unique_ptr<OpenVPNConnection> retired = rig.makeConnection();
+        retired->currentState_ = OpenVPNConnection::STATUS_CONNECTED_TO_SOCKET;
+        retired->armKillTimer();
+    }
+    QTest::qWait(20);
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 0);
+}
+
+void TestOpenVPNConnection::testSocksUdpCancelAroundRestart_data()
+{
+    QTest::addColumn<QString>("when");
+    QTest::addColumn<int>("releases");
+    QTest::addColumn<int>("stops");
+    QTest::newRow("in the first pause") << "first pause" << 0 << 1;
+    QTest::newRow("before the restart, not acted on") << "before restart" << 1 << 2;
+    QTest::newRow("between the restart and its pause") << "before pause" << 1 << 1;
+    QTest::newRow("in the restart's pause") << "in pause" << 1 << 1;
+}
+
+void TestOpenVPNConnection::testSocksUdpCancelAroundRestart()
+{
+    QFETCH(QString, when);
+    QFETCH(int, releases);
+    QFETCH(int, stops);
+
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    rig.openVpn.setAnswersBytecount(when != "first pause");
+    START_RIG(rig);
+
+    if (when == "first pause") {
+        QTRY_COMPARE(rig.openVpn.count("bytecount 1"), 1);
+        rig.conn->startDisconnect();
+        rig.openVpn.say(kBytecountAnswer);  // would release it
+    } else {
+        QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+        if (when == "before restart") {
+            rig.conn->startDisconnect();
+            QTRY_COMPARE(rig.openVpn.count(kSigTerm), 1);
+        }
+        rig.openVpn.say(kReconnectingLine);
+        QVERIFY(rig.openVpn.sync());
+        if (when == "before pause") {
+            rig.conn->startDisconnect();
+            QVERIFY(rig.openVpn.sync());
+            QCOMPARE(rig.openVpn.count(kSigTerm), 0);  // OpenVPN takes it at the pause
+        }
+        rig.openVpn.say(kHoldLine);
+        QVERIFY(rig.openVpn.sync());
+        if (when == "in pause") {
+            rig.conn->startDisconnect();
+        }
+        rig.openVpn.say(kBytecountAnswer);
+    }
+    QVERIFY(rig.openVpn.sync());
+    QTRY_COMPARE(rig.openVpn.count(kSigTerm), stops);
+    QCOMPARE(rig.openVpn.count(kRelease), releases);
+    QVERIFY(rig.conn->killControllerTimer_.isActive());
+
+    rig.openVpn.end();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QTest::qWait(20);
+    QCOMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(rig.openVpn.connectionCount(), 1);
+    QCOMPARE(rig.backend->count(HelperCommand::executeOpenVPNSocksUdp), 1);
+    QVERIFY(!rig.conn->killControllerTimer_.isActive());
+}
+
+void TestOpenVPNConnection::testSocksUdpRestartWhileHelperRestarts()
+{
+    // The stop goes over the management connection: no helper is needed for it.
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.backend->setMode(ScriptedHelperBackend::Mode::kSilent);
+    rig.openVpn.setEndsOnSigTerm(true);
+    rig.openVpn.say(kReconnectingLine);
+    rig.openVpn.say(kHoldLine);
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(rig.openVpn.count(kSigTerm), 1);
+    QCOMPARE(rig.openVpn.count(kRelease), 1);
+    QCOMPARE(rig.backend->count(HelperCommand::executeTaskKill), 0);
+}
+
+void TestOpenVPNConnection::testSocksUdpUnconfirmedKillPrecedesNextLaunch()
+{
+    // It hangs while the helper restarts: the kill gets no answer, so it may still run. The next launch
+    // (another connector's) ends it first. The macOS and Linux helpers do that before every launch.
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.say(kReconnectingLine);
+    QTRY_VERIFY(rig.conn->killControllerTimer_.isActive());
+    rig.backend->setMode(ScriptedHelperBackend::Mode::kSilent);
+    rig.conn->killControllerTimer_.start(1);
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    rig.openVpn.end();
+
+    rig.backend->setMode(ScriptedHelperBackend::Mode::kNormal);
+    rig.conn = rig.makeConnection();
+    dial(*rig.conn, rig.protocol);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 2);
+#ifdef Q_OS_WIN
+    const QList<HelperCommand> expected{HelperCommand::executeOpenVPNSocksUdp, HelperCommand::executeTaskKill,
+                                        HelperCommand::executeTaskKill, HelperCommand::executeOpenVPNSocksUdp};
+    QCOMPARE(rig.backend->launchesAndKills(), expected);
+#endif
+}
+
+void TestOpenVPNConnection::testSocksUdpWithOlderHelperIsNotLaunched()
+{
+    // The helper does not know the command: an error after the bounded retries, never the ordinary launch.
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    QSignalSpy errorSpy(rig.conn.get(), &IConnection::error);
+    rig.backend->setMode(ScriptedHelperBackend::Mode::kOlderVersion);
+    START_RIG(rig);
+    QTRY_COMPARE_WITH_TIMEOUT(errorSpy.count(), 1, 10000);
+    QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kLocalProcessLaunchFailure);
+    QCOMPARE(disconnectedSpy.count(), 0);
+    QVERIFY(!rig.conn->isEndedByHelperRecovery());
+    QCOMPARE(rig.backend->count(HelperCommand::executeOpenVPNSocksUdp), 3);
+    QCOMPARE(rig.backend->count(HelperCommand::executeOpenVPN), 0);
+    QCOMPARE(rig.openVpn.connectionCount(), 0);
+}
+
+#ifdef Q_OS_WIN
+void TestOpenVPNConnection::testSocksUdpLaunchWhileHelperRestartsIsARecovery()
+{
+    // The same empty answer from a helper that restarted and has not this client's state yet: held for the
+    // restore, as for any session, not reported as a version mismatch.
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    QSignalSpy errorSpy(rig.conn.get(), &IConnection::error);
+    rig.backend->setMode(ScriptedHelperBackend::Mode::kOlderVersion);
+    rig.backend->setRestoreRequired(true);
+    START_RIG(rig);
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QVERIFY(rig.conn->isEndedByHelperRecovery());
+}
+#endif
+
+void TestOpenVPNConnection::testGenuineEndsAreUnchanged_data()
+{
+    QTest::addColumn<int>("protocol");
+    QTest::addColumn<QByteArray>("reason");
+    const QList<QByteArray> reasons{"ping-exit", "inactive", "session-timeout", "server-pushed-halt", "auth-failure",
+                                    "exit-with-notification"};
+    for (const QByteArray &reason : reasons) {
+        QTest::addRow("UDP over SOCKS, %s", reason.constData()) << (int)types::Protocol::OPENVPN_UDP << reason;
+        QTest::addRow("TCP over SOCKS, %s", reason.constData()) << (int)types::Protocol::OPENVPN_TCP << reason;
+    }
+}
+
+void TestOpenVPNConnection::testGenuineEndsAreUnchanged()
+{
+    // OpenVPN ends itself: one disconnected(), and nothing that reads as a restart or an error.
+    QFETCH(int, protocol);
+    QFETCH(QByteArray, reason);
+    RestartRig rig{types::Protocol(protocol)};
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    QSignalSpy reconnectingSpy(rig.conn.get(), &IConnection::reconnecting);
+    QSignalSpy errorSpy(rig.conn.get(), &IConnection::error);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.say(">STATE:1798231476,EXITING," + reason + ",,,,,");
+    QVERIFY(rig.openVpn.sync());
+    QVERIFY(!rig.conn->killControllerTimer_.isActive());
+    rig.openVpn.end();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(reconnectingSpy.count(), 0);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(rig.openVpn.count(kSigTerm), 0);
+}
+
+void TestOpenVPNConnection::testAuthFailureIsUnchanged()
+{
+    RestartRig rig;
+    QSignalSpy errorSpy(rig.conn.get(), &IConnection::error);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.say(">PASSWORD:Verification Failed: 'Auth'");
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kAuthFailure);
+    QTRY_COMPARE(rig.openVpn.count(kSigTerm), 1);
+}
+
+void TestOpenVPNConnection::testSocksUdpReloadFailureEndsAttempt()
+{
+    // OpenVPN reads its config again for the restart and cannot: it exits before the pause.
+    RestartRig rig;
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    QSignalSpy reconnectingSpy(rig.conn.get(), &IConnection::reconnecting);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.say(kReconnectingLine);
+    rig.openVpn.say(">LOG:1798231476,F,Error opening configuration file: config.ovpn");
+    rig.openVpn.end();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(reconnectingSpy.count(), 1);
+    QTest::qWait(20);
+    QVERIFY(!rig.conn->killControllerTimer_.isActive());
+    QCOMPARE(rig.openVpn.count(kRelease), 1);
 }
 
 QTEST_MAIN(TestOpenVPNConnection)

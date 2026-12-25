@@ -144,6 +144,11 @@ private:
         bool bSigTermSent;
         bool bNeedSendSigTerm;
 
+        // OpenVPN UDP over SOCKS: this process got its one "hold release", and was told to stop at the
+        // pause of a restart. They belong to the process: only a new launch clears them.
+        bool isHoldReleased;
+        bool isRestartStopSent;
+
         bool bFirstCalcStat;
         quint64 prevBytesRcved;
         quint64 prevBytesXmited;
@@ -175,6 +180,8 @@ private:
             bWasSocketConnected = false;
             bNeedSendSigTerm = false;
             isAcceptSigTermCommand_ = false;
+            isHoldReleased = false;
+            isRestartStopSent = false;
         }
     };
 
@@ -185,7 +192,14 @@ private:
     std::atomic<bool> isFullIpv4Tunnel_{false};
 
     static constexpr int KILL_TIMEOUT = 10000;
+    // Lives on, and is only touched from, the thread that owns this object; the connection thread uses
+    // armKillTimer() and disarmKillTimer(), which queue there.
     QTimer killControllerTimer_;
+    // Counts the runs of this connector (startConnect()). A queued timer request carries the run it was made
+    // in and is dropped in any other: a late one must not reach a newer OpenVPN process.
+    std::atomic<quint64> runNumber_{0};
+    void armKillTimer();
+    void disarmKillTimer();
 
     AdapterGatewayInfo connectionAdapterInfo_;
 
@@ -203,6 +217,9 @@ private:
     void funcConnectToOpenVPN(const boost::system::error_code& err);
     void handleRead(const boost::system::error_code& err, size_t bytes_transferred);
     void funcDisconnect();
+    // The only place that sends "hold release" (see stopAtRestartPause()).
+    void sendHoldRelease(boost::system::error_code &write_error);
+    void stopAtRestartPause(boost::system::error_code &write_error);
 
     void checkErrorAndContinue(boost::system::error_code &write_error, bool bWithAsyncReadCall);
     void emitAuthErrorAndSigTerm(boost::system::error_code &write_error);
