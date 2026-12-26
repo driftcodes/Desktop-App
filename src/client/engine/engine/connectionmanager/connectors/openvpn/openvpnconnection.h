@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <memory>
+#include <string>
 
 #include "engine/connectionmanager/connectors/iconnection.h"
 #include "engine/connectionmanager/connectors/openvpn/openvpnsessionparams.h"
@@ -32,6 +33,7 @@ public:
     void startConnect() override;
     void startDisconnect() override;
     bool isDisconnected() const override;
+    void waitForDisconnect() override;
     bool isAllowFirewallAfterConnectionRuntime() const override;
 
     void continueWithUserInput(const UserInputResponse &response) override;
@@ -56,13 +58,28 @@ private:
     StunnelManager *stunnelManager_;
     WstunnelManager *wstunnelManager_;
     std::atomic<bool> bStopThread_;
+    // The kill timer's kill was requested in this run; set before it is sent.
+    std::atomic<bool> isKillRequested_{false};
 
-    boost::asio::io_context io_context_;
-    boost::asio::steady_timer connectRetryTimer_;
+    // The event loop of one run (startConnect()) and its timers. A new run gets a new one, created while no
+    // connection thread runs: whatever the previous run left queued or pending is discarded with its loop and
+    // never runs in a later run. Never restarted: once stopped (reportRunEnded()) the run is over, also when
+    // the connection thread had not entered the loop yet.
+    struct RunLoop
+    {
+        boost::asio::io_context io;
+        boost::asio::steady_timer connectRetryTimer{io};
 #ifdef Q_OS_WIN
-    // Holds connected() back until the adapter address is Preferred; see NetworkUtils_win::kAddressPreferredMaxWaitMs.
-    boost::asio::steady_timer adapterReadyTimer_;
+        // Holds connected() back until the adapter address is Preferred; see NetworkUtils_win::kAddressPreferredMaxWaitMs.
+        boost::asio::steady_timer adapterReadyTimer{io};
+#endif
+    };
+    std::unique_ptr<RunLoop> runLoop_;
+#ifdef Q_OS_WIN
     QElapsedTimer adapterReadyElapsed_;
+#else
+    // OpenVPN's management socket. A member so that the tests use one of their own, never the installed app's.
+    std::string managementSocketPath_ = WS_OVPN_MGMT_SOCKET;
 #endif
 
     QString config_;
@@ -86,6 +103,15 @@ private:
     std::atomic<CONNECTION_STATUS> currentState_;
 
     void setCurrentState(CONNECTION_STATUS state);
+    // The connection thread's transitions within a run. false, and no change, when the run was reported as
+    // ended meanwhile (the kill timer, on the owner's thread): the caller returns.
+    bool advanceState(CONNECTION_STATUS state);
+    // Sets STATUS_DISCONNECTED and stops the run's loop, so that the connection thread ends whether or not
+    // OpenVPN closes its management connection. false: this run's end was reported before.
+    bool reportRunEnded();
+    // Ends the connection thread, in a bounded time, and discards what the run left (owner's thread).
+    void endRun();
+    void discardRunLoop();
     void setCurrentStateAndEmitDisconnected(CONNECTION_STATUS state);
     void setCurrentStateAndEmitError(CONNECTION_STATUS state, ConnectError err);
     CONNECTION_STATUS getCurrentState() const;

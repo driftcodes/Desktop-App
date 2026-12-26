@@ -37,10 +37,7 @@
 
 OpenVPNConnection::OpenVPNConnection(QObject *parent, Helper *helper, types::Protocol protocol, const OpenVpnSessionParams &sessionParams) :
     IConnection(parent, protocol), helper_(helper), sessionParams_(sessionParams),
-    bStopThread_(false), connectRetryTimer_(io_context_),
-#ifdef Q_OS_WIN
-    adapterReadyTimer_(io_context_),
-#endif
+    bStopThread_(false), runLoop_(std::make_unique<RunLoop>()),
     currentState_(STATUS_DISCONNECTED),
     privKeyPassword_("")
 {
@@ -63,7 +60,9 @@ OpenVPNConnection::OpenVPNConnection(QObject *parent, Helper *helper, types::Pro
 
 OpenVPNConnection::~OpenVPNConnection()
 {
-    wait();
+    // Nobody listens to a connector being deleted.
+    blockSignals(true);
+    endRun();
     // Backstop for a connector deleted without teardown(); killProcess is a no-op if nothing was spawned.
     stunnelManager_->killProcess();
     wstunnelManager_->killProcess();
@@ -367,8 +366,10 @@ void OpenVPNConnection::startConnect()
     qCDebug(LOG_CONNECTION) << "connectOVPN";
 
     bStopThread_ = true;
-    wait();
+    endRun();
+    runLoop_ = std::make_unique<RunLoop>();
     bStopThread_ = false;
+    isKillRequested_ = false;
     // Whatever the previous run queued or started for its own process ends here.
     ++runNumber_;
     killControllerTimer_.stop();
@@ -398,8 +399,41 @@ void OpenVPNConnection::startDisconnect()
         }
 
         bStopThread_ = true;
-        boost::asio::post(io_context_, boost::bind( &OpenVPNConnection::funcDisconnect, this));
+        boost::asio::post(runLoop_->io, boost::bind( &OpenVPNConnection::funcDisconnect, this));
     }
+}
+
+void OpenVPNConnection::waitForDisconnect()
+{
+    // ConnectionManager polls this without an event loop while the computer goes to sleep, so the kill timer
+    // cannot fire: a process that ignores the stop is ended here once its time is up.
+    if (killControllerTimer_.isActive() && killControllerTimer_.remainingTime() == 0) {
+        onKillControllerTimer();
+    }
+}
+
+void OpenVPNConnection::endRun()
+{
+    if (isRunning() && !isDisconnected()) {
+        // Deleted before the run ended (ConnectionManager::blockingDisconnect gave up waiting): the process is
+        // asked to stop and gets the rest of the kill timer's time, which cannot fire while this thread waits.
+        startDisconnect();
+        if (!wait(QDeadlineTimer(qBound(0, killControllerTimer_.remainingTime(), KILL_TIMEOUT)))) {
+            onKillControllerTimer();
+        }
+    }
+    // The loop is stopped or has nothing left to do; what remains is the run's cleanup with the helper, whose
+    // calls are bounded by the helper backend.
+    wait();
+    discardRunLoop();
+}
+
+void OpenVPNConnection::discardRunLoop()
+{
+    // In this order: the socket's pending operations use the loop and the buffer.
+    stateVariables_.socket.reset();
+    runLoop_.reset();
+    stateVariables_.buffer.reset();
 }
 
 bool OpenVPNConnection::isDisconnected() const
@@ -431,19 +465,19 @@ void OpenVPNConnection::continueWithUsernameAndPassword(const QString &username,
 {
     username_ = username;
     password_ = password;
-    boost::asio::post(io_context_, boost::bind( &OpenVPNConnection::continueWithUsernameImpl, this));
+    boost::asio::post(runLoop_->io, boost::bind( &OpenVPNConnection::continueWithUsernameImpl, this));
 }
 
 void OpenVPNConnection::continueWithPassword(const QString &password)
 {
     password_ = password;
-    boost::asio::post(io_context_, boost::bind( &OpenVPNConnection::continueWithPasswordImpl, this));
+    boost::asio::post(runLoop_->io, boost::bind( &OpenVPNConnection::continueWithPasswordImpl, this));
 }
 
 void OpenVPNConnection::continueWithPrivKeyPassword(const QString &password)
 {
     privKeyPassword_ = password;
-    boost::asio::post(io_context_, boost::bind( &OpenVPNConnection::continueWithPrivKeyPasswordImpl, this));
+    boost::asio::post(runLoop_->io, boost::bind( &OpenVPNConnection::continueWithPrivKeyPasswordImpl, this));
 }
 
 void OpenVPNConnection::setCurrentState(CONNECTION_STATUS state)
@@ -453,10 +487,32 @@ void OpenVPNConnection::setCurrentState(CONNECTION_STATUS state)
 
 void OpenVPNConnection::setCurrentStateAndEmitDisconnected(OpenVPNConnection::CONNECTION_STATUS state)
 {
-    if (currentState_.exchange(state) != STATUS_DISCONNECTED) {
+    WS_ASSERT(state == STATUS_DISCONNECTED);
+    if (reportRunEnded()) {
         disarmKillTimer();
         emit disconnected();
     }
+}
+
+bool OpenVPNConnection::advanceState(CONNECTION_STATUS state)
+{
+    CONNECTION_STATUS current = currentState_.load();
+    while (current != STATUS_DISCONNECTED) {
+        if (currentState_.compare_exchange_weak(current, state)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool OpenVPNConnection::reportRunEnded()
+{
+    if (currentState_.exchange(STATUS_DISCONNECTED) == STATUS_DISCONNECTED) {
+        return false;
+    }
+    // From either thread. The connection thread finishes the handler it is in and leaves the loop.
+    runLoop_->io.stop();
+    return true;
 }
 
 void OpenVPNConnection::armKillTimer()
@@ -479,8 +535,10 @@ void OpenVPNConnection::disarmKillTimer()
 
 void OpenVPNConnection::setCurrentStateAndEmitError(OpenVPNConnection::CONNECTION_STATUS state, ConnectError err)
 {
-    currentState_ = state;
-    emit error(err);
+    WS_ASSERT(state == STATUS_DISCONNECTED);
+    if (reportRunEnded()) {
+        emit error(err);
+    }
 }
 
 QString OpenVPNConnection::takeConnectErrorDetail()
@@ -579,21 +637,22 @@ void OpenVPNConnection::run()
     helper_->setOpenVpnDcoMode(useDCODriver);
 #endif
 
-    io_context_.restart();
 #ifdef Q_OS_WIN
     if (!adapterCreated) {
         // Fail through the io_context instead of returning, so the teardown below still runs and
         // removes anything tapctl may have half-created.
-        boost::asio::post(io_context_, boost::bind(&OpenVPNConnection::funcFailAdapterSetup, this));
+        boost::asio::post(runLoop_->io, boost::bind(&OpenVPNConnection::funcFailAdapterSetup, this));
     } else if (!isDnsLeakFilterInPlace) {
-        boost::asio::post(io_context_, boost::bind(&OpenVPNConnection::funcFailDnsLeakFilter, this));
+        boost::asio::post(runLoop_->io, boost::bind(&OpenVPNConnection::funcFailDnsLeakFilter, this));
     } else {
-        boost::asio::post(io_context_, boost::bind(&OpenVPNConnection::funcRunOpenVPN, this));
+        boost::asio::post(runLoop_->io, boost::bind(&OpenVPNConnection::funcRunOpenVPN, this));
     }
 #else
-    boost::asio::post(io_context_, boost::bind( &OpenVPNConnection::funcRunOpenVPN, this));
+    boost::asio::post(runLoop_->io, boost::bind( &OpenVPNConnection::funcRunOpenVPN, this));
 #endif
-    io_context_.run();
+    runLoop_->io.run();
+    // The run is over: OpenVPN's end of the management connection sees it close now.
+    stateVariables_.socket.reset();
 
 #ifdef Q_OS_WIN
     if (!isProxyForwarded()) {
@@ -616,6 +675,7 @@ void OpenVPNConnection::onKillControllerTimer()
     qCInfo(LOG_CONNECTION) << "openvpn process not finished after " << KILL_TIMEOUT << "ms";
     qCInfo(LOG_CONNECTION) << "kill the openvpn process";
     killControllerTimer_.stop();
+    isKillRequested_ = true;
 #ifdef Q_OS_WIN
     helper_->executeTaskKill(kTargetOpenVpn);
 #else
@@ -623,6 +683,8 @@ void OpenVPNConnection::onKillControllerTimer()
     helper_posix->executeTaskKill(kTargetOpenVpn);
 #endif
 
+    // Also when the kill was not confirmed: the connection thread must not wait for a process that may never
+    // close its management connection. The next launch ends that process first (the helper's launch outcome).
     setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
 }
 
@@ -689,6 +751,13 @@ void OpenVPNConnection::funcRunOpenVPN()
     qCInfo(LOG_CONNECTION) << "ran openvpn process";
 #endif
 
+    if (isKillRequested_) {
+        // The kill timer ended this run while the launch was under way; its kill may have come before the launch.
+        qCInfo(LOG_CONNECTION) << "The connection ended during the launch; ending the OpenVPN it started";
+        helper_->executeTaskKill(kTargetOpenVpn);
+        return;
+    }
+
     asyncConnectToManagementSocket();
 }
 
@@ -738,8 +807,8 @@ void OpenVPNConnection::waitForAdapterReady(const boost::system::error_code &err
     const bool isPreferred = NetworkUtils_win::isIpv4AddressPreferred(connectionAdapterInfo_.ifIndex(),
                                                                       connectionAdapterInfo_.adapterIpV4());
     if (!isPreferred && adapterReadyElapsed_.elapsed() < NetworkUtils_win::kAddressPreferredMaxWaitMs) {
-        adapterReadyTimer_.expires_after(std::chrono::milliseconds(NetworkUtils_win::kAddressPreferredPollMs));
-        adapterReadyTimer_.async_wait(boost::bind(&OpenVPNConnection::waitForAdapterReady, this, boost::asio::placeholders::error));
+        runLoop_->adapterReadyTimer.expires_after(std::chrono::milliseconds(NetworkUtils_win::kAddressPreferredPollMs));
+        runLoop_->adapterReadyTimer.async_wait(boost::bind(&OpenVPNConnection::waitForAdapterReady, this, boost::asio::placeholders::error));
         return;
     }
 
@@ -756,9 +825,9 @@ void OpenVPNConnection::asyncConnectToManagementSocket()
     endpoint.port(stateVariables_.openVpnPort);
     endpoint.address(boost::asio::ip::make_address("127.0.0.1"));
 #else
-    boost::asio::local::stream_protocol::endpoint endpoint(WS_OVPN_MGMT_SOCKET);
+    boost::asio::local::stream_protocol::endpoint endpoint(managementSocketPath_);
 #endif
-    stateVariables_.socket.reset(new ManagementSocket(io_context_));
+    stateVariables_.socket.reset(new ManagementSocket(runLoop_->io));
     stateVariables_.socket->async_connect(endpoint, boost::bind(&OpenVPNConnection::funcConnectToOpenVPN, this,
                                                                 boost::asio::placeholders::error));
 }
@@ -820,7 +889,9 @@ void OpenVPNConnection::funcConnectToOpenVPN(const boost::system::error_code& er
         }
 #endif
         qCInfo(LOG_CONNECTION) << "Program connected to openvpn socket";
-        setCurrentState(STATUS_CONNECTED_TO_SOCKET);
+        if (!advanceState(STATUS_CONNECTED_TO_SOCKET)) {
+            return;
+        }
         stateVariables_.buffer.reset(new boost::asio::streambuf());
         boost::asio::async_read_until(*stateVariables_.socket, *stateVariables_.buffer, "\n",
                 boost::bind(&OpenVPNConnection::handleRead, this,
@@ -848,9 +919,9 @@ void OpenVPNConnection::funcConnectToOpenVPN(const boost::system::error_code& er
         // unix-domain connect() while OpenVPN is still binding its socket), so re-arming with no
         // delay would busy-spin the io_context thread until the timeout above. Use an async timer
         // rather than a blocking sleep so the event loop stays responsive.
-        connectRetryTimer_.expires_after(std::chrono::milliseconds(MANAGEMENT_SOCKET_RETRY_DELAY_MS));
-        connectRetryTimer_.async_wait(boost::bind(&OpenVPNConnection::retryConnectToManagementSocket, this,
-                                                  boost::asio::placeholders::error));
+        runLoop_->connectRetryTimer.expires_after(std::chrono::milliseconds(MANAGEMENT_SOCKET_RETRY_DELAY_MS));
+        runLoop_->connectRetryTimer.async_wait(boost::bind(&OpenVPNConnection::retryConnectToManagementSocket, this,
+                                                           boost::asio::placeholders::error));
     }
 }
 
@@ -872,6 +943,9 @@ void OpenVPNConnection::retryConnectToManagementSocket(const boost::system::erro
 void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t bytes_transferred)
 {
     Q_UNUSED(bytes_transferred);
+    if (isDisconnected()) {
+        return;  // this run's end was reported while the line was on its way
+    }
     if (err.value() == 0)
     {
         std::istream is(stateVariables_.buffer.get());
@@ -1061,9 +1135,11 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 {
                     qCCritical(LOG_CONNECTION) << "Can't parse CONNECTED,SUCCESS control message";
                 }
-                setCurrentState(STATUS_CONNECTED);
+                if (!advanceState(STATUS_CONNECTED)) {
+                    return;
+                }
 #ifdef Q_OS_WIN
-                adapterReadyTimer_.cancel();
+                runLoop_->adapterReadyTimer.cancel();
                 adapterReadyElapsed_.start();
                 waitForAdapterReady(boost::system::error_code());
 #else
@@ -1072,7 +1148,9 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
             }
             else if (serverReply.contains("CONNECTED,ERROR", Qt::CaseInsensitive))
             {
-                setCurrentState(STATUS_CONNECTED);
+                if (!advanceState(STATUS_CONNECTED)) {
+                    return;
+                }
                 emit error(ConnectError::kTransientTunnelFailure);
             }
             else if (serverReply.contains("CONNECTED,ROUTE_ERROR", Qt::CaseInsensitive))
@@ -1081,7 +1159,9 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 // where the user expects. Without this branch the attempt waited for the connect
                 // timeout, and a custom config (which has none) waited forever.
                 qCCritical(LOG_CONNECTION) << "OpenVPN connected but could not add its routes (CONNECTED,ROUTE_ERROR)";
-                setCurrentState(STATUS_CONNECTED);
+                if (!advanceState(STATUS_CONNECTED)) {
+                    return;
+                }
                 emit error(ConnectError::kRouteSetupFailure);
             }
             else if (serverReply.contains("RECONNECTING", Qt::CaseInsensitive))
@@ -1091,9 +1171,11 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(QStringList());
                 stateVariables_.isAcceptSigTermCommand_ = false;
                 stateVariables_.bWasStateNotification = false;
-                setCurrentState(STATUS_CONNECTED_TO_SOCKET);
+                if (!advanceState(STATUS_CONNECTED_TO_SOCKET)) {
+                    return;
+                }
 #ifdef Q_OS_WIN
-                adapterReadyTimer_.cancel();
+                runLoop_->adapterReadyTimer.cancel();
 #endif
                 if (isSocksUdpForwarded())
                 {
@@ -1184,8 +1266,12 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 pushedOptions_ << customconfigs::pushReplyOptions(serverReply);
                 isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(pushedOptions_);
             } else if (serverReply.contains("write UDP: Unknown error (code=10065)") || serverReply.contains("write UDP: Unknown error (code=10054)")) {
-                // These errors indicate socket was closed or otherwise unavailable for writing.
+                // These errors indicate socket was closed or otherwise unavailable for writing. The run ends here,
+                // so its process, which was not asked to stop, is ended too.
+                disarmKillTimer();
+                helper_->executeTaskKill(kTargetOpenVpn);
                 setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
+                return;
             }
         }
         checkErrorAndContinue(write_error, true);
@@ -1238,7 +1324,7 @@ void OpenVPNConnection::stopAtRestartPause(boost::system::error_code &write_erro
 void OpenVPNConnection::funcDisconnect()
 {
 #ifdef Q_OS_WIN
-    adapterReadyTimer_.cancel();
+    runLoop_->adapterReadyTimer.cancel();
 #endif
     int curState = getCurrentState();
     if (!stateVariables_.bSigTermSent && (curState == STATUS_CONNECTED_TO_SOCKET || curState == STATUS_CONNECTED))

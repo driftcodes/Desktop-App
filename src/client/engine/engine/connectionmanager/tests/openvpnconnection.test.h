@@ -83,13 +83,30 @@ private slots:
     void testSocksUdpRestartWhileHelperRestarts();
     void testSocksUdpUnconfirmedKillPrecedesNextLaunch();
     void testSocksUdpWithOlderHelperIsNotLaunched();
+    void testUnansweredKillEndsWorker_data();
+    void testUnansweredKillEndsWorker();
+    void testKilledRunLeavesNothingForTheNext();
+    void testEndedRunIsNotRevived();
+    void testUdpWriteErrorEndsRun();
+    void testSleepDisconnectIsBounded();
+    void testDeletionBeforeTheEndIsBounded();
+    void testKillDuringLaunchEndsTheLateProcess();
 #ifdef Q_OS_WIN
+    void testIncompleteKillReplyIsRetried_data();
+    void testIncompleteKillReplyIsRetried();
     void testSocksUdpLaunchWhileHelperRestartsIsARecovery();
+#else
+    void testManagementSocketIsTheTestsOwn();
 #endif
     void testGenuineEndsAreUnchanged_data();
     void testGenuineEndsAreUnchanged();
     void testAuthFailureIsUnchanged();
     void testSocksUdpReloadFailureEndsAttempt();
+public:
+#ifndef Q_OS_WIN
+    static void useManagementSocket(OpenVPNConnection &conn, const QString &path);
+#endif
+
 private:
     Helper *helper_ = nullptr;
 
