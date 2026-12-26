@@ -97,6 +97,11 @@ private slots:
     void testKillTimerDuringTheUnreachableKill();
     void testUnansweredKillDuringManagementRetry();
     void testUnreachableManagementEndsTheProcess();
+    void testStopDuringCleanupWins_data();
+    void testStopDuringCleanupWins();
+    void testStopAndFailureAtOnce();
+    void testManagerStopDuringCleanupFinishes_data();
+    void testManagerStopDuringCleanupFinishes();
 #ifdef Q_OS_WIN
     void testIncompleteKillReplyIsRetried_data();
     void testIncompleteKillReplyIsRetried();

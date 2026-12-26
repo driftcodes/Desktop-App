@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "engine/connectionmanager/connectors/iconnection.h"
@@ -58,7 +59,10 @@ private:
     StunnelManager *stunnelManager_;
     WstunnelManager *wstunnelManager_;
     std::atomic<bool> bStopThread_;
-    // A kill was requested in this run, by the kill timer or endUnreachableProcess(); set before it is sent.
+    // Held while a stop is requested (startDisconnect()) and while the run's end is set (reportRunEnded()), so
+    // that one of the two sees the other: a stop always ends with disconnected().
+    std::mutex runEndMutex_;
+    // A kill was requested in this run, by the kill timer or endProcess(); set before it is sent.
     std::atomic<bool> isKillRequested_{false};
 
     // The event loop of one run (startConnect()) and its timers. A new run gets a new one, created while no
@@ -108,11 +112,14 @@ private:
     bool advanceState(CONNECTION_STATUS state);
     // Sets STATUS_DISCONNECTED and stops the run's loop, so that the connection thread ends whether or not
     // OpenVPN closes its management connection. false: this run's end was reported before.
-    bool reportRunEnded();
+    // isStopRequested: whether a stop was requested before the end; a later one is answered by startDisconnect().
+    bool reportRunEnded(bool *isStopRequested = nullptr);
     // Ends the connection thread, in a bounded time, and discards what the run left (owner's thread).
     void endRun();
     void discardRunLoop();
     void setCurrentStateAndEmitDisconnected(CONNECTION_STATUS state);
+    // disconnected() instead of the error when a stop was requested meanwhile: ConnectionManager ignores errors
+    // while it stops, and waits for disconnected().
     void setCurrentStateAndEmitError(CONNECTION_STATUS state, ConnectError err);
     CONNECTION_STATUS getCurrentState() const;
     bool runOpenVPN();
@@ -237,9 +244,9 @@ private:
 #endif
     void asyncConnectToManagementSocket();
     void retryConnectToManagementSocket(const boost::system::error_code& err);
-    // Gives up on a launched process whose management socket was not reached, so that it cannot be asked to
-    // stop: ends it before the run's end is reported. Nothing does that afterwards.
-    void endUnreachableProcess();
+    // Ends the launched process from the connection thread when the run ends without asking it to stop, before
+    // the end is reported. Nothing does that afterwards.
+    void endProcess();
 #ifdef Q_OS_WIN
     bool verifyOpenVpnPeer();
 #endif
