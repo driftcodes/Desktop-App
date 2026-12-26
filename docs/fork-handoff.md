@@ -103,8 +103,10 @@ during an outage test. They were asked to report whether the returned IP was the
 **Latest (2026-12-25, corrections after the review of Stage 2): two defects the review of `ce863246` found are
 fixed and pushed, not built** (section 11.19): a connector whose kill was not confirmed waited for OpenVPN without a
 limit, and a truncated kill reply counted as a confirmed kill. The POSIX connector tests no longer touch the
-installed app's management socket. **Next: the independent review of these commits.** No build #35, deployment,
-live VPN test, PR or merge before the user's word.
+installed app's management socket. The reviewer accepted these, including the four additional lifecycle fixes, and
+found one more (P4: no kill when a stop came before the management socket was reached), fixed and pushed, not built.
+**Next: the final review before build #35.** No build #35, deployment, live VPN test, PR or merge before the user's
+word.
 
 **Earlier (2026-12-25, Stage 2): the restart protection for OpenVPN UDP over SOCKS5 is written and pushed on
 `phase3/throne-udp`, not built** (section 11.18). It closes the fault of 11.17 item 2, which was reproduced on
@@ -2540,6 +2542,22 @@ Tests: `openvpnconnection` (`testUnansweredKillEndsWorker`, with the whole 10 s 
 `testIncompleteKillReplyIsRetried`; POSIX: `testManagementSocketIsTheTestsOwn`) and `openvpnlaunch`
 (`testKillReplies`). Built and run on Windows only, as in 11.18; the POSIX test is compiled but not run.
 
+**P4, review of `7d692e71` (2026-12-25).** OpenVPN launched, its management socket not reached, then a stop: the
+connection thread ended and left the kill to the timer. A connector deleted before the 10 s were up took the timer
+along: no kill, and nothing recorded for the next launch. Now whoever gives up on the management socket ends the
+process first, on the connection thread (`OpenVPNConnection::endUnreachableProcess`), then reports the end:
+- a stop, seen after a failed attempt or in the wait before the next one: kill, `disconnected()`; no longer after 10 s;
+- the 20 s limit (`MAX_WAIT_OPENVPN_ON_START`): it reported the error and left the process running; now a kill first.
+  A stop is looked at before the limit: ConnectionManager ignores an error while it stops, and would have gone on
+  waiting for `disconnected()`.
+No newer process can be hit: the end is reported after that kill, and `isKillRequested_` lets only one side send it,
+this thread or the kill timer. An unconfirmed kill still precedes the next launch. Tests:
+`testStopDuringManagementRetryEndsTheProcess`, `testStopBetweenManagementRetries`,
+`testKillTimerDuringTheUnreachableKill`, `testUnansweredKillDuringManagementRetry`,
+`testUnreachableManagementEndsTheProcess` (the whole 20 s).
+Seen, not changed (deferred): a failed check of the management peer's process during a stop also reports an error,
+which ConnectionManager then ignores.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2600,7 +2618,7 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 **Current (2026-12-25, corrections after the review of Stage 2 pushed; supersedes the paragraphs below):** read
 section 1, section 4's first "Latest" paragraph and sections 5.13, 11.17, 11.18 and 11.19. Work on `phase3/throne-udp`; keep `adc34884` (build #34) in
-its history. Wait for the review of the corrections and the user's word: no build #35, deployment, live test, PR, merge or
+its history. Wait for the final review (P4) and the user's word: no build #35, deployment, live test, PR, merge or
 upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
 
 **Earlier (2026-12-25, after the live tests of build #34):** read section 1,
