@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-25, Stage 2): the restart protection for OpenVPN UDP over SOCKS5 is written and pushed on
+**Latest (2026-12-25, corrections after the review of Stage 2): two defects the review of `ce863246` found are
+fixed and pushed, not built** (section 11.19): a connector whose kill was not confirmed waited for OpenVPN without a
+limit, and a truncated kill reply counted as a confirmed kill. The POSIX connector tests no longer touch the
+installed app's management socket. **Next: the independent review of these commits.** No build #35, deployment,
+live VPN test, PR or merge before the user's word.
+
+**Earlier (2026-12-25, Stage 2): the restart protection for OpenVPN UDP over SOCKS5 is written and pushed on
 `phase3/throne-udp`, not built** (section 11.18). It closes the fault of 11.17 item 2, which was reproduced on
 loopback with the packaged OpenVPN. **Next: the independent review of these commits.** No build #35, deployment,
 live VPN test, PR or merge before the user's word; the Stage 3 infrastructure is decided separately. No
@@ -2502,8 +2508,37 @@ Tests: `openvpnproxyargs`, `ovpndirectivewhitelist` (`usesUdp`), `openvpnlaunch`
 real connector against a scripted management interface and helper (`FakeOpenVpn`, `ScriptedHelperBackend`);
 `connectionmanager` (`testRestartThenProcessEnd*`, `testUserStopDuringRestartStartsNoAttempt`). They were built and
 run on Windows with MSVC outside the repository. **Not compiled or run for Linux and macOS**: run
-`tools/fork-linux-tests/run_all.sh` before relying on them there. On POSIX the connector tests listen on
-`WS_OVPN_MGMT_SOCKET`; where that is a privileged directory they are skipped (in `run_all.sh` it is not).
+`tools/fork-linux-tests/run_all.sh` before relying on them there. (Until 11.19 the POSIX connector tests listened on
+`WS_OVPN_MGMT_SOCKET` and removed what was there first.)
+
+### 11.19 Corrections after the review of Stage 2 (`ce863246`; 2026-12-25; not built, no live test)
+
+- **P1, unbounded worker.** The rule now: whoever reports the end of a run (`disconnected()`, or an error that ends
+  it) stops that run's event loop in the same step (`OpenVPNConnection::reportRunEnded`), so the connection thread
+  ends whether or not OpenVPN closes its management connection. Details to keep:
+  - The loop and its timers belong to one run (`RunLoop`, new in `startConnect()`, never restarted). Stopping a loop
+    leaves its pending read behind; in a restarted loop that read would end the *next* run.
+  - The connection thread changes the state with `advanceState()`, which refuses once the end was reported.
+  - The unconfirmed kill still precedes the next launch (`LaunchOutcome::onKillUnconfirmed`); a kill that went out
+    while a launch was under way is repeated after it (`isKillRequested_`).
+  - The same defect had more entrances, all sessions: OpenVPN's "write UDP ... 10065 / 10054" (reported the end, went
+    on reading and left the process running; now killed), `blockingDisconnect` before sleep (polls without an event
+    loop, so the kill timer cannot fire: `waitForDisconnect()` checks it) and a connector deleted before its end
+    (`endRun()`: the rest of the kill timer's time, then the kill). ConnectionManager is unchanged.
+  - Not limited by this: a helper call in progress (bounded by the helper backend) and a blocking write to a full
+    management socket (the connector only writes a short line in answer to one, or to the user).
+- **P2, kill reply.** `Helper_win::executeTaskKill` and the cleanup before a launch read it with one function,
+  `openvpn_launch::readKillReply`: complete, a flag of 0 or 1, nothing after it. `helper_answer` checks a string's
+  length field against the reply before allocating. The POSIX helpers' reply is one flag, its value is unused in the
+  connector and those helpers end an old OpenVPN before every launch: unchanged.
+- **P3, test isolation.** `managementSocketPath_` (POSIX) is `WS_OVPN_MGMT_SOCKET` in the app; the tests set it to a
+  socket in their own temporary directory. Nothing is removed at the app's path, and a failed listen fails the test.
+
+Tests: `openvpnconnection` (`testUnansweredKillEndsWorker`, with the whole 10 s in one row,
+`testKilledRunLeavesNothingForTheNext`, `testEndedRunIsNotRevived`, `testUdpWriteErrorEndsRun`,
+`testSleepDisconnectIsBounded`, `testDeletionBeforeTheEndIsBounded`, `testKillDuringLaunchEndsTheLateProcess`,
+`testIncompleteKillReplyIsRetried`; POSIX: `testManagementSocketIsTheTestsOwn`) and `openvpnlaunch`
+(`testKillReplies`). Built and run on Windows only, as in 11.18; the POSIX test is compiled but not run.
 
 ### 11.3 VM results, run #28 build (2026-12-12)
 
@@ -2563,9 +2598,9 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-25, Stage 2 pushed; supersedes the paragraphs below):** read section 1, section 4's first
-"Latest" paragraph and sections 5.13, 11.17 and 11.18. Work on `phase3/throne-udp`; keep `adc34884` (build #34) in
-its history. Wait for the review of Stage 2 and the user's word: no build #35, deployment, live test, PR, merge or
+**Current (2026-12-25, corrections after the review of Stage 2 pushed; supersedes the paragraphs below):** read
+section 1, section 4's first "Latest" paragraph and sections 5.13, 11.17, 11.18 and 11.19. Work on `phase3/throne-udp`; keep `adc34884` (build #34) in
+its history. Wait for the review of the corrections and the user's word: no build #35, deployment, live test, PR, merge or
 upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
 
 **Earlier (2026-12-25, after the live tests of build #34):** read section 1,
