@@ -166,11 +166,18 @@ void Helper_win::changeMtu(const QString &adapter, int mtu)
 
 bool Helper_win::executeTaskKill(CmdKillTarget target)
 {
-    auto result = sendCommand(HelperCommand::executeTaskKill, (int)target);
-    bool success = false;
+    const std::string reply = sendCommand(HelperCommand::executeTaskKill, (int)target);
     unsigned long exitCode = 0;
     universal_string log;
-    deserializeAnswer(result, success, exitCode, log);
+    // Stage 2 review, P2: only a complete reply that says it succeeded is a kill. A truncated or damaged one is
+    // not confirmed, as no answer is not.
+    const auto kill = openvpn_launch::readKillReply(reply, exitCode, log);
+    const bool success = kill == protection_report::KillReply::kDone;
+    if (!success) {
+        qCWarning(LOG_BASIC) << QString("executeTaskKill(%1) not confirmed:").arg(target)
+                             << (kill == protection_report::KillReply::kNoAnswer ? "no answer" : "failed, or a reply that cannot be read")
+                             << "(" << reply.size() << "bytes )";
+    }
 
 #ifdef Q_OS_WIN
     if (success && exitCode != 0) {

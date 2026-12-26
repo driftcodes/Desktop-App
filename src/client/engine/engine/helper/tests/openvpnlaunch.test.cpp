@@ -622,6 +622,60 @@ void testUnconfirmedKillPrecedesTheNextLaunch()
 
 } // namespace
 
+// Stage 2 review, P2: Helper_win::executeTaskKill reads its reply with readKillReply, as the cleanup before a
+// launch does. Every prefix of a reply, a damaged one and one with anything after it are not a confirmed kill.
+void testKillReplies()
+{
+    const int before = g_failures;
+    const auto read = [](const std::string &reply, unsigned long *exitCode = nullptr, std::wstring *output = nullptr) {
+        unsigned long code = 99;
+        std::wstring text = L"unset";
+        const KillReply r = openvpn_launch::readKillReply(reply, code, text);
+        if (exitCode) *exitCode = code;
+        if (output) *output = text;
+        return r;
+    };
+    unsigned long exitCode = 0;
+    std::wstring output;
+    VERIFY(read(killReply(true)) == KillReply::kDone);
+    VERIFY(read(killReply(true, 128, L"a \x00e9 text"), &exitCode, &output) == KillReply::kDone);
+    VERIFY(exitCode == 128 && output == L"a \x00e9 text");
+    VERIFY(read(killReply(false, 5, L"no"), &exitCode, &output) == KillReply::kNotDone);
+    VERIFY(exitCode == 5 && output == L"no");
+    VERIFY(read(kNone) == KillReply::kNoAnswer);
+
+    const std::string full = killReply(true, 7, L"done");
+    for (std::size_t keep = 1; keep < full.size(); ++keep) {
+        // Nothing of an incomplete reply is handed on.
+        VERIFY(read(truncated(full, keep), &exitCode, &output) == KillReply::kNotDone);
+        VERIFY(exitCode == 0 && output.empty());
+    }
+    VERIFY(read(full + std::string(1, '\0')) == KillReply::kNotDone);
+    VERIFY(read(full + full) == KillReply::kNotDone);
+    for (int flag = 2; flag < 256; ++flag) {
+        VERIFY(read(std::string(1, static_cast<char>(flag)) + full.substr(1), &exitCode, &output) == KillReply::kNotDone);
+        VERIFY(exitCode == 0 && output.empty());
+    }
+
+    // A length field that says more than the reply holds is refused before anything is allocated for it
+    // (2^26 characters here: refused by a failed read only after 64 MB or more were allocated).
+    const std::size_t claimed = std::size_t(1) << 26;
+    std::string tooLong = killReply(true);
+    tooLong.replace(tooLong.size() - sizeof(claimed), sizeof(claimed), reinterpret_cast<const char *>(&claimed), sizeof(claimed));
+    VERIFY(read(tooLong) == KillReply::kNotDone);
+    unsigned char flag = 0;
+    unsigned long code = 0;
+    std::wstring text;
+    VERIFY(helper_answer::readComplete(tooLong, flag, code, text) == helper_answer::Read::kMalformed);
+    VERIFY(text.capacity() < 1024);
+    // One character more than there is.
+    std::string oneMore = full;
+    oneMore[oneMore.size() - 4 * sizeof(wchar_t) - sizeof(std::size_t)] = 5;
+    VERIFY(read(oneMore) == KillReply::kNotDone);
+    std::printf("%s kill replies (done, not done, missing, every truncation, malformed, oversized)\n",
+                g_failures == before ? "ok  " : "FAIL");
+}
+
 int main()
 {
     testLaunchReplies();
@@ -633,6 +687,7 @@ int main()
     testAdapterReplies();
     testOlderHelperIsToldFromARestartedOne();
     testUnconfirmedKillPrecedesTheNextLaunch();
+    testKillReplies();
     if (g_failures) {
         std::printf("%d check(s) failed.\n", g_failures);
         return 1;

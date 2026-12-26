@@ -38,6 +38,24 @@ inline protection_report::AdapterSetup readAdapterSetup(const std::string &reply
                                                    read == helper_answer::Read::kComplete && isFlagValid, isSuccess);
 }
 
+// The helper's reply to executeTaskKill (success, exit code, output), the same check for every kill: only a
+// complete reply with a valid flag that says success confirms it (Stage 2 review, P2). outExitCode and
+// outOutput are set only by a complete reply. The output field is the helper's std::wstring
+// (ExecuteCmdResult::output).
+inline protection_report::KillReply readKillReply(const std::string &reply, unsigned long &outExitCode, std::wstring &outOutput)
+{
+    unsigned char successByte = 0;
+    unsigned long exitCode = 0;
+    std::wstring output;
+    const auto read = helper_answer::readComplete(reply, successByte, exitCode, output);
+    bool isFlagValid = false;
+    const bool isSuccess = readFlag(successByte, isFlagValid);
+    const bool isComplete = read == helper_answer::Read::kComplete && isFlagValid;
+    outExitCode = isComplete ? exitCode : 0;
+    outOutput = isComplete ? output : std::wstring();
+    return protection_report::classifyKillReply(read != helper_answer::Read::kEmpty, isComplete, isSuccess);
+}
+
 // OpenVPN UDP over SOCKS has a launch command of its own (HelperCommand::executeOpenVPNSocksUdp), which a
 // helper of an older version does not know: it answers it with nothing, as a restarted helper does before
 // this client's restore. The two are told apart by asking for the instance id afterwards: the same instance
@@ -82,8 +100,7 @@ struct Result
     }
 };
 
-// sendKill() and sendLaunch() return the helper's raw reply (empty: no answer). The kill reply's output
-// field is the helper's std::wstring (ExecuteCmdResult::output); it is read, not used. isCancelled() is the
+// sendKill() and sendLaunch() return the helper's raw reply (empty: no answer). isCancelled() is the
 // connector's stop (review of d0b6d0ab, finding 2): checked before anything is sent and again after the
 // (blocking) cleanup, so a stop during either sends no launch. sendLaunch(bool &isNotSent) sets isNotSent
 // when it did not write the command because of a stop seen at the last point before it (review of
@@ -98,14 +115,9 @@ Result run(protection_report::LaunchOutcome &outcome, IsCancelled &&isCancelled,
     }
     if (outcome.needsKillBeforeLaunch()) {
         r.isKillNeeded = true;
-        unsigned char killedByte = 0;
         unsigned long exitCode = 0;
         std::wstring output;
-        const auto read = helper_answer::readComplete(sendKill(), killedByte, exitCode, output);
-        bool isFlagValid = false;
-        const bool isKilled = readFlag(killedByte, isFlagValid);
-        r.kill = protection_report::classifyKillReply(read != helper_answer::Read::kEmpty,
-                                                      read == helper_answer::Read::kComplete && isFlagValid, isKilled);
+        r.kill = readKillReply(sendKill(), exitCode, output);
         outcome.onKillReply(r.kill);
         if (outcome.needsKillBeforeLaunch()) {
             return r;
