@@ -100,14 +100,19 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-25, corrections after the review of Stage 2): two defects the review of `ce863246` found are
+**Latest (2026-12-26, Stage 3): build #35 (`778ce0f9`) passed the live tests of the restart protection on the VPS**
+(section 11.20). No attempt to reach a VPN server outside the proxy in any run; build #34 made 2 per restart. One
+case failed, a TorGuard server without traffic, which fails with build #34 too. Build #35 is installed on the VPS.
+**Next: the independent review of the results.** Then, on the user's word: the WireGuard build cache correction
+(before the next build) and the Linux test suite (before a merge). No build, PR or merge before that.
+
+**Earlier (2026-12-25, corrections after the review of Stage 2): two defects the review of `ce863246` found are
 fixed and pushed, not built** (section 11.19): a connector whose kill was not confirmed waited for OpenVPN without a
 limit, and a truncated kill reply counted as a confirmed kill. The POSIX connector tests no longer touch the
 installed app's management socket. The reviewer accepted these, including the four additional lifecycle fixes, and
 found P4 (no kill when a stop came before the management socket was reached), then P5 (a stop during the kill after a
 failure ended as an error, and ConnectionManager stayed in kStopping); both are fixed and pushed, not built.
-**Next: the review of P5, before build #35.** No build #35, deployment, live VPN test, PR or merge before the user's
-word.
+(P5 was accepted and build #35 made on 2026-12-26.)
 
 **Earlier (2026-12-25, Stage 2): the restart protection for OpenVPN UDP over SOCKS5 is written and pushed on
 `phase3/throne-udp`, not built** (section 11.18). It closes the fault of 11.17 item 2, which was reproduced on
@@ -2491,7 +2496,7 @@ covered: an automatic reconnect of a hostname profile, and loading the folder.
 (5.14); the text "Restoring after a service restart (not confirmed)" (`src/windscribe-cli/strings.cpp`, and the
 tray) also appears when only the periodic protection check repairs something.
 
-### 11.18 Stage 2: restart protection for OpenVPN UDP over SOCKS5 (2026-12-25; not built, no live test)
+### 11.18 Stage 2: restart protection for OpenVPN UDP over SOCKS5 (2026-12-25; live results in 11.20)
 
 Design and loopback evidence were reviewed first (Stage 1: 11 cases with the packaged OpenVPN, all addresses in
 127.0.0.0/8). What it does: 5.13, last item. The rules behind the details:
@@ -2514,7 +2519,7 @@ run on Windows with MSVC outside the repository. **Not compiled or run for Linux
 `tools/fork-linux-tests/run_all.sh` before relying on them there. (Until 11.19 the POSIX connector tests listened on
 `WS_OVPN_MGMT_SOCKET` and removed what was there first.)
 
-### 11.19 Corrections after the review of Stage 2 (`ce863246`; 2026-12-25; not built, no live test)
+### 11.19 Corrections after the review of Stage 2 (`ce863246`; 2026-12-25; live results in 11.20)
 
 - **P1, unbounded worker.** The rule now: whoever reports the end of a run (`disconnected()`, or an error that ends
   it) stops that run's event loop in the same step (`OpenVPNConnection::reportRunEnded`), so the connection thread
@@ -2566,6 +2571,29 @@ thread, or by `startDisconnect()`, which finds the run ended. The kills after a 
 a refused local proxy now go through `endProcess()` as well, so the kill timer cannot send a second one. Tests:
 `testStopDuringCleanupWins`, `testStopAndFailureAtOnce` and, with the real ConnectionManager,
 `testManagerStopDuringCleanupFinishes` (finished once, nothing dialed again).
+
+### 11.20 Stage 3: live tests of build #35 on the VPS (2026-12-26)
+
+Build #35 = `778ce0f9`, run 51912461542 (attempt 2). IPv4 only, through the real Throne. A Windows Firewall rule that
+let the fork's OpenVPN reach loopback only stayed on in every proxied run; its drops were recorded, packets were
+captured, and the acknowledged hold releases were counted per process.
+
+- **Restart protection:** 19 restarts caught by the app (Throne's profile restarted, Throne closed and opened, Throne
+  left off, stops around the restart, service restarted). Each time the app ended OpenVPN 3 to 21 ms after its restart
+  message; where nobody had stopped the connection, a new process connected through Throne. One release per
+  process, 0 attempts past the proxy, 0 packets to VPN servers. New session after about 38 s on TorGuard (`ping-restart` 30 s), about 129 s on Windscribe servers (120 s).
+- **App ended by force before the restart:** OpenVPN waited on its management port and dialled nothing, the firewall
+  stayed on; the app ended it when it came back. This does not single out `--remap-usr1`: the hold alone does it.
+- **Hanging OpenVPN (threads paused):** Disconnect took 11 s, through the 10 s kill timer. Without a stop, the automatic
+  mode went on to TCP 443 after about 55 s.
+- **Service restart:** the split tunnelling routes are gone for 2 to 4 s, then restored. Build #34 did the same.
+- **TCP over SOCKS5 restarts inside its process** and is released again. That is the design (11.18): the limit of one
+  release is for UDP over SOCKS5 only.
+- **Failed:** torguard-mixed on one of its servers connects and carries no traffic, with #34 as well. The same profile
+  on another server is good. Probably the server; not proven, it was not tried without the proxy.
+- **Not covered:** IPv6, Always On, reboot, sleep; the exact `RECONNECTING` moment for a stop (missed by about 40 ms in
+  5 of 5 tries); the helper's layer alone; a server-sent restart; the P4 and P5 moments (unit tests only).
+- **Open:** the Linux test suite before a merge; the WireGuard build cache correction before the next build.
 
 ### 11.3 VM results, run #28 build (2026-12-12)
 
@@ -2625,7 +2653,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-25, corrections after the review of Stage 2 pushed; supersedes the paragraphs below):** read
+**Current (2026-12-26, after the live tests of build #35; supersedes the paragraphs below):** read section 1,
+section 4's first "Latest" paragraph and sections 5.13 and 11.17 to 11.20. Work on `phase3/throne-udp`; keep
+`adc34884` (build #34) in its history. Wait for the review of the Stage 3 results and the user's word: no product
+code, build, PR, merge or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-25, corrections after the review of Stage 2 pushed):** read
 section 1, section 4's first "Latest" paragraph and sections 5.13, 11.17, 11.18 and 11.19. Work on `phase3/throne-udp`; keep `adc34884` (build #34) in
 its history. Wait for the review of P5 and the user's word: no build #35, deployment, live test, PR, merge or
 upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
