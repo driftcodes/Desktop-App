@@ -91,6 +91,12 @@ private slots:
     void testSleepDisconnectIsBounded();
     void testDeletionBeforeTheEndIsBounded();
     void testKillDuringLaunchEndsTheLateProcess();
+    void testStopDuringManagementRetryEndsTheProcess_data();
+    void testStopDuringManagementRetryEndsTheProcess();
+    void testStopBetweenManagementRetries();
+    void testKillTimerDuringTheUnreachableKill();
+    void testUnansweredKillDuringManagementRetry();
+    void testUnreachableManagementEndsTheProcess();
 #ifdef Q_OS_WIN
     void testIncompleteKillReplyIsRetried_data();
     void testIncompleteKillReplyIsRetried();

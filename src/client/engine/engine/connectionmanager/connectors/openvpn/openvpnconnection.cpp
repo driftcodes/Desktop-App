@@ -672,10 +672,12 @@ void OpenVPNConnection::onKillControllerTimer()
         killControllerTimer_.stop();
         return;
     }
+    killControllerTimer_.stop();
+    if (isKillRequested_.exchange(true)) {
+        return;  // endUnreachableProcess() is sending it, and reports the end after it
+    }
     qCInfo(LOG_CONNECTION) << "openvpn process not finished after " << KILL_TIMEOUT << "ms";
     qCInfo(LOG_CONNECTION) << "kill the openvpn process";
-    killControllerTimer_.stop();
-    isKillRequested_ = true;
 #ifdef Q_OS_WIN
     helper_->executeTaskKill(kTargetOpenVpn);
 #else
@@ -906,11 +908,19 @@ void OpenVPNConnection::funcConnectToOpenVPN(const boost::system::error_code& er
     {
         stateVariables_.socket.reset();
 
+        // Before the timeout: a stop ends with disconnected(), not with an error nobody waits for any more.
+        if (bStopThread_) {
+            endUnreachableProcess();
+            setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
+            return;
+        }
+
         // check timeout
         if (stateVariables_.elapsedTimer.elapsed() > MAX_WAIT_OPENVPN_ON_START)
         {
             qCCritical(LOG_CONNECTION) << "Can't connect to openvpn socket during"
                                     << (MAX_WAIT_OPENVPN_ON_START/1000) << "secs";
+            endUnreachableProcess();
             setCurrentStateAndEmitError(STATUS_DISCONNECTED, ConnectError::kLocalProcessNotResponding);
             return;
         }
@@ -933,11 +943,25 @@ void OpenVPNConnection::retryConnectToManagementSocket(const boost::system::erro
     }
 
     if (bStopThread_) {
-        // Let the kill timer terminate the OpenVPN process we're unable to connect to.
+        // Not left to the kill timer: this thread ends here, and the connector may be deleted before it fires.
+        endUnreachableProcess();
+        setCurrentStateAndEmitDisconnected(STATUS_DISCONNECTED);
         return;
     }
 
     asyncConnectToManagementSocket();
+}
+
+void OpenVPNConnection::endUnreachableProcess()
+{
+    disarmKillTimer();
+    if (isKillRequested_.exchange(true)) {
+        return;  // by the kill timer, after this launch (funcRunOpenVPN())
+    }
+    // The run's end is reported after this kill, not before, so no newer process exists yet. A kill that is not
+    // confirmed is repeated before the next launch (the helper's launch outcome).
+    qCInfo(LOG_CONNECTION) << "The OpenVPN management socket was not reached; ending the process";
+    helper_->executeTaskKill(kTargetOpenVpn);
 }
 
 void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t bytes_transferred)

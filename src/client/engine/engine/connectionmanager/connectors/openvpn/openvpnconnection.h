@@ -58,7 +58,7 @@ private:
     StunnelManager *stunnelManager_;
     WstunnelManager *wstunnelManager_;
     std::atomic<bool> bStopThread_;
-    // The kill timer's kill was requested in this run; set before it is sent.
+    // A kill was requested in this run, by the kill timer or endUnreachableProcess(); set before it is sent.
     std::atomic<bool> isKillRequested_{false};
 
     // The event loop of one run (startConnect()) and its timers. A new run gets a new one, created while no
@@ -237,6 +237,9 @@ private:
 #endif
     void asyncConnectToManagementSocket();
     void retryConnectToManagementSocket(const boost::system::error_code& err);
+    // Gives up on a launched process whose management socket was not reached, so that it cannot be asked to
+    // stop: ends it before the run's end is reported. Nothing does that afterwards.
+    void endUnreachableProcess();
 #ifdef Q_OS_WIN
     bool verifyOpenVpnPeer();
 #endif
