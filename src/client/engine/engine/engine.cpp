@@ -3788,8 +3788,9 @@ void Engine::doConnect(bool bEmitAuthError)
     req.openVpn.proxySettings = req.proxySettings;
     // One decision per request: the attempt walk, ConnectionManager's gate and the connector all use it.
     req.openVpn.isSocksUdpEnabled = ExtraConfig::instance().isOpenVpnUdpOverSocksEnabled();
-    if (req.openVpn.isSocksUdpEnabled && req.proxySettings.option() == PROXY_OPTION_SOCKS) {
-        qCInfo(LOG_BASIC) << "OpenVPN UDP through the SOCKS5 proxy is enabled (ws-openvpn-udp-over-socks)";
+    if (req.proxySettings.option() == PROXY_OPTION_SOCKS) {
+        qCInfo(LOG_BASIC) << "OpenVPN UDP through the SOCKS5 proxy is"
+                          << (req.openVpn.isSocksUdpEnabled ? "enabled" : "disabled (ws-no-openvpn-udp-over-socks)");
     }
     req.bEmitAuthError = bEmitAuthError;
     req.preferredNodeHostname = pinnedNode_.first;

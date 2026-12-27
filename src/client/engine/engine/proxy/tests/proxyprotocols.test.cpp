@@ -290,7 +290,7 @@ void testCanCarry()
         }
     }
     VERIFY(canCarry(PROXY_OPTION_SOCKS, udp, true, true));
-    VERIFY(!canCarry(PROXY_OPTION_SOCKS, udp, false, true));          // off by default
+    VERIFY(!canCarry(PROXY_OPTION_SOCKS, udp, false, true));          // turned off
     VERIFY(!canCarry(PROXY_OPTION_SOCKS, udp, true, false));          // IPv4 relays only
 }
 

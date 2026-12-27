@@ -6,7 +6,7 @@
 //
 //   HTTP proxy   -> OpenVPN TCP only (OpenVPN's HTTP proxy support is TCP-only).
 //   SOCKS5 proxy -> OpenVPN TCP; also OpenVPN UDP when "OpenVPN UDP through SOCKS5" is enabled
-//                   (advanced parameter ws-openvpn-udp-over-socks, Windows, off by default) and the
+//                   (Windows, unless the advanced parameter ws-no-openvpn-udp-over-socks is set) and the
 //                   proxy address is IPv4 (OpenVPN uses only IPv4 UDP relays).
 //   Anything else (WireGuard, IKEv2, Stealth, WSTunnel) would connect directly: never carried.
 

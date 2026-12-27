@@ -892,10 +892,11 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   Windows helper refuses DCO with a proxy (`openvpn_proxy_args::check`). Stale "wintun" comments fixed.
 - CI: the OpenVPN smoke test also starts the packaged OpenVPN with `--socks-proxy … [stdin]`.
 
-### 5.13 OpenVPN UDP through SOCKS5, off by default (phase 3)
-- Flag: line `ws-openvpn-udp-over-socks` in Advanced Parameters (`windscribe_extra.conf`), read by
+### 5.13 OpenVPN UDP through SOCKS5 (phase 3; on by default since the T0 corrections, at the owner's request)
+- Off switch: line `ws-no-openvpn-udp-over-socks` in Advanced Parameters (`windscribe_extra.conf`), read by
   `ExtraConfig::isOpenVpnUdpOverSocksEnabled()` (Windows only, false elsewhere), once per connect request
-  into `OpenVpnSessionParams::isSocksUdpEnabled`. Flag off: identical to phase 2.
+  into `OpenVpnSessionParams::isSocksUdpEnabled`. Off: identical to phase 2. (Up to build #35 it was off, and the
+  line `ws-openvpn-udp-over-socks` turned it on; that line is not read any more.)
 - Pure policy `engine/proxy/proxycarriage.h`: `canCarry` (HTTP → TCP; SOCKS5 → TCP, + UDP with the flag
   and an IPv4 proxy address), `keepsInWalk`, `hasTcpAfter`, `positionBeforeNextTcp`. Used by the auto
   walk (new ctor arg `proxyCarriesUdp`), the custom-config walk (`isProxied`, `proxyCarriesUdp`,

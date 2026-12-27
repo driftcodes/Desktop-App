@@ -57,8 +57,8 @@ public:
 
     bool getWireGuardVerboseLogging();
     bool getNoPings();
-    // OpenVPN UDP through a SOCKS5 proxy (advanced parameter "ws-openvpn-udp-over-socks"). Off by
-    // default; only on Windows. Without it a SOCKS5 proxy carries OpenVPN TCP only.
+    // OpenVPN UDP through a SOCKS5 proxy only on Windows. On unless the advanced parameter
+    // "ws-no-openvpn-udp-over-socks" is set; a SOCKS5 proxy carries OpenVPN TCP only then.
     bool isOpenVpnUdpOverSocksEnabled();
     bool getDebugTrace();
 

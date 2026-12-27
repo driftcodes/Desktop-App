@@ -262,20 +262,23 @@ Emergency Connect is unchanged and never uses the proxy.
   block an earlier run left behind. A pending lift is not turned back into a block by a split
   tunneling change.
 
-### OpenVPN UDP through SOCKS5 (optional, off by default)
+### OpenVPN UDP through SOCKS5 (on by default)
 
 OpenVPN can send UDP through a SOCKS5 proxy (never through an HTTP proxy). That avoids running TCP
 inside TCP (OpenVPN TCP over the proxy's own TCP connection), which can be slow on a lossy link. It is
-**off by default**; with it off, a SOCKS5 proxy carries OpenVPN TCP only, exactly as above.
+**on by default** on Windows; nothing has to be entered. (Builds up to #35 needed the advanced parameter
+`ws-openvpn-udp-over-socks`. That line is not read any more; one left in place does nothing.)
 
-To turn it on, add this line in **Preferences > Advanced Options > Advanced Parameters** (it is stored in
+If your proxy grants UDP but does not really carry it, Automatic mode loses about 30 seconds at every connect
+before it goes on with TCP. To turn UDP off, so that a SOCKS5 proxy carries OpenVPN TCP only, add this line in
+**Preferences > Advanced Options > Advanced Parameters** (it is stored in
 `%LOCALAPPDATA%\Windscribe\Windscribe2\windscribe_extra.conf`) and connect again:
 
 ```
-ws-openvpn-udp-over-socks
+ws-no-openvpn-udp-over-socks
 ```
 
-Then, with a SOCKS5 proxy whose address is an IPv4 address (127.0.0.1 is fine):
+With UDP on and a SOCKS5 proxy whose address is an IPv4 address (127.0.0.1 is fine):
 - **Automatic mode** tries OpenVPN UDP first and OpenVPN TCP after it, both through the proxy.
 - **Imported profiles** may use their UDP `remote` lines too, in file order.
 - **Manual mode** allows OpenVPN UDP. Everything else is as before: WireGuard, IKEv2, Stealth and WSTunnel
