@@ -3706,6 +3706,9 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
     } else if (connectState.connectError == ConnectError::kProxyRequiresOpenVpn) {
         msg = tr("A proxy is configured, and only OpenVPN connections (UDP or TCP) can use it. Windscribe did not connect, to avoid bypassing the proxy."
                  " Choose OpenVPN UDP or TCP (for a custom config, an OpenVPN one), or turn off the proxy in Preferences > Connection > Proxy Settings.");
+    } else if (connectState.connectError == ConnectError::kReservedEndpoint) {
+        msg = tr("The VPN server's address is in the range 10.255.255.0/24, which is reserved for addresses inside the tunnel, so Windscribe did"
+                 " not connect. Correct the remote address in the custom config (or in the Advanced Parameters).");
     } else if (connectState.connectError == ConnectError::kRouteSetupFailure) {
         msg = tr("The VPN connected, but its routes could not be added, so Windscribe disconnected. If you use a proxy on this computer,"
                  " make sure your Advanced Parameters do not add redirect-gateway or conflicting route lines.");

@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <QtGlobal>
+#include <QHostAddress>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -31,6 +32,23 @@ void leaveConnection(FirewallController &controller, FirewallExceptions &excepti
                      const std::function<QSet<QString>()> &notConnectedIps,
                      const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig);
 
+// 10.255.255.0/24: addresses inside Windscribe's tunnel, never a VPN server's. A profile naming one is
+// refused, and the firewall (which blocks the range outside the tunnel) gets no exception for it.
+inline bool isReservedEndpoint(const QString &address)
+{
+    bool isV4 = false;  // also an IPv4 address written as an IPv6 one
+    const quint32 v4 = QHostAddress(address).toIPv4Address(&isV4);
+    return isV4 && (v4 & 0xFFFFFF00u) == 0x0AFFFF00u;
+}
+
+// The firewall exception for the VPN server a session uses ("" none). A proxied session has none: only
+// the proxy reaches the server. The exception was open to every service of the system's service host, and
+// a direct packet to the server would show it this computer's own address.
+inline QString serverExceptionIp(bool isProxied, const QString &serverIp)
+{
+    return isProxied || isReservedEndpoint(serverIp) ? QString() : serverIp;
+}
+
 // The advanced-parameters "remote" and the firewall exception made for it (review of a6ffaec0, F6
 // finding 2): host is the configured remote it was made for, ip the address permitted ("" none).
 struct CustomRemoteException
@@ -44,8 +62,8 @@ struct CustomRemoteException
 // place a hostname is looked up, and never while a proxy is selected), at proxy changes and when the
 // advanced parameters change (resolve null: no lookup). A hostname's address is kept only while it is
 // still the configured host, no proxy is selected and its last lookup succeeded; removed or changed
-// configuration, a proxy and a failed lookup all leave no exception. A literal IP is permitted as
-// before (configured by the user, no lookup involved).
+// configuration, a proxy and a failed lookup all leave no exception. A literal IP needs no lookup, but
+// follows the same rule: with a proxy the server is reached only through it.
 inline CustomRemoteException customRemoteException(const QString &host, bool isIp, bool isDomain, bool isProxySelected,
                                                    const CustomRemoteException &current,
                                                    const std::function<QString()> *resolve)
@@ -53,10 +71,13 @@ inline CustomRemoteException customRemoteException(const QString &host, bool isI
     if (host.isEmpty()) {
         return {};
     }
-    if (isIp) {
-        return {host, host};
+    if (isProxySelected) {
+        return {};
     }
-    if (!isDomain || isProxySelected) {
+    if (isIp) {
+        return isReservedEndpoint(host) ? CustomRemoteException() : CustomRemoteException{host, host};
+    }
+    if (!isDomain) {
         return {};
     }
     if (resolve != nullptr) {

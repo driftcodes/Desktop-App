@@ -199,6 +199,8 @@ private slots:
     void testEmptyWalkFailsWithLocationUnavailable();
     void testEmptyWalkUnderProxyFailsWithProxyRequiresTcp();
     void testProxyWithNonTcpProtocolRefusesDirectConnection();
+    void testReservedEndpointIsRefused();
+    void testReservedEndpointSetByConnectorIsRefused();
     void testProxyRefusalWordingFollowsCarriage_data();
     void testProxyRefusalWordingFollowsCarriage();
     void testEmptyWalkUnderUdpCapableSocksSaysOpenVpn();

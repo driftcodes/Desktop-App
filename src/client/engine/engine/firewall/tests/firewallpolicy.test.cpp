@@ -1610,7 +1610,7 @@ void TestFirewallPolicy::testCustomRemoteExceptionFollowsProxyAndConfig()
     nextLookup.clear();
     QVERIFY(reconcile(host, false, true, false, true));
     QVERIFY(!isPermitted(resolvedIp));
-    // A literal IP is permitted as before, without a lookup.
+    // A literal IP is permitted without a proxy, without a lookup.
     const int before = lookups;
     QVERIFY(reconcile(QStringLiteral("198.51.100.4"), true, false, false, true));
     QCOMPARE(lookups, before);
@@ -1671,7 +1671,7 @@ void TestFirewallPolicy::testProxyChangePublishesNoObsoleteRemote()
         QVERIFY(contains(refreshes.last(), oldIp));
     }
 
-    // A literal IP remote is kept across the transition, as intended before.
+    // A literal IP remote goes with the proxy's arrival too: the server is reached only through it.
     refreshes.clear();
     current = customRemoteException(literal, true, false, false, current, &resolve);
     QVERIFY(firewall_policy::applyExceptionChanges(exceptions, nullptr, current.ip, refresh));
@@ -1679,9 +1679,64 @@ void TestFirewallPolicy::testProxyChangePublishesNoObsoleteRemote()
     current = customRemoteException(literal, true, false, true, current, nullptr);
     QVERIFY(firewall_policy::applyExceptionChanges(exceptions, &proxy, current.ip, refresh));
     for (const Snapshot &s : refreshes) {
-        QVERIFY(contains(s, literal));
         QVERIFY(!contains(s, oldIp));
     }
+    QCOMPARE(refreshes.size(), 2);
+    QVERIFY(contains(refreshes.first(), literal));
+    QVERIFY(!contains(refreshes.last(), literal));
+}
+
+void TestFirewallPolicy::testProxiedSessionHasNoServerException()
+{
+    // T0, finding 6: a session through the proxy kept a direct permit for the VPN server, for the system's
+    // service host among others.
+    using firewall_policy::serverExceptionIp;
+    const QString server = QStringLiteral("203.0.113.5");
+    QCOMPARE(serverExceptionIp(false, server), server);
+    QCOMPARE(serverExceptionIp(true, server), QString());
+    QCOMPARE(serverExceptionIp(false, QString()), QString());
+
+    FakeFirewallController controller(true);
+    FirewallExceptions exceptions = makeExceptions(true);
+    bool isChanged = false;
+    exceptions.setConnectingIp(serverExceptionIp(true, server), isChanged);
+    firewall_policy::applyConnectedState(controller, exceptions, serverExceptionIp(true, server), false, true);
+    QCOMPARE(controller.lastConnectingIp, QString());
+    QVERIFY(!controller.lastIps.contains(server));
+
+    // The advanced-parameters remote, a literal address included.
+    using firewall_policy::customRemoteException;
+    QCOMPARE(customRemoteException(server, true, false, true, {}, nullptr).ip, QString());
+    QCOMPARE(customRemoteException(server, true, false, false, {}, nullptr).ip, server);
+
+    // The reserved range (T0, finding 7): never an exception, with or without a proxy.
+    for (const QString &address : {QStringLiteral("10.255.255.0"), QStringLiteral("10.255.255.1"), QStringLiteral("10.255.255.255"),
+                                   QStringLiteral("::ffff:10.255.255.1")}) {
+        QVERIFY2(firewall_policy::isReservedEndpoint(address), qPrintable(address));
+        QCOMPARE(serverExceptionIp(false, address), QString());
+        QCOMPARE(customRemoteException(address, true, false, false, {}, nullptr).ip, QString());
+    }
+    for (const QString &address : {QStringLiteral("10.255.254.255"), QStringLiteral("11.0.0.0"), QStringLiteral("10.0.0.1"), server,
+                                   QStringLiteral("vpn.example.com"), QStringLiteral("2001:db8::1"), QString()}) {
+        QVERIFY2(!firewall_policy::isReservedEndpoint(address), qPrintable(address));
+    }
+}
+
+void TestFirewallPolicy::testProxyEndpointForTheFirewall()
+{
+    FirewallExceptions exceptions;
+    QCOMPARE(exceptions.proxyIp(), QString());
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_HTTP, "192.168.1.20", 8080, "", ""));
+    QCOMPARE(exceptions.proxyIp(), QStringLiteral("192.168.1.20"));
+    QCOMPARE(exceptions.proxyEndpointPort(), 8080u);
+    // The UDP relay of a SOCKS5 proxy has a port of its own.
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "192.168.1.20", 1080, "", ""));
+    QCOMPARE(exceptions.proxyIp(), QStringLiteral("192.168.1.20"));
+    QCOMPARE(exceptions.proxyEndpointPort(), 0u);
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_HTTP, "192.168.1.20", 8080, "", ""));
+    exceptions.setProxyIP(types::ProxySettings());
+    QCOMPARE(exceptions.proxyIp(), QString());
+    QCOMPARE(exceptions.proxyEndpointPort(), 0u);
 }
 
 void TestFirewallPolicy::testCliDisconnectIgnoresLoginState()

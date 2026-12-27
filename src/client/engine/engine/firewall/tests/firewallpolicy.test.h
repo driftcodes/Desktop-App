@@ -50,6 +50,8 @@ private slots:
     void testCustomRemoteExceptionFollowsProxyAndConfig();
     void testProxyChangePublishesNoObsoleteRemote();
     // Phase 2.1
+    void testProxiedSessionHasNoServerException();
+    void testProxyEndpointForTheFirewall();
     void testCliDisconnectIgnoresLoginState();
     void testCliAlreadyDisconnectedExplainsFirewall();
     void testAlwaysOnAsksBeforeTurningOn();

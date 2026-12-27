@@ -9,6 +9,7 @@
 #include "engine/connectionmanager/connectors/iconnectionfactory.h"
 #include "engine/connectionmanager/connectors/iconnectionplatformpolicy.h"
 #include "engine/dns/idnsconfigurator.h"
+#include "engine/firewall/firewallpolicy.h"
 #include "engine/networkdetectionmanager/inetworkdetectionmanager.h"
 #include "engine/sleepevents/isleepevents.h"
 #include "utils/extraconfig.h"
@@ -892,6 +893,10 @@ void ConnectionManager::onHostnamesResolved()
         return;
     }
 
+    if (refuseReservedEndpoint(currentConnectionDescr_.ip, currentConnectionDescr_.hostname)) {
+        return;
+    }
+
     qCInfo(LOG_CONNECTION) << "Connecting to IP:" << currentConnectionDescr_.ip << " protocol:" << currentConnectionDescr_.protocol.toLongString() << " port:" << currentConnectionDescr_.port;
     emit attemptStarting(isSocksUdpAttempt());
     if (!lastRequest_.openVpn.amneziawgPreset.isEmpty()) {
@@ -963,6 +968,11 @@ void ConnectionManager::onConnectionPrepared()
     // resolutions) must not dial the already-running connector a second time.
     if (isConnectorDialed_) {
         qCDebug(LOG_CONNECTION) << "ConnectionManager::onConnectionPrepared(), already dialed, ignored";
+        return;
+    }
+
+    // The advanced parameters may have replaced the endpoint since it was checked.
+    if (refuseReservedEndpoint(connector_->effectiveIp(), connector_->effectiveHostname())) {
         return;
     }
 
@@ -1381,6 +1391,18 @@ void ConnectionManager::stopWithError(ConnectError err, const QString &errorDeta
     pendingOutcome_.errorDetail = errorDetail;
     pendingOutcome_.isUserInitiated = false;
     enterStopping();
+}
+
+bool ConnectionManager::refuseReservedEndpoint(const QString &ip, const QString &hostname)
+{
+    // The advanced parameters' remote replaces the server's address in an OpenVPN configuration.
+    if (!firewall_policy::isReservedEndpoint(ip) && !firewall_policy::isReservedEndpoint(hostname) &&
+        !firewall_policy::isReservedEndpoint(ExtraConfig::instance().getRemoteIpFromExtraConfig())) {
+        return false;
+    }
+    qCWarning(LOG_CONNECTION) << "The VPN server's address is in 10.255.255.0/24, reserved for addresses inside the tunnel; refusing to connect";
+    failWithError(ConnectError::kReservedEndpoint);
+    return true;
 }
 
 void ConnectionManager::failWithError(ConnectError err)

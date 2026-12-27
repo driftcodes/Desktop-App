@@ -2540,14 +2540,18 @@ void Engine::onConnectionManagerConnectingToHostname(const QString &hostname, co
     emit connectingHostnameChanged(hostname);
     connectStateController_->setConnectingState(locationId_);
 
-    qCDebug(LOG_CONNECTION) << "Whitelist connecting ip:" << ip;
+    if (serverExceptionIp(ip).isEmpty()) {
+        qCDebug(LOG_CONNECTION) << "No firewall exception for the VPN server: it is reached through the proxy only";
+    } else {
+        qCDebug(LOG_CONNECTION) << "Whitelist connecting ip:" << ip;
+    }
     if (!dnsServers.isEmpty())
     {
         qCDebug(LOG_CONNECTION) << "Whitelist DNS-server ip:" << dnsServers;
     }
 
     bool bChanged1 = false;
-    firewallExceptions_.setConnectingIp(ip, bChanged1);
+    firewallExceptions_.setConnectingIp(serverExceptionIp(ip), bChanged1);
     bool bChanged2 = false;
     firewallExceptions_.setDNSServers(dnsServers, bChanged2);
     if (bChanged1 || bChanged2)
@@ -3687,7 +3691,7 @@ void Engine::updateFirewallSettings(bool forceTurnOn)
                 firewallWindscribeOnlyIpsWhileNotConnected());
         } else {
             firewallController_->firewallOn(
-                connectionManager_->getLastConnectedIp(),
+                serverExceptionIp(connectionManager_->getLastConnectedIp()),
                 firewallExceptions_.getIPAddressesForFirewallForConnectedState(),
                 engineSettings_.isAllowLanTraffic(),
                 locationId_.isCustomConfigsLocation(),
@@ -3989,9 +3993,15 @@ void Engine::onConnectStateChanged(CONNECT_STATE state, DISCONNECT_REASON reason
     WSNet::instance()->setIsConnectedToVpnState(state == CONNECT_STATE_CONNECTED);
 }
 
+QString Engine::serverExceptionIp(const QString &serverIp) const
+{
+    return firewall_policy::serverExceptionIp(requestProxySettings().isProxyEnabled(), serverIp);
+}
+
 void Engine::applyConnectedFirewall()
 {
-    firewall_policy::applyConnectedState(*firewallController_, firewallExceptions_, connectionManager_->getLastConnectedIp(),
+    firewall_policy::applyConnectedState(*firewallController_, firewallExceptions_,
+                                         serverExceptionIp(connectionManager_->getLastConnectedIp()),
                                          engineSettings_.isAllowLanTraffic(), locationId_.isCustomConfigsLocation());
 #ifdef Q_OS_WIN
     confirmFirewallOnIfApplied();

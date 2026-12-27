@@ -87,6 +87,8 @@ enum class ConnectError {
                                         // through the relay; the walk moves on to OpenVPN TCP, else terminal
     kProxyRequiresOpenVpn = 29,         // as kProxyRequiresTcp, but the proxy carries OpenVPN UDP too (SOCKS5, IPv4
                                         // address, UDP through SOCKS5 enabled); terminal
+    kReservedEndpoint = 30,             // the VPN server's address is in 10.255.255.0/24, reserved for addresses
+                                        // inside Windscribe's tunnel (e.g. in an imported profile); terminal
 };
 
 enum PROXY_SHARING_TYPE {

@@ -396,6 +396,7 @@ private:
     // firewallController_->firewallOff() and the state it came to (Windows: "off" only once removed).
     void turnFirewallOff();
     // The connected state's firewall request (firewall_policy::applyConnectedState).
+    QString serverExceptionIp(const QString &serverIp) const;  // for this request (none through a proxy)
     void applyConnectedFirewall();
     // Points the engine's own traffic (API, firewall proxy exception, imported-server probes) at
     // requestProxySettings() when that changed.

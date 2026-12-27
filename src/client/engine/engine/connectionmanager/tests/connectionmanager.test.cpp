@@ -539,6 +539,7 @@ void TestConnectionManager::testClassifyConnectErrorMatrix()
     QCOMPARE(classifyConnectError(ConnectError::kProxyUnreachable, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxyRequiresTcp, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxyRequiresOpenVpn, true, false, false), C::Unknown);
+    QCOMPARE(classifyConnectError(ConnectError::kReservedEndpoint, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxySettingsInvalid, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kProxyHandshakeFailed, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kSocksUdpUnavailable, true, false, false), C::Unknown);
@@ -3120,6 +3121,58 @@ void TestConnectionManager::testProxyWithNonTcpProtocolRefusesDirectConnection()
     QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
     FakeConnection *conn = connectionFactory_->lastCreated();
     QVERIFY(conn == nullptr || conn->startConnectCount() == 0);
+}
+
+void TestConnectionManager::testReservedEndpointIsRefused()
+{
+    // 10.255.255.0/24 is inside the tunnel, never a server: an imported profile naming it is not dialed,
+    // directly or through a proxy, and no address is passed on for a firewall exception.
+    for (const bool isProxied : {false, true}) {
+        CurrentConnectionDescr d = makeIkev2Descr();
+        d.connectionNodeType = CONNECTION_NODE_CUSTOM_CONFIG;
+        d.protocol = types::Protocol::OPENVPN_TCP;
+        d.ip = "10.255.255.7";
+        attemptStrategyFactory_->setCurrentConnectionSettings(d);
+        QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+        QSignalSpy hostnameSpy(cm_, &ConnectionManager::connectingToHostname);
+        ConnectRequest req;
+        req.bli = QSharedPointer<FakeLocationInfo>::create();
+        if (isProxied) {
+            req.proxySettings = types::ProxySettings(PROXY_OPTION_HTTP, "127.0.0.1", 2080, "", "");
+        }
+        cm_->clickConnect(req);
+        QTRY_COMPARE(errorSpy.count(), 1);
+        QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kReservedEndpoint);
+        QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+        QCOMPARE(hostnameSpy.count(), 0);
+        FakeConnection *conn = connectionFactory_->lastCreated();
+        QVERIFY(conn == nullptr || (conn->prepareCount() == 0 && conn->startConnectCount() == 0));
+    }
+}
+
+void TestConnectionManager::testReservedEndpointSetByConnectorIsRefused()
+{
+    {
+        // The advanced parameters' remote, which replaces the server's address.
+        ExtraConfigMock::remoteIp = "10.255.255.9";
+        QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+        startConnecting();
+        ExtraConfigMock::remoteIp.clear();
+        QTRY_COMPARE(errorSpy.count(), 1);
+        QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kReservedEndpoint);
+    }
+    connectionFactory_->setPrepareBehavior(FakeConnection::PrepareBehavior::Manual);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy hostnameSpy(cm_, &ConnectionManager::connectingToHostname);
+    FakeConnection *conn = startConnecting();
+    QVERIFY(conn);
+    QTRY_COMPARE(conn->prepareCount(), 1);
+    conn->setEffectiveIp("10.255.255.1");
+    emit conn->prepared();
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kReservedEndpoint);
+    QCOMPARE(hostnameSpy.count(), 0);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
 }
 
 void TestConnectionManager::testProxyRefusalWordingFollowsCarriage_data()

@@ -141,6 +141,8 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
             return QString("Error: A proxy is configured and only OpenVPN TCP can use it. Choose OpenVPN TCP (or a custom config with a TCP remote), or turn off the proxy");
         case ConnectError::kProxyRequiresOpenVpn:
             return QString("Error: A proxy is configured and only OpenVPN (UDP or TCP) can use it. Choose OpenVPN UDP or TCP (or an OpenVPN custom config), or turn off the proxy");
+        case ConnectError::kReservedEndpoint:
+            return QString("Error: The VPN server's address is in 10.255.255.0/24, which is reserved for addresses inside the tunnel. Correct the remote address (custom config or advanced parameters)");
         case ConnectError::kRouteSetupFailure:
             return QString("Error: The VPN connected but its routes could not be added");
         case ConnectError::kDnsLeakProtectionFailed:

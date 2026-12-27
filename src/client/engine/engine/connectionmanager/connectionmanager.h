@@ -280,6 +280,8 @@ private:
     void connectOrStartConnectTimer();
     void clearCachedConfigIfExhausted(bool isCachedConfigFailure);
     void startFailoverReconnect();
+    // Ends the session if either names an address no VPN server may have; true if it did.
+    bool refuseReservedEndpoint(const QString &ip, const QString &hostname);
     void failWithError(ConnectError err);
     // The refusal for an attempt the request's proxy cannot carry (proxy_carriage::refusalFor).
     ConnectError proxyRefusal() const;

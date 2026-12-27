@@ -131,6 +131,10 @@ public:
         lastUserInput_ = response;
     }
 
+    // As the IKEv2 connector does with an advanced-parameters remote: another endpoint than the node's.
+    void setEffectiveIp(const QString &ip) { effectiveIp_ = ip; }
+    QString effectiveIp() const override { return effectiveIp_.isEmpty() ? IConnection::effectiveIp() : effectiveIp_; }
+
     // Null (the default) models a connector whose config carries no DNS of its own; WG tests set it.
     QString tunnelDefaultDns() const override { return tunnelDefaultDns_; }
     void setTunnelDefaultDns(const QString &dns) { tunnelDefaultDns_ = dns; }
@@ -203,6 +207,7 @@ private:
     bool allowFirewallAfterConnectionRuntime_ = true;
     int startConnectCount_ = 0;
     int startDisconnectCount_ = 0;
+    QString effectiveIp_;
     int prepareCount_ = 0;
     int teardownCount_ = 0;
     int continueWithUserInputCount_ = 0;
