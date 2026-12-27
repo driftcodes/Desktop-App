@@ -51,11 +51,17 @@ public:
 
     const QString& connectingIp() const;
 
+    // The selected proxy ("" none or invalid) and the one port of it that is used; 0: any (SOCKS5: its
+    // UDP relay has a port of its own).
+    const QString& proxyIp() const { return proxyIP_; }
+    uint proxyEndpointPort() const { return proxyEndpointPort_; }
+
 private:
     void addDnsServers(UniqueIpList &ipList) const;
 
     QSet<QString> hostIPs_;
     QString proxyIP_;
+    uint proxyEndpointPort_ = 0;
     bool isProxySelected_ = false;
     QString remoteIP_;
     QStringList locationsPingIPs_;

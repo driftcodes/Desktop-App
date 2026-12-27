@@ -16,6 +16,8 @@ void FirewallController::firewallOn(const QString &connectingIp, const QSet<QStr
     } else {
         bStateChanged_ = (latestEnabledState_ != true ||
                           latestConnectingIp_ != connectingIp ||
+                          latestProxyIp_ != proxyIp_ ||
+                          latestProxyPort_ != proxyPort_ ||
                           latestIps_ != ips ||
                           latestWindscribeOnlyIps_ != windscribeOnlyIps ||
                           latestAllowLanTraffic_ != bAllowLanTraffic ||
@@ -28,6 +30,8 @@ void FirewallController::commitFirewallOn(const QString &connectingIp, const QSe
                                           const QSet<QString> &windscribeOnlyIps)
 {
     latestConnectingIp_ = connectingIp;
+    latestProxyIp_ = proxyIp_;
+    latestProxyPort_ = proxyPort_;
     latestIps_ = ips;
     latestWindscribeOnlyIps_ = windscribeOnlyIps;
     latestAllowLanTraffic_ = bAllowLanTraffic;

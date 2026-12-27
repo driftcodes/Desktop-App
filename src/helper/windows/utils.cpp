@@ -20,6 +20,7 @@
 #include "firewallfilter.h"
 #include "fwpm_wrapper.h"
 #include "ipv6_firewall.h"
+#include "lan_rules.h"
 #include "scoped_permit_plan.h"
 #include "service_registry.h"
 #include "split_tunneling/split_tunneling.h"
@@ -856,6 +857,69 @@ bool addFilterV6(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_
             // Only record the id on success: on failure FwpmFilterAdd0 leaves it undefined and
             // a stale value would be picked up later by cleanup paths trying to delete filters.
             (*filterId).push_back(id);
+        }
+    }
+    return success;
+}
+
+bool addPermitFilterDhcpV6(HANDLE engineHandle, UINT8 weight, GUID subLayerKey, wchar_t *subLayerName, std::vector<UINT64> *filterIds)
+{
+    AppsIds service;
+    service.setFromList({getSystemDir() + L"\\svchost.exe"});
+    if (service.count() == 0) {
+        spdlog::error("DHCPv6 filter: the service host's identity is unknown; no permit without it");
+        return false;
+    }
+    const std::vector<types::IpAddressRange> peers = lan_rules::dhcpV6Peers();
+    std::vector<FWP_V6_ADDR_AND_MASK> masks(peers.size());
+
+    std::vector<FWPM_FILTER_CONDITION0> conditions(4);
+    conditions[0].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+    conditions[0].matchType = FWP_MATCH_EQUAL;
+    conditions[0].conditionValue.type = FWP_UINT8;
+    conditions[0].conditionValue.uint8 = IPPROTO_UDP;
+    conditions[1].fieldKey = FWPM_CONDITION_IP_LOCAL_PORT;
+    conditions[1].matchType = FWP_MATCH_EQUAL;
+    conditions[1].conditionValue.type = FWP_UINT16;
+    conditions[1].conditionValue.uint16 = lan_rules::kDhcpV6ClientPort;
+    conditions[2].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+    conditions[2].matchType = FWP_MATCH_EQUAL;
+    conditions[2].conditionValue.type = FWP_UINT16;
+    conditions[2].conditionValue.uint16 = lan_rules::kDhcpV6ServerPort;
+    conditions[3].fieldKey = FWPM_CONDITION_ALE_APP_ID;
+    conditions[3].matchType = FWP_MATCH_EQUAL;
+    conditions[3].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+    conditions[3].conditionValue.byteBlob = (FWP_BYTE_BLOB *)service.getAppId(0);
+    for (size_t i = 0; i < peers.size(); ++i) {
+        memcpy(masks[i].addr, peers[i].address().bytes(), sizeof(masks[i].addr));
+        masks[i].prefixLength = peers[i].prefixLength();
+        FWPM_FILTER_CONDITION0 condition = {};
+        condition.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        condition.matchType = FWP_MATCH_EQUAL;
+        condition.conditionValue.type = FWP_V6_ADDR_MASK;
+        condition.conditionValue.v6AddrMask = &masks[i];
+        conditions.push_back(condition);  // several addresses: any of them
+    }
+
+    bool success = true;
+    for (const GUID &layer : {FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6}) {
+        FWPM_FILTER0 filter = {};
+        filter.subLayerKey = subLayerKey;
+        filter.displayData.name = subLayerName;
+        filter.layerKey = layer;
+        filter.action.type = FWP_ACTION_PERMIT;
+        filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        filter.weight.type = FWP_UINT8;
+        filter.weight.uint8 = weight;
+        filter.filterCondition = conditions.data();
+        filter.numFilterConditions = static_cast<UINT32>(conditions.size());
+        UINT64 id = 0;
+        const DWORD ret = FwpmFilterAdd0(engineHandle, &filter, NULL, &id);
+        if (ret != ERROR_SUCCESS) {
+            spdlog::error("Error adding DHCPv6 filter: {}", ret);
+            success = false;
+        } else if (filterIds != nullptr) {
+            filterIds->push_back(id);
         }
     }
     return success;

@@ -16,14 +16,18 @@ void FirewallExceptions::setProxyIP(const types::ProxySettings &proxySettings)
     if (proxySettings.option() == PROXY_OPTION_NONE) {
         isProxySelected_ = false;
         proxyIP_.clear();
+        proxyEndpointPort_ = 0;
     } else if (proxySettings.option() == PROXY_OPTION_HTTP || proxySettings.option() == PROXY_OPTION_SOCKS) {
         // A selected proxy keeps the proxied (narrower) exceptions even when its settings are invalid;
         // only an invalid address is not permitted (it is no IP, and the proxy is unusable anyway).
         isProxySelected_ = true;
         if (proxySettings.isValid()) {
             proxyIP_ = proxySettings.address();
+            // A SOCKS5 proxy also relays UDP, on a port it chooses itself.
+            proxyEndpointPort_ = proxySettings.option() == PROXY_OPTION_HTTP ? proxySettings.getPort() : 0;
         } else {
             proxyIP_.clear();
+            proxyEndpointPort_ = 0;
         }
     } else {
         WS_ASSERT(false);

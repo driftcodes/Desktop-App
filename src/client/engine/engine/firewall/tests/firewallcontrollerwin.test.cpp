@@ -128,6 +128,29 @@ void TestFirewallControllerWin::testRedundantConfirmedOffSkipsHelper()
     QVERIFY(firewall_policy::isOnApplied(c));
 }
 
+void TestFirewallControllerWin::testProxyEndpointIsSentWhenItChanges()
+{
+    Helper helper;
+    FirewallController_win c(nullptr, &helper);
+    turnOn(c);
+    QCOMPARE(helper.onCalls, 1);
+    QVERIFY(helper.lastProxyIp.isEmpty());
+    // Another proxy with everything else the same: sent again, once.
+    c.setProxyEndpoint("192.168.1.20", 8080);
+    turnOn(c);
+    turnOn(c);
+    QCOMPARE(helper.onCalls, 2);
+    QCOMPARE(helper.lastProxyIp, QString("192.168.1.20"));
+    QCOMPARE(helper.lastProxyPort, 8080u);
+    c.setProxyEndpoint("192.168.1.20", 0);
+    turnOn(c);
+    QCOMPARE(helper.onCalls, 3);
+    c.setProxyEndpoint(QString(), 0);
+    turnOn(c);
+    QCOMPARE(helper.onCalls, 4);
+    QVERIFY(helper.lastProxyIp.isEmpty());
+}
+
 void TestFirewallControllerWin::testPortsDoNotRevalidateTheFirewall()
 {
     // The base class's static-IP port cache has its own flag: updating it after an unconfirmed on does

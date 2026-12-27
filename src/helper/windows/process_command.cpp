@@ -359,6 +359,8 @@ struct FirewallOnRequest
     std::vector<std::wstring> windscribeOnlyIps;
     bool allowLanTraffic;
     bool isCustomConfig;
+    std::wstring proxyIp;
+    unsigned int proxyPort;
 };
 // Recursive: the startup and retry paths below call startStartupLanHold() with it held.
 std::recursive_mutex g_firewallOnMutex;
@@ -410,7 +412,8 @@ scoped_permits::BootSetting effectiveBootSetting()
 bool applyFirewallOn(const FirewallOnRequest &request, bool holdLanPermit, bool requireComplete = false)
 {
     return FirewallFilter::instance().on(request.connectingIp.c_str(), request.ips, request.windscribeOnlyIps,
-                                         request.allowLanTraffic, request.isCustomConfig, holdLanPermit, requireComplete);
+                                         request.allowLanTraffic, request.isCustomConfig, request.proxyIp,
+                                         static_cast<uint16_t>(request.proxyPort), holdLanPermit, requireComplete);
 }
 
 void registerBaselineReadyCallback()
@@ -730,7 +733,9 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     std::vector<std::wstring> windscribeOnlyIps;
     bool bAllowLanTraffic;
     bool bIsCustomConfig;
-    deserializePars(pars, connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig);
+    std::wstring proxyIp;
+    unsigned int proxyPort = 0;
+    deserializePars(pars, connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig, proxyIp, proxyPort);
 
     // connectingIp may be empty (always-on firewall before any connection); when present it must
     // be a single IP. Rather than reject the whole request on bad input, sanitize it: drop an
@@ -739,6 +744,10 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     if (!connectingIp.empty() && !NetworkValidation::isValidIpAddress(connectingIp)) {
         spdlog::error(L"firewallOn: clearing invalid connectingIp: \"{}\"", connectingIp);
         connectingIp.clear();
+    }
+    if (!proxyIp.empty() && (!NetworkValidation::isValidIpAddress(proxyIp) || proxyPort > 65535)) {
+        spdlog::error("firewallOn: dropping an invalid proxy address");
+        proxyIp.clear();
     }
 
     const auto isInvalid = [](const std::wstring &ip) {
@@ -751,7 +760,7 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     ips.erase(std::remove_if(ips.begin(), ips.end(), isInvalid), ips.end());
     windscribeOnlyIps.erase(std::remove_if(windscribeOnlyIps.begin(), windscribeOnlyIps.end(), isInvalid), windscribeOnlyIps.end());
 
-    if (!windscribeOnlyIps.empty()) {
+    if (!windscribeOnlyIps.empty() || !proxyIp.empty()) {
         // The scoped permits need Windscribe's programs; look again if none were found at start.
         SplitTunneling::instance().redetectWindscribeAppsIfMissing();
     }
@@ -768,7 +777,7 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     // Without it in place the firewall goes on without its LAN permit (so the LAN DNS path stays
     // closed) until the baseline gets in, and the request is reported as incomplete.
     const bool isBaselineInPlace = DnsFirewall::instance().setBaselineEnabled(true);
-    FirewallOnRequest request{connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig};
+    FirewallOnRequest request{connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig, proxyIp, proxyPort};
     const bool isFirewallComplete = applyFirewallOn(request, !isBaselineInPlace, requireComplete);
     if (requireComplete && !isFirewallComplete) {
         // Aborted: the rules kept from the previous instance stay in force, permits included; nothing

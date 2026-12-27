@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "boot_setting_store.h"
+#include "lan_rules.h"
 #include "scoped_permit_plan.h"
 #include "../common/protection_report.h"
 #include "../common/protection_report_io.h"
@@ -1082,6 +1083,126 @@ void testFailedFirewallOffKeepsDnsBaseline()
     boot.retry();
     VERIFY(!boot.isFirewallOn && !boot.isBaselineIn && !boot.work.isPending());
     VERIFY(!boot.hasLeaked);
+}
+
+// The main firewall around the local-network rules, as firewallfilter.cpp builds it: whether an ordinary
+// program's packet leaves on the tunnel or on another adapter. The highest weight decides.
+bool isThroughMainFirewall(const lan_rules::Request &r, bool isTunnel, const char *address)
+{
+    const IpAddress a{std::string(address)};
+    int weight = 0;  // every address blocked
+    bool isPermit = false;
+    const auto apply = [&](int w, bool p) {
+        VERIFY(w != weight || p == isPermit);  // no two rules of one weight that contradict each other
+        if (w > weight) {
+            weight = w;
+            isPermit = p;
+        }
+    };
+    if (isTunnel) {
+        apply(1, true);
+        if (scoped_permits::rangeContains(lan_rules::reservedRange(), a)) {
+            apply(8, true);
+        }
+    }
+    if (scoped_permits::rangeContains(IpAddressRange(std::string("fe80::/10")), a)) {
+        apply(8, true);
+    }
+    for (const auto &rule : lan_rules::mainFirewallRules(r)) {
+        if (rule.scope == lan_rules::Scope::kTunnelAdapter && !isTunnel) {
+            continue;
+        }
+        for (const auto &range : rule.ranges) {
+            VERIFY(range.isValid());
+            if (scoped_permits::rangeContains(range, a)) {
+                apply(rule.weight, rule.isPermit);
+            }
+        }
+    }
+    return isPermit;
+}
+
+void testLocalNetworkOfImportedProfiles()
+{
+    using lan_rules::Request;
+    const char *local[] = {"10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.1.1", "169.254.7.7", "fd00::1", "fc12::9"};
+    // Names of the local network (mDNS, LLMNR), IPv4 and IPv6.
+    const char *names[] = {"224.0.0.251", "224.0.0.252", "239.255.255.250", "ff02::fb", "ff02::1:3"};
+    for (const bool isLanAllowed : {false, true}) {
+        for (const bool isCustom : {false, true}) {
+            const Request r{isLanAllowed, isCustom, false};
+            for (const char *address : local) {
+                // Outside the tunnel only the setting counts, not the kind of location (it did before: an
+                // imported profile opened it, also after Disconnect with Always On).
+                VERIFY(isThroughMainFirewall(r, false, address) == isLanAllowed);
+                // Inside it: an imported profile's private addresses, never those of Windscribe's servers.
+                VERIFY(isThroughMainFirewall(r, true, address) == isCustom);
+            }
+            for (const char *address : names) {
+                VERIFY(isThroughMainFirewall(r, false, address) == isLanAllowed);
+                VERIFY(isThroughMainFirewall(r, true, address) == isCustom);
+            }
+            VERIFY(!isThroughMainFirewall(r, false, "10.255.255.3"));
+            VERIFY(isThroughMainFirewall(r, true, "10.255.255.3"));
+            VERIFY(!isThroughMainFirewall(r, false, "8.8.8.8") && isThroughMainFirewall(r, true, "8.8.8.8"));
+            VERIFY(isThroughMainFirewall(r, false, "fe80::1"));  // neighbor discovery
+            VERIFY(lan_rules::isOpenOutsideTunnel(r) == isLanAllowed);  // what the IPv6 block uses
+            // While the DNS baseline is missing nothing local is open, in the tunnel or out of it.
+            const Request held{isLanAllowed, isCustom, true};
+            for (const char *address : local) {
+                VERIFY(!isThroughMainFirewall(held, false, address) && !isThroughMainFirewall(held, true, address));
+            }
+        }
+    }
+    for (const bool isCustom : {false, true}) {
+        for (const auto &rule : lan_rules::mainFirewallRules(Request{true, isCustom, false})) {
+            // The rules of a tunnel adapter do not outlive a restart (the adapter does not either), and
+            // holdLanPermit() closes the network by removing the permits of weight 4: every permit for
+            // the network outside the tunnel must have it.
+            VERIFY(rule.isPersistent == (rule.scope == lan_rules::Scope::kEveryAdapter));
+            VERIFY(!rule.isPermit || rule.scope == lan_rules::Scope::kTunnelAdapter || rule.weight == 4);
+        }
+    }
+}
+
+void testEndpointInTheLocalNetwork()
+{
+    using lan_rules::EndpointPermit;
+    using lan_rules::endpointPermit;
+    const auto permit = [](const char *address, bool isHeld = false) {
+        return endpointPermit(lan_rules::Request{false, true, isHeld}, IpAddress(std::string(address)));
+    };
+    VERIFY(permit("203.0.113.5") == EndpointPermit::kOrdinary);
+    VERIFY(permit("172.32.0.1") == EndpointPermit::kOrdinary);
+    VERIFY(permit("127.0.0.1") == EndpointPermit::kOrdinary);
+    VERIFY(permit("192.168.1.20") == EndpointPermit::kLocal);
+    VERIFY(permit("10.255.254.1") == EndpointPermit::kLocal);
+    VERIFY(permit("fd00::20") == EndpointPermit::kLocal);
+    VERIFY(permit("192.168.1.20", true) == EndpointPermit::kNone);
+    VERIFY(permit("203.0.113.5", true) == EndpointPermit::kOrdinary);
+    // Its permit would win over the block of the reserved range: never one there.
+    VERIFY(permit("10.255.255.1") == EndpointPermit::kNone && permit("10.255.255.254") == EndpointPermit::kNone);
+    VERIFY(permit("") == EndpointPermit::kNone && permit("proxy.example") == EndpointPermit::kNone);
+    for (const auto &rule : lan_rules::mainFirewallRules(lan_rules::Request{false, false, false})) {
+        VERIFY(rule.isPermit || rule.weight < lan_rules::kLocalEndpointWeight);
+    }
+    // An imported profile's hostname is looked up at the router; only the listed local servers count.
+    const std::vector<IpAddress> exceptions = {IpAddress(std::string("127.0.0.1")), IpAddress(std::string("8.8.8.8")),
+                                               IpAddress(std::string("192.168.1.1")), IpAddress(std::string("10.255.255.2")),
+                                               IpAddress(std::string("bad"))};
+    const auto dns = [&](bool isLanAllowed, bool isCustom, bool isHeld) {
+        return lan_rules::localDnsServers(lan_rules::Request{isLanAllowed, isCustom, isHeld}, exceptions);
+    };
+    VERIFY(dns(false, true, false) == std::vector<IpAddressRange>{IpAddressRange(std::string("192.168.1.1/32"))});
+    VERIFY(dns(true, true, false).empty() && dns(false, false, false).empty() && dns(false, true, true).empty());
+    const auto peers = lan_rules::dhcpV6Peers();
+    const auto isPeer = [&](const char *address) {
+        return std::any_of(peers.begin(), peers.end(), [&](const IpAddressRange &range) {
+            return scoped_permits::rangeContains(range, IpAddress(std::string(address)));
+        });
+    };
+    VERIFY(isPeer("ff02::1:2") && isPeer("fe80::1"));
+    VERIFY(!isPeer("ff02::fb") && !isPeer("ff02::1:3") && !isPeer("fd00::1") && !isPeer("2001:db8::1"));
 }
 
 using scoped_permits::StoredBootValue;
@@ -4910,6 +5031,8 @@ int main()
     testPartialSublayerRemovalIsAborted();
     testAlwaysOnStartWithUnreadableStatusKeepsDnsBlock();
     testFailedFirewallOffKeepsDnsBaseline();
+    testLocalNetworkOfImportedProfiles();
+    testEndpointInTheLocalNetwork();
     testStoredBootValue();
     testBootSettingOfBothPlaces();
     testOldBootSettingIsMoved();

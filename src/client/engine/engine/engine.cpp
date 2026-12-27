@@ -706,6 +706,7 @@ void Engine::initPart2()
     packetSizeControllerThread_->start(QThread::LowPriority);
 
     firewallController_ = CrossPlatformObjectFactory::createFirewallController(this, helper_);
+    firewallController_->setProxyEndpoint(firewallExceptions_.proxyIp(), firewallExceptions_.proxyEndpointPort());
     updateFirewallOnBoot();
 
     // Push the initial connectivity state to wsnet now that the firewall controller exists, so that an
@@ -4239,7 +4240,10 @@ void Engine::applyEngineTrafficProxy()
     // while a proxy is selected; no lookup here) go into the exceptions together, then the firewall is
     // refreshed once (review of 65da80a1, F6 finding 2: no refresh with the proxy and the old remote).
     firewall_policy::applyExceptionChanges(firewallExceptions_, update ? &*update : nullptr, customRemoteExceptionIp(false),
-                                           [this]() { updateFirewallSettings(); });
+                                           [this]() {
+        firewallController_->setProxyEndpoint(firewallExceptions_.proxyIp(), firewallExceptions_.proxyEndpointPort());
+        updateFirewallSettings();
+    });
     // With a proxy set, imported VPN endpoints are reached only through it: no direct DNS lookups,
     // pings or firewall exceptions for them before connecting.
     if (locationsModel_) {

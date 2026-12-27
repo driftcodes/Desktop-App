@@ -22,6 +22,14 @@ public:
     // Windows controller uses it; elsewhere it is empty.
     virtual void firewallOn(const QString &connectingIp, const QSet<QString> &ips, bool bAllowLanTraffic, bool bIsCustomConfig,
                             bool isVpnConnected, const QSet<QString> &windscribeOnlyIps = QSet<QString>());
+    // The selected proxy's address, for the next firewallOn ("" none; port 0: any, as a SOCKS5 proxy
+    // chooses the port of its UDP relay). Only the Windows controller uses it: a proxy in the local
+    // network stays reachable for Windscribe's programs with "Allow LAN traffic" off.
+    void setProxyEndpoint(const QString &ip, uint port)
+    {
+        proxyIp_ = ip;
+        proxyPort_ = port;
+    }
     virtual void firewallOff();
     virtual bool firewallActualState() = 0;
     // Whether the helper applied the last firewallOn completely (Windows: including the DNS baseline
@@ -71,7 +79,11 @@ protected:
                           const QSet<QString> &windscribeOnlyIps = QSet<QString>());
     void commitFirewallOff();
 
+    QString proxyIp_;
+    uint proxyPort_ = 0;
     QString latestConnectingIp_;
+    QString latestProxyIp_;
+    uint latestProxyPort_ = 0;
     QSet<QString> latestIps_;
     QSet<QString> latestWindscribeOnlyIps_;
     bool latestAllowLanTraffic_;

@@ -7,6 +7,7 @@
 #include "ipv6_firewall.h"
 #include "utils.h"
 #include "adapters_info.h"
+#include "lan_rules.h"
 #include "scoped_permit_plan.h"
 
 #define FIREWALL_SUBLAYER_IPV6_NAMEW WS_APP_IDENTIFIER_W L"IPV6FirewallSublayer"
@@ -407,10 +408,19 @@ bool Ipv6Firewall::addFilters(HANDLE engineHandle, bool allowLanTraffic, bool is
         arePermitsComplete = false;
     }
 
-    // Permit LAN v6 (ULA + multicast) per the Allow LAN setting; custom configs need private
-    // ranges allowed so third-party gateways/DNS work. No tunnel carve-out is needed here:
-    // FirewallFilter's tunnel-scoped hard block for these ranges wins across sublayers.
-    if (allowLanTraffic || isCustomConfig) {
+    // DHCPv6 (lan_rules.h): the block-all above is a hard block, so the main firewall's permit alone does
+    // not get it through; without it the adapter's IPv6 address runs out while connected.
+    ret = Utils::addPermitFilterDhcpV6(engineHandle, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, &pendingOtherFilterIds_);
+    if (!ret) {
+        spdlog::error("Could not add DHCPv6 allow filter (ipv6 sublayer)");
+        arePermitsComplete = false;
+    }
+
+    // Permit LAN v6 (ULA + multicast) outside the tunnel by the same rule as the main firewall
+    // (lan_rules.h): with "Allow LAN traffic" only. An imported profile's private addresses go through
+    // the tunnel adapter's own permit above. No tunnel carve-out is needed here: FirewallFilter's
+    // tunnel-scoped hard block for these ranges wins across sublayers.
+    if (lan_rules::isOpenOutsideTunnel(lan_rules::Request{allowLanTraffic, isCustomConfig, false})) {
         const std::vector<types::IpAddressRange> lanV6 = { types::IpAddressRange("fc00::/7"), types::IpAddressRange("ff00::/8") };
         ret = Utils::addFilterV6(engineHandle, &pendingOtherFilterIds_, FWP_ACTION_PERMIT, 4, subLayerGUID_, FIREWALL_SUBLAYER_IPV6_NAMEW, nullptr, &lanV6);
         if (!ret) {

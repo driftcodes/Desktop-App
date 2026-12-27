@@ -72,10 +72,10 @@ void forEachDirective(const QString &config, bool includeConnectionBlocks, Visit
     }
 }
 
-// Address ranges the Windscribe firewall lets through off the tunnel for a custom config, the only kind
-// of connection this classification is used for: helper/windows/firewallfilter.cpp permits the private
-// ranges, link-local and multicast whenever bIsCustomConfig is set, whatever the Allow LAN setting.
-// It blocks 10.255.255.0/24 (Windscribe's in-tunnel DNS) off the tunnel in every mode; a profile's
+// Local-network ranges: a profile that leaves them outside the tunnel does not want the firewall off.
+// Whether they are reachable there is for "Allow LAN traffic" to decide (on Windows for a custom config
+// too: helper/windows/lan_rules.h), not a reason to open everything else as well.
+// The firewall blocks 10.255.255.0/24 (Windscribe's in-tunnel DNS) off the tunnel in every mode; a profile's
 // direct route over that range must not count as a reason to turn the whole firewall off, so it stays
 // inside the 10.0.0.0/8 exemption here and the firewall keeps blocking it.
 const QVector<std::pair<quint32, quint32>> &firewallExemptRanges()
@@ -307,8 +307,8 @@ bool OvpnRoutingPolicy::sendsAllIpv4ThroughTunnel(const QStringList &pushedOptio
                                  isTunnelGateway(route.gateway)};
     }
 
-    // Addresses that may stay outside the tunnel without the firewall blocking them: its LAN /
-    // link-local / multicast exceptions, and the VPN server itself, which the firewall lets OpenVPN and
+    // Addresses that may stay outside the tunnel without counting against the firewall: the LAN /
+    // link-local / multicast ranges, and the VPN server itself, which the firewall lets OpenVPN and
     // system services reach (the connecting-IP permit); a route there serves OpenVPN's own connection.
     QVector<std::pair<quint64, quint64>> exempt;
     for (const auto &range : firewallExemptRanges()) {
