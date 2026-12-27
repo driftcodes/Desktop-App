@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "boot_setting_store.h"
 #include "scoped_permit_plan.h"
 #include "../common/protection_report.h"
 #include "../common/protection_report_io.h"
@@ -1083,18 +1084,247 @@ void testFailedFirewallOffKeepsDnsBaseline()
     VERIFY(!boot.hasLeaked);
 }
 
-void testBootSettingFromRegistry()
+using scoped_permits::StoredBootValue;
+
+void testStoredBootValue()
+{
+    using scoped_permits::RegistryRead;
+    using scoped_permits::storedBootValue;
+    VERIFY(storedBootValue(RegistryRead::kOk, RegistryRead::kOk, true, 1) == StoredBootValue::kEnabled);
+    VERIFY(storedBootValue(RegistryRead::kOk, RegistryRead::kOk, true, 0) == StoredBootValue::kDisabled);
+    VERIFY(storedBootValue(RegistryRead::kNotFound, RegistryRead::kNotFound, false, 0) == StoredBootValue::kMissing);
+    VERIFY(storedBootValue(RegistryRead::kOk, RegistryRead::kNotFound, false, 0) == StoredBootValue::kMissing);
+    // Present but unreadable, of another type, or with another content: never "off".
+    VERIFY(storedBootValue(RegistryRead::kFailed, RegistryRead::kNotFound, false, 0) == StoredBootValue::kUnreadable);
+    VERIFY(storedBootValue(RegistryRead::kOk, RegistryRead::kFailed, true, 0) == StoredBootValue::kUnreadable);
+    VERIFY(storedBootValue(RegistryRead::kOk, RegistryRead::kOk, false, 0) == StoredBootValue::kDamaged);
+    VERIFY(storedBootValue(RegistryRead::kOk, RegistryRead::kOk, true, 2) == StoredBootValue::kDamaged);
+}
+
+// The two places in memory; every step can be made to fail, or to be the last before a power cut.
+struct FakeBootBackend
+{
+    StoredBootValue own = StoredBootValue::kMissing;
+    StoredBootValue legacy = StoredBootValue::kMissing;
+    bool canWrite = true;
+    bool canClear = true;
+    int stepsBeforeCut = 1000;
+    std::vector<std::string> steps;
+
+    StoredBootValue readOwn() { return own; }
+    StoredBootValue readLegacy() { return legacy; }
+    bool step(bool isPossible, const char *name)
+    {
+        if (!isPossible || stepsBeforeCut <= 0) {
+            return false;
+        }
+        --stepsBeforeCut;
+        steps.push_back(name);
+        return true;
+    }
+    bool writeOwn(bool isEnabled)
+    {
+        if (!step(canWrite, isEnabled ? "write on" : "write off")) {
+            return false;
+        }
+        own = isEnabled ? StoredBootValue::kEnabled : StoredBootValue::kDisabled;
+        return true;
+    }
+    bool clearLegacy()
+    {
+        if (legacy == StoredBootValue::kMissing) {
+            return true;
+        }
+        if (!step(canClear, "clear old")) {
+            return false;
+        }
+        legacy = StoredBootValue::kMissing;
+        return true;
+    }
+};
+
+void testBootSettingOfBothPlaces()
+{
+    using B = scoped_permits::BootSetting;
+    using V = StoredBootValue;
+    const auto read = [](V own, V legacy) {
+        FakeBootBackend f;
+        f.own = own;
+        f.legacy = legacy;
+        return scoped_permits::BootSettingStore<FakeBootBackend>(f).read();
+    };
+    const V all[] = {V::kMissing, V::kEnabled, V::kDisabled, V::kDamaged, V::kUnreadable};
+    // The own value counts, whatever the old one is; except "off" beside an old "on" (an earlier
+    // version ran since): protection wins.
+    for (const V legacy : all) {
+        VERIFY(read(V::kEnabled, legacy) == B::kEnabled);
+        VERIFY(read(V::kDisabled, legacy) == (legacy == V::kEnabled ? B::kEnabled : B::kDisabled));
+        VERIFY(read(V::kUnreadable, legacy) == B::kUnreadable);
+        VERIFY(read(V::kDamaged, legacy) == (legacy == V::kEnabled ? B::kEnabled : B::kUnreadable));
+    }
+    // No own value: an old one is taken; one that cannot be trusted is not "off"; none is "not recorded".
+    VERIFY(read(V::kMissing, V::kEnabled) == B::kEnabled);
+    VERIFY(read(V::kMissing, V::kDisabled) == B::kDisabled);
+    VERIFY(read(V::kMissing, V::kDamaged) == B::kUnreadable);
+    VERIFY(read(V::kMissing, V::kUnreadable) == B::kUnreadable);
+    VERIFY(read(V::kMissing, V::kMissing) == B::kNotRecorded);
+}
+
+void testOldBootSettingIsMoved()
+{
+    using V = StoredBootValue;
+    using Steps = std::vector<std::string>;
+    {
+        // Written and verified first, only then removed; the next read has nothing to do.
+        FakeBootBackend f;
+        f.legacy = V::kEnabled;
+        scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+        VERIFY(store.read() == scoped_permits::BootSetting::kEnabled);
+        VERIFY((f.steps == Steps{"write on", "clear old"}));
+        VERIFY(f.own == V::kEnabled && f.legacy == V::kMissing && !store.isMigrationPending());
+        VERIFY(store.read() == scoped_permits::BootSetting::kEnabled && f.steps.size() == 2);
+    }
+    {
+        // Not writable: the old value stays (nothing else has it) and the move is retried.
+        FakeBootBackend f;
+        f.legacy = V::kEnabled;
+        f.canWrite = false;
+        scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+        VERIFY(store.read() == scoped_permits::BootSetting::kEnabled);
+        VERIFY(f.legacy == V::kEnabled && f.steps.empty() && store.isMigrationPending());
+        f.canWrite = true;
+        VERIFY(store.read() == scoped_permits::BootSetting::kEnabled && !store.isMigrationPending());
+        VERIFY(f.own == V::kEnabled && f.legacy == V::kMissing);
+    }
+    {
+        FakeBootBackend f;
+        f.legacy = V::kEnabled;
+        f.canClear = false;
+        scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+        VERIFY(store.read() == scoped_permits::BootSetting::kEnabled && store.isMigrationPending());
+    }
+    {
+        // The installer copies only: the version in place still reads the old value if the update fails.
+        FakeBootBackend f;
+        f.legacy = V::kEnabled;
+        scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+        VERIFY(store.capture() && f.own == V::kEnabled && f.legacy == V::kEnabled);
+        FakeBootBackend none;
+        VERIFY(scoped_permits::BootSettingStore<FakeBootBackend>(none).capture() && none.steps.empty());
+        FakeBootBackend failing;
+        failing.legacy = V::kEnabled;
+        failing.canWrite = false;
+        VERIFY(!scoped_permits::BootSettingStore<FakeBootBackend>(failing).capture());
+    }
+}
+
+// A power cut after every step of every operation, from every state an "on" can be in: the next start
+// never finds "off" or nothing, unless "off" is what was being saved.
+void testInterruptedBootSettingWrites()
+{
+    using B = scoped_permits::BootSetting;
+    using V = StoredBootValue;
+    enum class Op { kMigrate, kEnable, kDisable };
+    for (const V own : {V::kMissing, V::kEnabled, V::kDisabled, V::kDamaged}) {
+        for (const V legacy : {V::kMissing, V::kEnabled}) {
+            for (const Op op : {Op::kMigrate, Op::kEnable, Op::kDisable}) {
+                for (int cut = 0; cut <= 3; ++cut) {
+                    FakeBootBackend f;
+                    f.own = own;
+                    f.legacy = legacy;
+                    FakeBootBackend untouched = f;
+                    const B before = scoped_permits::BootSettingStore<FakeBootBackend>(untouched).read();
+                    f.stepsBeforeCut = cut;
+                    scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+                    bool isSaved = true;
+                    if (op == Op::kMigrate) {
+                        VERIFY(store.read() == before);
+                    } else {
+                        isSaved = store.write(op == Op::kEnable);
+                    }
+                    // The restart.
+                    f.stepsBeforeCut = 1000;
+                    const B after = scoped_permits::BootSettingStore<FakeBootBackend>(f).read();
+                    if (op == Op::kMigrate) {
+                        VERIFY(after == before);
+                    } else if (isSaved) {
+                        VERIFY(after == (op == Op::kEnable ? B::kEnabled : B::kDisabled));
+                    } else if (op == Op::kEnable) {
+                        VERIFY(after == before);
+                    } else if (before == B::kEnabled) {
+                        // An "off" cut short: not saved, and at worst nothing is recorded, which keeps
+                        // the rules in place (resolveNotRecorded).
+                        VERIFY(after != B::kDisabled || own == V::kDisabled);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void testMissingBootSettingIsResolvedByTheRulesInPlace()
 {
     using scoped_permits::BootSetting;
-    using scoped_permits::RegistryRead;
-    VERIFY(scoped_permits::bootSettingFromRegistry(RegistryRead::kOk, RegistryRead::kOk, 1) == BootSetting::kEnabled);
-    VERIFY(scoped_permits::bootSettingFromRegistry(RegistryRead::kOk, RegistryRead::kOk, 0) == BootSetting::kDisabled);
-    // A fresh install: no key, or the key without the value (disabling deletes it).
-    VERIFY(scoped_permits::bootSettingFromRegistry(RegistryRead::kNotFound, RegistryRead::kNotFound, 0) == BootSetting::kDisabled);
-    VERIFY(scoped_permits::bootSettingFromRegistry(RegistryRead::kOk, RegistryRead::kNotFound, 0) == BootSetting::kDisabled);
-    // Present but unreadable: neither.
-    VERIFY(scoped_permits::bootSettingFromRegistry(RegistryRead::kFailed, RegistryRead::kNotFound, 0) == BootSetting::kUnreadable);
-    VERIFY(scoped_permits::bootSettingFromRegistry(RegistryRead::kOk, RegistryRead::kFailed, 0) == BootSetting::kUnreadable);
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    using Action = scoped_permits::PendingFirewallWork::Action;
+    // A fresh install: nothing saved, no rules. As with "off"; nobody is locked out.
+    scoped_permits::PendingFirewallWork fresh;
+    VERIFY(fresh.atStart(BootSetting::kNotRecorded, FirewallStatus::kOff, ClientPresence::kAbsent) == Action::kTurnOff);
+    VERIFY(fresh.onTurnedOff(true) == Action::kRemoveBaseline);
+    // Rules in place (or not known) and no setting: they stay, retried and reported as pending.
+    for (const FirewallStatus status : {FirewallStatus::kOn, FirewallStatus::kUnknown}) {
+        scoped_permits::PendingFirewallWork lost;
+        VERIFY(lost.atStart(BootSetting::kNotRecorded, status, ClientPresence::kAbsent) == Action::kNone);
+        VERIFY(lost.isPending() && !lost.isKeepingForClient());
+        VERIFY(lost.retry(BootSetting::kNotRecorded, status, ClientPresence::kAbsent) == Action::kNone && lost.isPending());
+    }
+    VERIFY(scoped_permits::resolveNotRecorded(BootSetting::kEnabled, FirewallStatus::kOff) == BootSetting::kEnabled);
+    VERIFY(scoped_permits::resolveNotRecorded(BootSetting::kDisabled, FirewallStatus::kOn) == BootSetting::kDisabled);
+}
+
+void testClientSettingSettlesThePendingStart()
+{
+    using scoped_permits::BootSetting;
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    using Action = scoped_permits::PendingFirewallWork::Action;
+    using Work = scoped_permits::PendingFirewallWork;
+    const auto started = [](ClientPresence presence) {
+        Work work;
+        VERIFY(work.atStart(BootSetting::kUnreadable, FirewallStatus::kOn, presence) == Action::kNone);
+        // The periodic retries meanwhile, with the presence not read (as retryPendingFirewallWork does).
+        VERIFY(work.retry(BootSetting::kUnreadable, FirewallStatus::kOn, ClientPresence::kUnknown) == Action::kNone);
+        return work;
+    };
+    // Enabled: the rules stay for good.
+    Work on = started(ClientPresence::kAbsent);
+    VERIFY(on.onClientSetting(true, FirewallStatus::kOn) == Action::kAdoptBaseline);
+    VERIFY(!on.isPending() && !on.isKeepingForClient());
+    // Disabled, at a boot: removed, as the start would have; the client's commands are taken.
+    Work off = started(ClientPresence::kAbsent);
+    VERIFY(off.onClientSetting(false, FirewallStatus::kOn) == Action::kTurnOff);
+    VERIFY(!off.isKeepingForClient());
+    VERIFY(off.onTurnedOff(true) == Action::kRemoveBaseline);
+    off.onBaselineRemoved(true);
+    VERIFY(!off.isPending());
+    // Disabled, by a client that ran (or may have) before this start: its session can depend on them.
+    for (const ClientPresence presence : {ClientPresence::kPresent, ClientPresence::kUnknown}) {
+        Work session = started(presence);
+        VERIFY(session.onClientSetting(false, FirewallStatus::kOn) == Action::kAdoptBaseline);
+        VERIFY(!session.isPending() && !session.isKeepingForClient());
+    }
+    // The firewall's state not readable: still pending.
+    Work unknown = started(ClientPresence::kAbsent);
+    VERIFY(unknown.onClientSetting(false, FirewallStatus::kUnknown) == Action::kNone && unknown.isPending());
+    // Nothing pending: a change of the setting does nothing to the rules in place.
+    Work idle;
+    VERIFY(idle.onClientSetting(false, FirewallStatus::kOn) == Action::kNone);
+    VERIFY(idle.onClientSetting(true, FirewallStatus::kOn) == Action::kNone && !idle.isPending());
+    // Kept for a client: its restore decides.
+    Work kept;
+    kept.atStart(BootSetting::kDisabled, FirewallStatus::kUnknown, ClientPresence::kPresent);
+    VERIFY(kept.onClientSetting(false, FirewallStatus::kOn) == Action::kNone && kept.isKeepingForClient());
 }
 
 void testUnreadableAlwaysOnSettingKeepsSavedRules()
@@ -4680,7 +4910,12 @@ int main()
     testPartialSublayerRemovalIsAborted();
     testAlwaysOnStartWithUnreadableStatusKeepsDnsBlock();
     testFailedFirewallOffKeepsDnsBaseline();
-    testBootSettingFromRegistry();
+    testStoredBootValue();
+    testBootSettingOfBothPlaces();
+    testOldBootSettingIsMoved();
+    testInterruptedBootSettingWrites();
+    testMissingBootSettingIsResolvedByTheRulesInPlace();
+    testClientSettingSettlesThePendingStart();
     testUnreadableAlwaysOnSettingKeepsSavedRules();
     testFailedBootSettingWriteIsRetried();
     testIpv6UnblockChecksWindowsNotMemory();

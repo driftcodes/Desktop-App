@@ -253,6 +253,48 @@ scoped_permits::FirewallStatus FirewallFilter::firewallStatus()
     return status;
 }
 
+scoped_permits::RuleSetCheck FirewallFilter::checkBootBlocks()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
+    const GUID layers[] = {FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                           FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
+    scoped_permits::RuleSetCheck result = scoped_permits::RuleSetCheck::kVerified;
+    for (const GUID &layer : layers) {
+        FWPM_FILTER_ENUM_TEMPLATE0 enumTemplate;
+        ZeroMemory(&enumTemplate, sizeof(enumTemplate));
+        enumTemplate.layerKey = layer;
+        enumTemplate.actionMask = 0xFFFFFFFF;
+        HANDLE enumHandle = NULL;
+        bool isRead = FwpmFilterCreateEnumHandle0(hEngine, &enumTemplate, &enumHandle) == ERROR_SUCCESS;
+        bool isFound = false;
+        while (isRead) {
+            FWPM_FILTER0 **filters = nullptr;
+            UINT32 count = 0;
+            isRead = FwpmFilterEnum0(hEngine, enumHandle, 256, &filters, &count) == ERROR_SUCCESS;
+            for (UINT32 i = 0; isRead && i < count; ++i) {
+                const FWPM_FILTER0 &f = *filters[i];
+                isFound = isFound || (f.subLayerKey == subLayerGUID_ && f.action.type == FWP_ACTION_BLOCK &&
+                                      f.numFilterConditions == 0 && (f.flags & FWPM_FILTER_FLAG_PERSISTENT) != 0);
+            }
+            FwpmFreeMemory0((void **)&filters);
+            if (count == 0) {
+                break;
+            }
+        }
+        if (enumHandle) {
+            FwpmFilterDestroyEnumHandle0(hEngine, enumHandle);
+        }
+        if (!isFound && isRead) {
+            result = scoped_permits::RuleSetCheck::kMissing;
+        } else if (!isFound && result == scoped_permits::RuleSetCheck::kVerified) {
+            result = scoped_permits::RuleSetCheck::kUnreadable;
+        }
+    }
+    fwpmWrapper_.unlock();
+    return result;
+}
+
 bool FirewallFilter::currentStatusImpl(HANDLE engineHandle)
 {
     return firewallStatusImpl(engineHandle) == scoped_permits::FirewallStatus::kOn;

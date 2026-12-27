@@ -86,6 +86,23 @@ if(IS_BUILD_TESTS)
     set_target_properties(scopedpermits.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(scopedpermits)
 
+    # The Always On setting survives a restart, whichever of the helper's registry keys is made first.
+    # Uses the real registry, under a key of its own below HKEY_CURRENT_USER.
+    add_executable(serviceregistry.test
+        serviceregistry.test.cpp
+        ../service_registry.cpp
+    )
+    target_link_libraries(serviceregistry.test PRIVATE
+        Advapi32
+        spdlog::spdlog
+    )
+    target_include_directories(serviceregistry.test PRIVATE
+        ..
+        ../../../client/client-common
+    )
+    set_target_properties(serviceregistry.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(serviceregistry)
+
     # OpenVPN proxy arguments shared by the helpers: a proxy is refused, never dropped; SOCKS "stdin"
     # only with a username. Header-only and portable.
     add_executable(openvpnproxyargs.test

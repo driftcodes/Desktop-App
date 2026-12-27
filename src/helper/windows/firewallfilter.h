@@ -46,6 +46,10 @@ public:
     bool currentStatus();
     // On, off, or unknown (the state could not be read).
     scoped_permits::FirewallStatus firewallStatus();
+    // Whether the rules in place hold the default blocks (IPv4 and IPv6, both directions), and hold them
+    // so that they are in force from the start of Windows: for rules an earlier instance built, whose
+    // filters this one does not know. kUnreadable if they could not be read.
+    scoped_permits::RuleSetCheck checkBootBlocks();
     // The split-tunnel permits (app and IP exclusions) this instance built match the latest settings.
     bool areSplitTunnelPermitsInSync();
     // Checks every filter this instance's last build added (both default blocks, every permit and

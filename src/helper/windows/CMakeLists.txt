@@ -37,6 +37,7 @@ set(SOURCES
     process_command.cpp
     reinstall_wan_ikev2.cpp
     remove_app_network_profiles.cpp
+    service_registry.cpp
     simple_xor_crypt.cpp
     split_tunneling/callout_filter.cpp
     split_tunneling/hostnames_manager/dns_resolver.cpp

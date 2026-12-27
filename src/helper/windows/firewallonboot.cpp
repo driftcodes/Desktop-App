@@ -1,13 +1,9 @@
-#include "ws_branding.h"
 #include "firewallonboot.h"
 
 #include <spdlog/spdlog.h>
-#include <winreg/WinReg.hpp>
-
-static const std::wstring kRegistryKey = L"SOFTWARE\\" WS_SETTINGS_ORG_W L"\\" WS_SETTINGS_APP_W;
-static const std::wstring kRegistryValue = L"FirewallOnBoot";
 
 FirewallOnBootManager::FirewallOnBootManager()
+    : registry_(service_registry::BootSettingRegistry::service()), store_(registry_)
 {
 }
 
@@ -17,76 +13,27 @@ FirewallOnBootManager::~FirewallOnBootManager()
 
 bool FirewallOnBootManager::setEnabled(bool enabled)
 {
-    if (enabled) {
-        return enable();
+    if (!store_.write(enabled)) {
+        spdlog::error("Firewall on boot could not be saved ({})", enabled ? "enabled" : "disabled");
+        return false;
     }
-    return disable();
+    spdlog::info("Firewall on boot {}", enabled ? "enabled" : "disabled");
+    return true;
 }
 
 scoped_permits::BootSetting FirewallOnBootManager::setting()
 {
-    using scoped_permits::RegistryRead;
-    const auto toRead = [](LONG code) { return code == ERROR_FILE_NOT_FOUND ? RegistryRead::kNotFound : RegistryRead::kFailed; };
-
-    winreg::RegKey registry;
-    winreg::RegResult result = registry.TryOpen(HKEY_LOCAL_MACHINE, kRegistryKey);
-    if (!result) {
-        if (result.Code() != ERROR_FILE_NOT_FOUND) {
-            spdlog::error(L"FirewallOnBootManager::setting failed opening key {}: error {}", kRegistryKey, result.Code());
-        }
-        return scoped_permits::bootSettingFromRegistry(toRead(result.Code()), RegistryRead::kNotFound, 0);
+    const bool wasMigrationPending = store_.isMigrationPending();
+    const scoped_permits::BootSetting setting = store_.read();
+    if (store_.isMigrationPending() && !wasMigrationPending) {
+        spdlog::error("Firewall on boot: an earlier version's setting could not be moved completely; retrying");
     }
-
-    const auto value = registry.TryGetDwordValue(kRegistryValue);
-    if (!value) {
-        if (value.GetError().Code() != ERROR_FILE_NOT_FOUND) {
-            spdlog::error(L"FirewallOnBootManager::setting failed reading value {}: error {}", kRegistryValue, value.GetError().Code());
-        }
-        return scoped_permits::bootSettingFromRegistry(RegistryRead::kOk, toRead(value.GetError().Code()), 0);
-    }
-    return scoped_permits::bootSettingFromRegistry(RegistryRead::kOk, RegistryRead::kOk, value.GetValue());
+    return setting;
 }
 
-bool FirewallOnBootManager::enable()
+void FirewallOnBootManager::retryMigration()
 {
-    winreg::RegKey registry;
-    winreg::RegResult result = registry.TryCreate(HKEY_LOCAL_MACHINE, kRegistryKey);
-    if (!result) {
-        spdlog::error(L"FirewallOnBootManager::enable failed creating key {}: error {}", kRegistryKey, result.Code());
-        return false;
+    if (store_.isMigrationPending()) {
+        setting();
     }
-
-    result = registry.TrySetDwordValue(kRegistryValue, 1);
-    if (!result) {
-        spdlog::error(L"FirewallOnBootManager::enable failed writing value {}: error {}", kRegistryValue, result.Code());
-        return false;
-    }
-
-    spdlog::info("Firewall on boot enabled");
-    return true;
-}
-
-bool FirewallOnBootManager::disable()
-{
-    winreg::RegKey registry;
-    winreg::RegResult result = registry.TryOpen(HKEY_LOCAL_MACHINE, kRegistryKey);
-    if (!result) {
-        if (result.Code() == ERROR_FILE_NOT_FOUND) {
-            return true;
-        }
-        spdlog::error(L"FirewallOnBootManager::disable failed opening key {}: error {}", kRegistryKey, result.Code());
-        return false;
-    }
-
-    result = registry.TryDeleteValue(kRegistryValue);
-    if (!result) {
-        if (result.Code() == ERROR_FILE_NOT_FOUND) {
-            return true;
-        }
-        spdlog::error(L"FirewallOnBootManager::disable failed deleting value {}: error {}", kRegistryValue, result.Code());
-        return false;
-    }
-
-    spdlog::info("Firewall on boot disabled");
-    return true;
 }

@@ -4,6 +4,7 @@
 #include "ip_routes.h"
 #include "../../adapters_info.h"
 #include "../../scoped_permit_plan.h"
+#include "../../service_registry.h"
 
 #include <cstring>
 #include <set>
@@ -153,6 +154,8 @@ bool isLoopbackDestination(const types::IpAddressRange &ip)
 // named after it; its data is the route's identity (prefix, interface, next hop).
 namespace route_ledger {
 
+const wchar_t *kParentKey = L"SOFTWARE\\" WS_SETTINGS_ORG_W L"\\" WS_SETTINGS_APP_W;
+const wchar_t *kKeyName = L"HelperOwnedRoutes";
 const wchar_t *kKey = L"SOFTWARE\\" WS_SETTINGS_ORG_W L"\\" WS_SETTINGS_APP_W L"\\HelperOwnedRoutes";
 
 struct Record {
@@ -216,8 +219,7 @@ HKEY openKey(bool create)
     HKEY key = nullptr;
     LONG ret;
     if (create) {
-        ret = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kKey, 0, nullptr, REG_OPTION_VOLATILE, KEY_READ | KEY_WRITE, nullptr,
-                              &key, nullptr);
+        ret = service_registry::createVolatileRecordKey(HKEY_LOCAL_MACHINE, kParentKey, kKeyName, KEY_READ | KEY_WRITE, &key);
     } else {
         ret = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kKey, 0, KEY_READ | KEY_WRITE, &key);
     }

@@ -19,6 +19,7 @@ set(SOURCES
     remove_directory.cpp
     uninstall.cpp
     ../../../../client/client-common/utils/servicecontrolmanager.cpp
+    ../../../../helper/windows/service_registry.cpp
     ../utils/applicationinfo.cpp
     ../utils/path.cpp
     ../utils/persistent_log.cpp

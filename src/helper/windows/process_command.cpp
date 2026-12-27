@@ -400,7 +400,11 @@ void updateSplitSyncHold()
 // for is pending (scoped_permits::effectiveBootSetting). With g_firewallOnMutex held.
 scoped_permits::BootSetting effectiveBootSetting()
 {
-    return scoped_permits::effectiveBootSetting(FirewallOnBootManager::instance().setting(), g_bootSettingWrites.isPending());
+    scoped_permits::BootSetting setting = FirewallOnBootManager::instance().setting();
+    if (setting == scoped_permits::BootSetting::kNotRecorded) {
+        setting = scoped_permits::resolveNotRecorded(setting, FirewallFilter::instance().firewallStatus());
+    }
+    return scoped_permits::effectiveBootSetting(setting, g_bootSettingWrites.isPending());
 }
 
 bool applyFirewallOn(const FirewallOnRequest &request, bool holdLanPermit, bool requireComplete = false)
@@ -488,17 +492,50 @@ bool writePendingBootSetting()
     return !g_bootSettingWrites.isPending();
 }
 
+// The setting was not recorded at the service start and no rules were in place: if the client then says
+// it is on, it had been lost.
+bool g_wasBootSettingMissing = false;
+
+// Always On saved as enabled is only worth something with the rules it stands for in force.
+void logBootEnforcement(scoped_permits::FirewallStatus status)
+{
+    if (status == scoped_permits::FirewallStatus::kOff) {
+        spdlog::error("Service start: Always On is enabled but its firewall is not in place; traffic is not blocked until "
+                      "the app turns it on");
+        return;
+    }
+    switch (FirewallFilter::instance().checkBootBlocks()) {
+    case scoped_permits::RuleSetCheck::kVerified:
+        spdlog::info("Service start: Always On is enabled and its default blocks are in place");
+        break;
+    case scoped_permits::RuleSetCheck::kMissing:
+        spdlog::error("Service start: Always On is enabled but a default block of its firewall is missing");
+        break;
+    default:
+        spdlog::error("Service start: Always On is enabled; whether its default blocks are in place could not be read");
+        break;
+    }
+}
+
 } // namespace
 
 void applyFirewallStateAtStart()
 {
     std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
-    const scoped_permits::BootSetting setting = FirewallOnBootManager::instance().setting();
+    const scoped_permits::BootSetting saved = FirewallOnBootManager::instance().setting();
     const scoped_permits::FirewallStatus status = FirewallFilter::instance().firewallStatus();
+    const scoped_permits::BootSetting setting = scoped_permits::resolveNotRecorded(saved, status);
+    g_wasBootSettingMissing = saved == scoped_permits::BootSetting::kNotRecorded;
     scoped_permits::ClientPresence presence = scoped_permits::ClientPresence::kAbsent;
     if (setting == scoped_permits::BootSetting::kUnreadable) {
-        // Not read as "disabled": that would turn the saved Always On firewall off, DNS block included.
-        spdlog::error("Service start: the Always On setting could not be read; the saved rules stay, retrying");
+        // Not taken for "disabled": that would turn the saved Always On firewall off, DNS block included.
+        // It stays until the client's saved preference settles it (setFirewallOnBoot).
+        presence = Utils::clientPresence();
+        spdlog::error("Service start: the Always On setting {}; the saved rules stay until the app confirms it",
+                      saved == scoped_permits::BootSetting::kNotRecorded ? "is missing although firewall rules are (or may be) in place"
+                                                                         : "could not be read or is damaged");
+    } else if (setting == scoped_permits::BootSetting::kEnabled && status != scoped_permits::FirewallStatus::kUnknown) {
+        logBootEnforcement(status);
     } else if (setting == scoped_permits::BootSetting::kDisabled) {
         // A client already running means this is a restart of the helper inside its session (a
         // service restart, or a crash and a new start), not a boot: what it had in place is kept for
@@ -635,6 +672,7 @@ void retryPendingFirewallWork()
 {
     std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
     writePendingBootSetting();
+    FirewallOnBootManager::instance().retryMigration();
     if (!g_pendingFirewallWork.isPending()) {
         return;
     }
@@ -1314,6 +1352,17 @@ std::string setFirewallOnBoot(const std::string &pars)
     g_bootSettingWrites.request(bEnable);
     // false: not saved yet (a reboot now would follow the old setting); retried periodically.
     const bool isWritten = writePendingBootSetting();
+    if (g_wasBootSettingMissing) {
+        g_wasBootSettingMissing = false;
+        if (bEnable) {
+            spdlog::warn("The Always On setting was not recorded when the service started, but the app has it enabled: the "
+                         "start may not have been protected. It is {} now", isWritten ? "saved" : "still not saved");
+        }
+    }
+    if (!g_isRestoring) {
+        // Not in a restore: its own steps decide about the firewall.
+        runFirewallAction(g_pendingFirewallWork.onClientSetting(bEnable, FirewallFilter::instance().firewallStatus()));
+    }
     recordApplied(protection_report::kStepAlwaysOn, HelperCommand::setFirewallOnBoot, pars, isWritten);
     return serializeResult(isWritten);
 }

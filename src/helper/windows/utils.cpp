@@ -21,6 +21,7 @@
 #include "fwpm_wrapper.h"
 #include "ipv6_firewall.h"
 #include "scoped_permit_plan.h"
+#include "service_registry.h"
 #include "split_tunneling/split_tunneling.h"
 
 #if defined(USE_SIGNATURE_CHECK)
@@ -1203,6 +1204,8 @@ uint64_t creationTime(HANDLE process, bool &isRead)
 
 // The client owner record: a volatile value (gone at reboot) under the helper's HKLM key, written by
 // administrators and SYSTEM only.
+const wchar_t *kOwnerParentKey = L"SOFTWARE\\" WS_SETTINGS_ORG_W L"\\" WS_SETTINGS_APP_W;
+const wchar_t *kOwnerKeyName = L"HelperClientOwner";
 const wchar_t *kOwnerKey = L"SOFTWARE\\" WS_SETTINGS_ORG_W L"\\" WS_SETTINGS_APP_W L"\\HelperClientOwner";
 struct OwnerRecord {
     uint32_t pid;
@@ -1258,7 +1261,7 @@ void recordClientOwner(HANDLE clientPipe)
         return;
     }
     HKEY key = nullptr;
-    LONG ret = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kOwnerKey, 0, nullptr, REG_OPTION_VOLATILE, KEY_WRITE, nullptr, &key, nullptr);
+    LONG ret = service_registry::createVolatileRecordKey(HKEY_LOCAL_MACHINE, kOwnerParentKey, kOwnerKeyName, KEY_WRITE, &key);
     if (ret == ERROR_SUCCESS) {
         ret = RegSetValueExW(key, L"Owner", 0, REG_BINARY, reinterpret_cast<const BYTE *>(&owner), sizeof(owner));
         RegCloseKey(key);

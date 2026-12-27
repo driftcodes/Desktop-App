@@ -681,27 +681,21 @@ private:
     bool isWaitingForFirewall_ = false;  // the firewall is off: nothing to retry until it is rebuilt
 };
 
-// The Always On ("firewall on boot") setting as read from the registry. A key or value that is
-// missing means never enabled (a fresh install, or turned off: disabling deletes the value); one that
-// exists but cannot be read is neither.
+// The Always On ("firewall on boot") setting as saved (boot_setting_store.h reads it). Not recorded:
+// nothing is saved, neither on nor off (a fresh install, or a setting that was lost); unreadable: it is
+// there but cannot be read or trusted.
 enum class RegistryRead { kOk, kNotFound, kFailed };
-enum class BootSetting { kEnabled, kDisabled, kUnreadable };
+enum class BootSetting { kEnabled, kDisabled, kUnreadable, kNotRecorded };
 
-inline BootSetting bootSettingFromRegistry(RegistryRead key, RegistryRead value, uint32_t data)
+// A setting that is not recorded says nothing itself; the firewall's saved rules do. None in place: a
+// first use, like "off" (a fresh install must not lock anyone out). Rules in place, or not known: this
+// machine was protected and the setting is lost, so it is no reason to remove them ("unreadable").
+inline BootSetting resolveNotRecorded(BootSetting read, FirewallStatus status)
 {
-    if (key == RegistryRead::kFailed) {
-        return BootSetting::kUnreadable;
+    if (read != BootSetting::kNotRecorded) {
+        return read;
     }
-    if (key == RegistryRead::kNotFound) {
-        return BootSetting::kDisabled;
-    }
-    if (value == RegistryRead::kFailed) {
-        return BootSetting::kUnreadable;
-    }
-    if (value == RegistryRead::kNotFound) {
-        return BootSetting::kDisabled;
-    }
-    return data == 1 ? BootSetting::kEnabled : BootSetting::kDisabled;
+    return status == FirewallStatus::kOff ? BootSetting::kDisabled : BootSetting::kUnreadable;
 }
 
 // The client's setFirewallOnBoot: the latest value asked for stays pending until written, retried
@@ -904,7 +898,12 @@ public:
     }
     Action atStart(BootSetting setting, FirewallStatus status, ClientPresence presence)
     {
+        setting = resolveNotRecorded(setting, status);
         if (setting == BootSetting::kUnreadable) {
+            if (!isDecisionPending_) {
+                // For onClientSetting(): only a client that ran before this start can have a session.
+                isClientSeen_ = presence != ClientPresence::kAbsent;
+            }
             isDecisionPending_ = true;
             return Action::kNone;
         }
@@ -916,6 +915,21 @@ public:
             }
             isKeepingForClient_ = true;
             return decide(status);
+        }
+        return decide(status);
+    }
+    // The client saved its Always On setting (outside a restore) while the start decision was still
+    // pending, because the saved one could not be read or trusted: the client's choice settles it now.
+    // On: the rules in place stay. Off: what the start would have done with it, if no client was seen
+    // at the start (a boot: no session can own the rules); otherwise the rules stay, and that client
+    // removes them itself if it wants to. It is never "kept for" (it would be refused until a restore).
+    Action onClientSetting(bool isEnabled, FirewallStatus status)
+    {
+        if (!isDecisionPending_ || isKeepingForClient_ || status == FirewallStatus::kUnknown) {
+            return Action::kNone;
+        }
+        if (!isEnabled && !isClientSeen_) {
+            return requestTurnOff();
         }
         return decide(status);
     }
@@ -1083,6 +1097,7 @@ private:
     }
 
     bool isDecisionPending_ = false;
+    bool isClientSeen_ = false;  // a client ran (or could not be ruled out) at the start whose decision is pending
     bool isTurnOffPending_ = false;
     bool isAbsenceTurnOff_ = false;
     bool isKeepingForClient_ = false;

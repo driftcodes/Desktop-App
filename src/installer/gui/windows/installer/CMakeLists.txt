@@ -24,6 +24,7 @@ set(SOURCES
     ../../../../client/client-common/utils/wincryptutils.cpp
     ../../../../client/client-common/utils/executable_signature/executable_signature.cpp
     ../../../../client/client-common/utils/executable_signature/executable_signature_win.cpp
+    ../../../../helper/windows/service_registry.cpp
     ../utils/applicationinfo.cpp
     ../utils/path.cpp
     ../utils/utils.cpp

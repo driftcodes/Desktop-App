@@ -16,6 +16,7 @@
 #include "../../../utils/payloadextractor.h"
 #include "../../../utils/utils.h"
 #include "../../../utils/wide_string.h"
+#include "../../../../../../helper/windows/service_registry.h"
 #include "executable_signature/executable_signature.h"
 #include "global_consts.h"
 #include "servicecontrolmanager.h"
@@ -79,6 +80,18 @@ static bool setDebugPrivilege(bool enable, bool *wasEnabled = NULL)
     return true;
 }
 
+// The Always On setting of the version being replaced can live in a registry key that does not survive a
+// restart. It is copied to where this version keeps it while it is still there: before that version's
+// service is stopped and its uninstaller runs, and so before any restart. Not a reason to fail: the
+// service does the same when it starts, and the app then saves its own preference again.
+static void captureBootSetting()
+{
+    auto registry = service_registry::BootSettingRegistry::service();
+    if (!scoped_permits::BootSettingStore(registry).capture()) {
+        spdlog::error("The Always On setting of the previous version could not be copied; the service will try again.");
+    }
+}
+
 UninstallPrev::UninstallPrev(bool isFactoryReset, double weight) : IInstallBlock(weight, L"UninstallPrev"),
     state_(0), isFactoryReset_(isFactoryReset)
 {
@@ -128,6 +141,7 @@ int UninstallPrev::executeStep()
         state_++;
         return 30;
     } else if (state_ == 1) {
+        captureBootSetting();
         stopService();
         state_++;
         return 60;

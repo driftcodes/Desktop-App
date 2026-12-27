@@ -11,6 +11,7 @@
 #include "../utils/applicationinfo.h"
 #include "../utils/path.h"
 #include "../utils/utils.h"
+#include "../../../../helper/windows/service_registry.h"
 
 #include "global_consts.h"
 #include "servicecontrolmanager.h"
@@ -261,6 +262,9 @@ bool Uninstaller::RunSecondPhase()
     }
 
     if (!isSilent_) {
+        // Not in a silent run, which is an update: the next version still needs the setting. After an
+        // uninstall it must not make a later installation look like one that was protected.
+        service_registry::BootSettingRegistry::service().removeAll();
         messageBox(IDS_UNINSTALL_SUCCESS, MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
     }
 

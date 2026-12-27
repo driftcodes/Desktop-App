@@ -1,6 +1,7 @@
 #pragma once
 
-#include "scoped_permit_plan.h"
+#include "boot_setting_store.h"
+#include "service_registry.h"
 
 class FirewallOnBootManager
 {
@@ -11,15 +12,17 @@ public:
         return fobm;
     }
 
-    // false if the setting could not be written (the registry keeps the old one).
+    // false if the setting could not be saved so that it survives a restart.
     bool setEnabled(bool enabled);
-    // Enabled, disabled (also: never set), or unreadable (the key or value exists but cannot be read).
+    // The saved setting; one saved by an earlier version is moved to its place now first.
     scoped_permits::BootSetting setting();
+    // Moving an earlier version's setting did not complete: tried again. Called periodically.
+    void retryMigration();
 
 private:
     FirewallOnBootManager();
     ~FirewallOnBootManager();
 
-    bool enable();
-    bool disable();
+    service_registry::BootSettingRegistry registry_;
+    scoped_permits::BootSettingStore<service_registry::BootSettingRegistry> store_;
 };
