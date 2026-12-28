@@ -2883,9 +2883,10 @@ programs, it opens none of these addresses and the request counts as incomplete,
 **Checked, without a build (Windows, 2026-12-28):** `firewallpolicy` 59/59 (one test new, the one that demanded
 upstream's list without a proxy now demands the opposite on Windows), `scopedpermits` (new `testPingPermits`),
 `connectionmanager` 287/287, `firewallcontrollerwin`, `connectivitydiagnostic`, `proxysettings`, `extraconfig`, the
-attempt strategies, `ikev2connection`, `wireguardconnection` and four of the helper's suites. 16 deliberate breaks,
-all noticed. Not run here: `openvpnconnection` (compiled only), `openvpnproxyargs` (did not compile with the local
-flags; unchanged), `startfilters` (unchanged) and the Linux suite.
+attempt strategies, `ikev2connection`, `wireguardconnection`, `startfilters` (its header includes the changed
+`scoped_permit_plan.h`), `openvpnproxyargs` (without `/WX`) and four more of the helper's suites. 16 deliberate
+breaks, all noticed. Not run here: `openvpnconnection` (compiled only), `phantomwireguarddevices` (it removes every
+phantom WireGuard device of the machine; its files are unchanged) and the Linux suite.
 
 **Still to show with a finished installer:** the fresh installation with Always On and two restarts again; that
 login, the location pings and a connection without a proxy work with Always On on.
