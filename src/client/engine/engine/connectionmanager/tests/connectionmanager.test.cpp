@@ -4794,3 +4794,443 @@ void TestConnectionManager::testUnansweredAttemptCancelledByDisconnect()
     QCOMPARE(disconnectedSpy.count(), 1);
     QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
 }
+
+// Retries through the user's proxy (proxy/proxyretry.h) --------------------------------------------------
+
+namespace {
+// The proxy stops answering: the next connector's prepare() fails.
+void breakProxy(FakeConnectionFactory *factory, ConnectError err, bool isTemporary = false)
+{
+    factory->setPrepareBehavior(FakeConnection::PrepareBehavior::EmitPrepareFailed);
+    factory->setPrepareFailure(err);
+    factory->setProxyFailureTemporary(isTemporary);
+}
+void repairProxy(FakeConnectionFactory *factory)
+{
+    factory->setPrepareBehavior(FakeConnection::PrepareBehavior::EmitPrepared);
+    factory->setProxyFailureTemporary(false);
+}
+CurrentConnectionDescr makeOpenVpnTcpDescr()
+{
+    CurrentConnectionDescr d = makeOpenVpnUdpDescr();
+    d.protocol = types::Protocol::OPENVPN_TCP;
+    return d;
+}
+} // namespace
+
+// A session of an imported profile through the proxy, connected.
+#define CONNECT_THROUGH_PROXY(descr) \
+    attemptStrategyFactory_->setCurrentConnectionSettings(descr); \
+    attemptStrategyFactory_->setAutomaticMode(false); \
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true)); \
+    FakeConnection *conn = connectionFactory_->lastCreated(); \
+    QVERIFY(conn); \
+    QTRY_VERIFY(conn->startConnectCount() > 0); \
+    conn->driveConnected(vpnAdapterInfo()); \
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kConnected); \
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection); \
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected)
+
+// The wait runs out.
+#define FIRE_RETRY() \
+    QVERIFY(cm_->connectTimer_.isActive()); \
+    cm_->connectTimer_.stop(); \
+    cm_->onConnectTrigger()
+
+void TestConnectionManager::testProxyRetryAfterNetworkReturn_data()
+{
+    QTest::addColumn<bool>("reconnectsOnOnlineState");
+    QTest::newRow("the tunnel ends by itself (Windows)") << false;
+    QTest::newRow("the app ends the tunnel") << true;
+}
+
+void TestConnectionManager::testProxyRetryAfterNetworkReturn()
+{
+    QFETCH(bool, reconnectsOnOnlineState);
+    // The network returns, the proxy's own connection is not back yet: tried again after five seconds,
+    // then connected (T0 #2: the session ended with the first refusal).
+    platformPolicy_->setReconnectOnOnlineStateChange(reconnectsOnOnlineState);
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    networkDetectionManager_->setOnline(false);
+    if (!reconnectsOnOnlineState) {
+        conn->driveDisconnected();
+    }
+    QTRY_VERIFY(cm_->timerWaitNetworkConnectivity_.isActive());
+    networkDetectionManager_->setOnline(true);
+    cm_->onTimerWaitNetworkConnectivity();
+
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+
+    repairProxy(connectionFactory_);
+    FIRE_RETRY();
+    FakeConnection *next = connectionFactory_->lastCreated();
+    QVERIFY(next);
+    QTRY_COMPARE(next->startConnectCount(), 1);
+    next->driveConnected(vpnAdapterInfo());
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+}
+
+void TestConnectionManager::testProxyRetrySameProxyNewConnector()
+{
+    // Every retry has a connector of its own and the request's proxy; the waits are 5, 10, 20, 30, 30 s.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    for (int wait : {5000, 10000, 20000, 30000, 30000}) {
+        QTRY_VERIFY(cm_->connectTimer_.isActive());
+        QCOMPARE(cm_->connectTimer_.interval(), wait);
+        QVERIFY(!cm_->connector_);
+        QCOMPARE(cm_->lastRequest_.proxySettings, types::ProxySettings(PROXY_OPTION_SOCKS, "127.0.0.1", 2080, "", ""));
+        const int before = connectionFactory_->createdCount();
+        FIRE_RETRY();
+        QCOMPARE(connectionFactory_->createdCount(), before + 1);
+    }
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+}
+
+void TestConnectionManager::testProxyRetryUdpAssociationIsFresh()
+{
+    // A UDP-only profile whose relay goes silent: the connector with the old association is stopped
+    // first, the retry is another connector (which asks the proxy for a new association).
+    CONNECT_THROUGH_PROXY(makeOpenVpnUdpDescr());
+    conn->driveDisconnected();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != conn);
+    FakeConnection *udp = connectionFactory_->lastCreated();
+    QTRY_COMPARE(udp->startConnectCount(), 1);
+    udp->setAutoEmitDisconnected(false);
+    udp->driveError(ConnectError::kSocksUdpNoResponse);
+    udp->driveError(ConnectError::kSocksUdpNoResponse);  // OpenVPN's second line about the same timeout
+    QTRY_COMPARE(udp->startDisconnectCount(), 1);
+    QTest::qWait(30);
+    QVERIFY(!cm_->connectTimer_.isActive());  // not before the old one has ended
+    const int before = connectionFactory_->createdCount();
+    udp->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    QCOMPARE(connectionFactory_->createdCount(), before);
+    FIRE_RETRY();
+    QCOMPARE(connectionFactory_->createdCount(), before + 1);
+    QTRY_COMPARE(connectionFactory_->lastCreated()->startConnectCount(), 1);
+    QCOMPARE(connectionFactory_->createdProtocols().last(), types::Protocol(types::Protocol::OPENVPN_UDP));
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+}
+
+void TestConnectionManager::testProxyRetryStopsOnPermanentError()
+{
+    // Retried while unreachable; the proxy then refuses the login: ends at once with that error.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    breakProxy(connectionFactory_, ConnectError::kProxyHandshakeFailed, false);
+    FIRE_RETRY();
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyHandshakeFailed);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(!cm_->connectTimer_.isActive());
+    QVERIFY(!cm_->timerReconnection_.isActive());
+}
+
+void TestConnectionManager::testProxyRetryStopsOnUnknownReason()
+{
+    // A UDP refusal is retried only if the connector says that it may pass.
+    CONNECT_THROUGH_PROXY(makeOpenVpnUdpDescr());
+    breakProxy(connectionFactory_, ConnectError::kSocksUdpUnavailable, true);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(errorSpy.count(), 0);
+    breakProxy(connectionFactory_, ConnectError::kSocksUdpUnavailable, false);
+    FIRE_RETRY();
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kSocksUdpUnavailable);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+}
+
+void TestConnectionManager::testProxyRetryDeadlineNotMoved()
+{
+    // One deadline for the whole outage: neither a failed attempt nor the network's return sets it anew.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QVERIFY(cm_->timerReconnection_.isActive());
+    cm_->timerReconnection_.start(100 * 1000);  // as if most of the hour had passed
+    for (int i = 0; i < 2; ++i) {
+        FIRE_RETRY();
+        QTRY_VERIFY(cm_->connectTimer_.isActive());
+        QVERIFY(cm_->timerReconnection_.remainingTime() <= 100 * 1000);
+    }
+    networkDetectionManager_->setOnline(false);
+    FIRE_RETRY();
+    QVERIFY(cm_->timerWaitNetworkConnectivity_.isActive());
+    networkDetectionManager_->setOnline(true);
+    cm_->onTimerWaitNetworkConnectivity();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);  // the waits do start again
+    QVERIFY(cm_->timerReconnection_.remainingTime() <= 100 * 1000);
+}
+
+void TestConnectionManager::testProxyRetryDeadlineEndsWithLastError()
+{
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    cm_->timerReconnection_.stop();
+    cm_->onTimerReconnection();
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyUnreachable);
+    QCOMPARE(disconnectedSpy.count(), 0);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
+void TestConnectionManager::testProxyRetryNoAttemptPastDeadline()
+{
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    cm_->timerReconnection_.start(8 * 1000);  // the next wait is 10 s
+    FIRE_RETRY();
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyUnreachable);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+}
+
+void TestConnectionManager::testProxyRetryCancelledByDisconnect()
+{
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    const int before = connectionFactory_->createdCount();
+    cm_->clickDisconnect();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(qvariant_cast<DISCONNECT_REASON>(disconnectedSpy.at(0).at(0)), DISCONNECTED_BY_USER);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(!cm_->connectTimer_.isActive());
+    QVERIFY(!cm_->timerReconnection_.isActive());
+    QTest::qWait(30);
+    QCOMPARE(connectionFactory_->createdCount(), before);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void TestConnectionManager::testProxyRetryCancelledDuringDialedRetry()
+{
+    // Disconnect between the failure of a dialed retry and its end: no wait starts afterwards.
+    CONNECT_THROUGH_PROXY(makeOpenVpnUdpDescr());
+    conn->driveDisconnected();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != conn);
+    FakeConnection *udp = connectionFactory_->lastCreated();
+    QTRY_COMPARE(udp->startConnectCount(), 1);
+    udp->setAutoEmitDisconnected(false);
+    udp->driveError(ConnectError::kSocksUdpNoResponse);
+    QTRY_COMPARE(udp->startDisconnectCount(), 1);
+    const int before = connectionFactory_->createdCount();
+    cm_->clickDisconnect();
+    udp->driveDisconnected();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QTest::qWait(30);
+    QVERIFY(!cm_->connectTimer_.isActive());
+    QCOMPARE(connectionFactory_->createdCount(), before);
+}
+
+void TestConnectionManager::testProxyRetryEndsOnSettingsChange_data()
+{
+    QTest::addColumn<int>("change");
+    QTest::addColumn<bool>("ends");
+    QTest::newRow("proxy") << 0 << true;
+    QTest::newRow("protocol") << 1 << true;
+    QTest::newRow("imported profile") << 2 << true;
+    QTest::newRow("firewall mode, connected session") << 3 << false;
+    QTest::newRow("nothing") << 4 << false;
+}
+
+void TestConnectionManager::testProxyRetryEndsOnSettingsChange()
+{
+    QFETCH(int, change);
+    QFETCH(bool, ends);
+    proxy_retry::Change c;
+    c.isProxyChanged = change == 0;
+    c.isProtocolChanged = change == 1;
+    c.isImportedProfileGone = change == 2;
+    c.isFirewallAlwaysOn = change != 3;
+
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    QVERIFY(!cm_->endProxyRetryIfNeeded(c));  // a connected session is not touched
+    QCOMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    const int before = connectionFactory_->createdCount();
+    QCOMPARE(cm_->endProxyRetryIfNeeded(c), ends);
+    QCOMPARE(errorSpy.count(), ends ? 1 : 0);
+    QCOMPARE(cm_->connectTimer_.isActive(), !ends);
+    QCOMPARE(cm_->state_, ends ? ConnectionManager::State::kDisconnected : ConnectionManager::State::kReconnecting);
+    QCOMPARE(connectionFactory_->createdCount(), before);
+}
+
+void TestConnectionManager::testProxyRetryTcpFallbackFirst()
+{
+    // A profile with a TCP remote moves on to it at once, as before, and is not made to wait.
+    attemptStrategyFactory_->setHasTcpAttemptAfterUdp(true);
+    attemptStrategyFactory_->setDropMovesToTcp(true);
+    CONNECT_THROUGH_PROXY(makeOpenVpnUdpDescr());
+    conn->driveDisconnected();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != conn);
+    FakeConnection *udp = connectionFactory_->lastCreated();
+    QTRY_COMPARE(udp->startConnectCount(), 1);
+    udp->driveError(ConnectError::kSocksUdpNoResponse);
+    QTRY_COMPARE(connectionFactory_->createdProtocols().last(), types::Protocol(types::Protocol::OPENVPN_TCP));
+    QVERIFY(!cm_->proxyRetry_.isActive());
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+}
+
+void TestConnectionManager::testProxyRetryNotForUserConnect()
+{
+    // The user's own connect that fails at the proxy says so at once.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnTcpDescr());
+    attemptStrategyFactory_->setAutomaticMode(false);
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
+void TestConnectionManager::testProxyRetryAppStart()
+{
+    // The app starts before the proxy program: retried until it answers. Leaving Always On ends it.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnTcpDescr());
+    attemptStrategyFactory_->setAutomaticMode(false);
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    ConnectRequest req = makeSocksUdpRequest(PROXY_OPTION_SOCKS, true);
+    req.isAppStart = true;
+    cm_->clickConnect(req);
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    QVERIFY(cm_->timerReconnection_.isActive());
+    QCOMPARE(errorSpy.count(), 0);
+
+    proxy_retry::Change c;
+    QVERIFY(!cm_->endProxyRetryIfNeeded(c));
+    c.isFirewallAlwaysOn = false;
+    QVERIFY(cm_->endProxyRetryIfNeeded(c));
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kProxyUnreachable);
+
+    // the next connect is the user's: the start is over
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    QTRY_COMPARE(errorSpy.count(), 2);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
+void TestConnectionManager::testProxyRetryAppStartWholeWalk()
+{
+    // The proxy program answers but has no connection of its own yet: every protocol times out. The walk
+    // starts again after the wait instead of ending the start-up connection.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnTcpDescr());
+    attemptStrategyFactory_->setAutomaticMode(true);
+    attemptStrategyFactory_->setFailed(true);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    ConnectRequest req = makeSocksUdpRequest(PROXY_OPTION_SOCKS, true);
+    req.isAppStart = true;
+    cm_->clickConnect(req);
+    FakeConnection *conn = connectionFactory_->lastCreated();
+    QTRY_COMPARE(conn->startConnectCount(), 1);
+    const int resets = attemptStrategyFactory_->lastCreated()->resetCount();
+    cm_->connectingTimer_.stop();
+    cm_->onConnectingTimeout();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    QCOMPARE(attemptStrategyFactory_->lastCreated()->resetCount(), resets + 1);
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+    const int before = connectionFactory_->createdCount();
+    FIRE_RETRY();
+    QCOMPARE(connectionFactory_->createdCount(), before + 1);
+}
+
+void TestConnectionManager::testProxyRetryUserConnectWalkGivesUp()
+{
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnTcpDescr());
+    attemptStrategyFactory_->setAutomaticMode(true);
+    attemptStrategyFactory_->setFailed(true);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    QTRY_COMPARE(connectionFactory_->lastCreated()->startConnectCount(), 1);
+    cm_->connectingTimer_.stop();
+    cm_->onConnectingTimeout();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
+void TestConnectionManager::testProxyRetrySurvivesSleep()
+{
+    // The computer wakes before the proxy's own connection is back.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    sleepEvents_->driveSleep();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kSleeping);
+    sleepEvents_->driveWake();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    QVERIFY(cm_->timerReconnection_.isActive());
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+}
+
+void TestConnectionManager::testProxyRetryConnectedClearsOutage()
+{
+    // A new outage after a successful retry: the waits and the deadline start again.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    repairProxy(connectionFactory_);
+    FIRE_RETRY();
+    FakeConnection *next = connectionFactory_->lastCreated();
+    QTRY_COMPARE(next->startConnectCount(), 1);
+    next->driveConnected(vpnAdapterInfo());
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    QVERIFY(!cm_->timerReconnection_.isActive());
+    QVERIFY(!cm_->proxyRetry_.isActive());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    next->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+}
+
+void TestConnectionManager::testProxyRetryNotWithoutProxy()
+{
+    // The rule belongs to the user's proxy: without one nothing changes.
+    connectIkev2();
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    attemptStrategyFactory_->lastCreated()->setAutomaticMode(false);
+    connectionFactory_->lastCreated()->driveDisconnected();
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
+void TestConnectionManager::testOutageDeadlineKeptWhenCredentialsAskedAgain()
+{
+    // The network goes away while an attempt of a running outage dials: its deadline is kept.
+    platformPolicy_->setReconnectOnOnlineStateChange(true);
+    startConnecting();
+    cm_->timerReconnection_.start(100 * 1000);
+    QTRY_VERIFY(connectionFactory_->lastCreated()->startConnectCount() > 0);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kConnecting);
+    networkDetectionManager_->setOnline(false);
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kWaitingForNetwork);
+    QVERIFY(cm_->timerReconnection_.remainingTime() <= 100 * 1000);
+}

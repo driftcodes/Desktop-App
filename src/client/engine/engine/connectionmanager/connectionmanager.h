@@ -11,6 +11,7 @@
 #include "attemptstrategy/iconnectionattemptstrategy.h"
 #include "connectrequest.h"
 #include "engine/locationsmodel/baselocationinfo.h"
+#include "engine/proxy/proxyretry.h"
 #include "types/connectionsettings.h"
 #include "types/enums.h"
 #include "types/packetsize.h"
@@ -53,6 +54,10 @@ public:
     // true holds it, before anything reaches the network, until resumeDeferredAttempt(). Engine uses it
     // on Windows while the helper's recovery after a restart is outstanding.
     void setRecoveryHold(std::function<bool()> hold) { recoveryHold_ = std::move(hold); }
+    // Ends the retries through the proxy with the last failure's error, without a new attempt, if the
+    // change calls for it (proxy_retry::Sequence::isEndedBy). true if it did.
+    bool endProxyRetryIfNeeded(const proxy_retry::Change &change);
+    bool isRetryingThroughProxy() const { return proxyRetry_.isActive() && isAttemptActive(); }
     // Phase 2.1 F1: called when the tunnel ends without a stop being requested (connected, connecting or
     // reconnecting), before anything else is decided. true: the helper is restarting (Engine checks it
     // at once, since the pipe loss is otherwise seen only at the next command); the session is then held
@@ -227,6 +232,15 @@ private:
     QTimer connectTimer_;
     static constexpr int kConnectionWaitTimeMsec = 10 * 1000;
 
+    // Retries through the user's proxy after a failure that may pass. The wait runs on connectTimer_,
+    // so whatever stops or starts an attempt also ends the wait; the shared deadline is
+    // timerReconnection_.
+    proxy_retry::Sequence proxyRetry_;
+    int nextAttemptWaitMs_ = 0;  // taken by connectOrStartConnectTimer(); 0: none
+    // The failure being handled, for an attempt walk that gives up.
+    ConnectError lastAttemptError_ = ConnectError::kNoError;
+    bool isLastFailureTemporary_ = false;  // IConnection::isProxyFailureTemporary
+
     // this timer is used to cap the login attempt time; the interval comes from the connector's
     // capabilities
     QTimer connectingTimer_;
@@ -278,6 +292,10 @@ private:
         const api_responses::PortMap &portMap,
         const types::ProxySettings &proxySettings);
     void connectOrStartConnectTimer();
+    // The attempt failed with err: another one, through the same proxy, is scheduled (true), or not.
+    bool retryThroughProxy(ConnectError err, proxy_retry::FailureKind kind);
+    void recordAttemptError(ConnectError err);
+    void endWithLastProxyError();
     void clearCachedConfigIfExhausted(bool isCachedConfigFailure);
     void startFailoverReconnect();
     // Ends the session if either names an address no VPN server may have; true if it did.

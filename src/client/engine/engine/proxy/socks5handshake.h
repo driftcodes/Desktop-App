@@ -142,6 +142,15 @@ inline Outcome parseUdpAssociateReply(const Bytes &reply, UdpRelay *relay = null
     return Outcome::kOk;
 }
 
+// UDP ASSOCIATE reply codes that name a passing condition: general failure (1), network or host
+// unreachable (3, 4), connection refused (5), expired (6). Not: not allowed (2), command or address type
+// not supported (7, 8), and every code RFC 1928 does not assign.
+constexpr std::uint8_t kNoReplyCode = 0xFF;
+inline bool isTemporaryUdpReply(std::uint8_t code)
+{
+    return code == 0x01 || code == 0x03 || code == 0x04 || code == 0x05 || code == 0x06;
+}
+
 class Handshake;
 
 // What a probe that ended without a reply (timeout, or the proxy closed or reset the connection) means.
@@ -211,14 +220,21 @@ public:
 
         if (step_ == Step::kAwaitUdpReply) {
             const Outcome o = parseUdpAssociateReply(buffer_, &relay_);
-            if (o != Outcome::kPending)
+            if (o != Outcome::kPending) {
                 outcome_ = o;
+                udpReplyCode_ = buffer_[0] == kVersion ? buffer_[1] : kNoReplyCode;
+            }
             return Bytes();
         }
         return Bytes();
     }
 
     Outcome outcome() const { return outcome_; }
+    // Whether the proxy may answer differently later without anything being changed: only a UDP
+    // association refused with a code that names a passing condition (RFC 1928). Any other refusal, a
+    // malformed reply and an unknown code are not.
+    bool isTemporaryFailure() const { return outcome_ == Outcome::kUdpRefused && isTemporaryUdpReply(udpReplyCode_); }
+    bool isAwaitingMethod() const { return outcome_ == Outcome::kPending && step_ != Step::kAwaitAuth && step_ != Step::kAwaitUdpReply; }
     bool isDone() const { return outcome_ != Outcome::kPending; }
     // The method (and login) succeeded and the UDP ASSOCIATE reply is awaited.
     bool isAwaitingUdpReply() const { return outcome_ == Outcome::kPending && step_ == Step::kAwaitUdpReply; }
@@ -246,6 +262,7 @@ private:
     UdpRelay relay_;
     Step step_ = Step::kIdle;
     Outcome outcome_ = Outcome::kPending;
+    std::uint8_t udpReplyCode_ = kNoReplyCode;
     Bytes buffer_;
 };
 
@@ -255,6 +272,14 @@ inline SilentEnd silentEnd(bool isConnected, const Handshake *handshake)
     if (!isConnected || !handshake)
         return SilentEnd::kUnreachable;
     return handshake->isAwaitingUdpReply() ? SilentEnd::kUdpUnavailable : SilentEnd::kHandshakeFailed;
+}
+
+// Whether such an end may pass by itself: no answer in time always; a connection the proxy closed only
+// before it answered anything (a proxy that is starting). Closed after the login or the UDP request was
+// sent it may as well be a refusal: unknown, so not temporary.
+inline bool isTemporarySilentEnd(bool isConnected, const Handshake *handshake, bool isTimeout)
+{
+    return isTimeout || !isConnected || !handshake || handshake->isAwaitingMethod();
 }
 
 } // namespace socks5

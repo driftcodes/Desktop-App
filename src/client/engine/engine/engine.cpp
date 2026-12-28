@@ -29,6 +29,7 @@
 #include "firewall/firewallexceptions.h"
 #include "firewall/firewallpolicy.h"
 #include "getdeviceid.h"
+#include "customconfigs/ovpncustomconfig.h"
 #include "locationsmodel/customconfiglocationinfo.h"
 #include "proxy/proxyservercontroller.h"
 #include "testvpntunnel.h"
@@ -381,7 +382,8 @@ bool Engine::firewallOff(quint64 requestSequence)
     return true;
 }
 
-void Engine::connectClick(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode)
+void Engine::connectClick(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode,
+                          bool isAppStart)
 {
     QMutexLocker locker(&mutex_);
     if (bInitialized_)
@@ -390,7 +392,8 @@ void Engine::connectClick(const LocationID &locationId, const types::ConnectionS
         connectStateController_->setConnectingState(locationId_);
         // Use typedef to avoid comma issue in Q_ARG macro
         typedef QPair<QString, QString> StringPair;
-        QMetaObject::invokeMethod(this, "connectClickImpl", Q_ARG(LocationID, locationId), Q_ARG(types::ConnectionSettings, connectionSettings), Q_ARG(StringPair, pinnedNode));
+        QMetaObject::invokeMethod(this, "connectClickImpl", Q_ARG(LocationID, locationId), Q_ARG(types::ConnectionSettings, connectionSettings), Q_ARG(StringPair, pinnedNode),
+                                  Q_ARG(bool, isAppStart));
     }
 }
 
@@ -1441,8 +1444,10 @@ void Engine::sendConfirmEmailImpl()
     }
 }
 
-void Engine::connectClickImpl(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode)
+void Engine::connectClickImpl(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode,
+                              bool isAppStart)
 {
+    isAppStartRequest_ = isAppStart;
     pendingDisconnectError_ = ConnectError::kNoError;
 #ifdef Q_OS_WIN
     reconnectAfterRestore_.cancel();  // this request supersedes it
@@ -1915,6 +1920,8 @@ void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
     bool isFirewallSettingsChanged = engineSettings_.firewallSettings() != engineSettings.firewallSettings();
     bool isServerRoutingMethodChanged = engineSettings_.serverRoutingMethod() != engineSettings.serverRoutingMethod();
     bool isLanguageChanged = engineSettings_.language() != engineSettings.language();
+    const bool isProtocolChanged = engineSettings_.connectionSettings() != engineSettings.connectionSettings() ||
+                                   engineSettings_.networkPreferredProtocols() != engineSettings.networkPreferredProtocols();
 
     engineSettings_ = engineSettings;
     engineSettings_.saveToSettings();
@@ -2016,6 +2023,37 @@ void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
 
     updateApiResolutionSettingsInWsnet();
     updateProxySettings();
+    endProxyRetryIfNeeded(isProtocolChanged);
+}
+
+bool Engine::isFirewallAlwaysOnMode() const
+{
+    const FIREWALL_MODE mode = engineSettings_.firewallSettings().mode;
+    return mode == FIREWALL_MODE_ALWAYS_ON || mode == FIREWALL_MODE_ALWAYS_ON_PLUS;
+}
+
+QString Engine::importedProfileText(const QString &filename) const
+{
+    for (const auto &config : customConfigs_->getConfigs()) {
+        const auto ovpn = qSharedPointerDynamicCast<const customconfigs::OvpnCustomConfig>(config);
+        if (ovpn && ovpn->filename() == filename) {
+            return ovpn->getOvpnData();
+        }
+    }
+    return QString();
+}
+
+void Engine::endProxyRetryIfNeeded(bool isProtocolChanged)
+{
+    if (!connectionManager_ || !connectionManager_->isRetryingThroughProxy()) {
+        return;
+    }
+    proxy_retry::Change change;
+    change.isProxyChanged = !(ProxyServerController::instance().getCurrentProxySettings() == requestProxySettings());
+    change.isProtocolChanged = isProtocolChanged;
+    change.isFirewallAlwaysOn = isFirewallAlwaysOnMode();
+    change.isImportedProfileGone = !requestProfileText_.isEmpty() && importedProfileText(customConfigFilename_) != requestProfileText_;
+    connectionManager_->endProxyRetryIfNeeded(change);
 }
 
 void Engine::onFailOverTryingBackupEndpoint()
@@ -3088,6 +3126,7 @@ void Engine::onCustomConfigsChanged()
     api_responses::ServerList serverLocations(WSNet::instance()->apiResourcersManager()->serverLocations());
     api_responses::StaticIps staticIps(WSNet::instance()->apiResourcersManager()->staticIps());
     updateServerLocations(serverLocations, staticIps);
+    endProxyRetryIfNeeded(false);
 }
 
 void Engine::onLocationsModelWhitelistIpsChanged(const QStringList &ips)
@@ -3799,6 +3838,8 @@ void Engine::doConnect(bool bEmitAuthError)
     }
     req.bEmitAuthError = bEmitAuthError;
     req.preferredNodeHostname = pinnedNode_.first;
+    req.isAppStart = isAppStartRequest_ && isFirewallAlwaysOnMode();
+    requestProfileText_ = customConfigLocationInfo ? importedProfileText(customConfigFilename_) : QString();
 
     if (isLoggedIn_)
     {

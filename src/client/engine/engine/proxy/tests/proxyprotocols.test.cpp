@@ -2,6 +2,8 @@
 //   - the SOCKS5 handshake the engine runs before OpenVPN starts (engine/proxy/socks5handshake.h)
 //   - the answers to OpenVPN's proxy credential prompts
 //     (engine/connectionmanager/connectors/openvpn/proxycredentialprompt.h)
+//   - when a connection through the proxy is tried again by itself (engine/proxy/proxyretry.h), and which
+//     connection is the app's own at its start (frontend-common/backend/autoconnect.h)
 //   - which proxy carries which protocol, and the move from OpenVPN UDP to TCP (engine/proxy/proxycarriage.h)
 // No external test framework (QtCore/QtNetwork for QString/QHostAddress); returns the number of failed checks.
 // Portable: runs on Linux too (see docs/fork-handoff.md, section 7).
@@ -12,7 +14,9 @@
 
 #include "engine/connectionmanager/connectors/openvpn/proxycredentialprompt.h"
 #include "engine/proxy/proxycarriage.h"
+#include "engine/proxy/proxyretry.h"
 #include "engine/proxy/socks5handshake.h"
+#include "../../../../frontend/frontend-common/backend/autoconnect.h"
 
 namespace
 {
@@ -387,6 +391,173 @@ void testSanitize()
            "username \"SOCKS Proxy\" \"xy\"\n");
 }
 
+void testTemporarySocksFailures()
+{
+    // The UDP refusals that name a passing condition; nothing else, unknown codes included.
+    for (int code = 0; code <= 0xFF; ++code) {
+        const bool expected = code == 1 || (code >= 3 && code <= 6);
+        VERIFY(socks5::isTemporaryUdpReply(static_cast<std::uint8_t>(code)) == expected);
+        if (code == 0)
+            continue;
+        socks5::Handshake h("", "", true);
+        h.start();
+        h.onReceived(bytes({0x05, 0x00}));
+        VERIFY(!h.isTemporaryFailure());
+        h.onReceived(bytes({0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0}));
+        VERIFY(h.outcome() == Outcome::kUdpRefused);
+        VERIFY(h.isTemporaryFailure() == expected);
+    }
+    // Not a SOCKS5 answer, whatever its second byte says; a success without a usable relay.
+    for (const Bytes &reply : {bytes({0x04, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0, 53}), bytes({0x05, 0x00, 0x00, 0x09, 0, 0})}) {
+        socks5::Handshake h("", "", true);
+        h.start();
+        h.onReceived(bytes({0x05, 0x00}));
+        h.onReceived(reply);
+        VERIFY(h.isDone() && !h.isTemporaryFailure());
+    }
+    {
+        socks5::Handshake h("", "", true);  // the method refused
+        h.start();
+        h.onReceived(bytes({0x05, 0xFF}));
+        VERIFY(h.isDone() && !h.isTemporaryFailure());
+    }
+
+    // An end without an answer: silence may pass; a closed connection only before the first answer.
+    using socks5::isTemporarySilentEnd;
+    VERIFY(isTemporarySilentEnd(false, nullptr, false));
+    socks5::Handshake h("u", "p", true);
+    h.start();
+    VERIFY(isTemporarySilentEnd(true, &h, false));
+    VERIFY(isTemporarySilentEnd(true, &h, true));
+    h.onReceived(bytes({0x05, 0x02}));                 // the login is sent
+    VERIFY(!isTemporarySilentEnd(true, &h, false));
+    VERIFY(isTemporarySilentEnd(true, &h, true));
+    h.onReceived(bytes({0x01, 0x00}));                 // the UDP request is sent
+    VERIFY(!isTemporarySilentEnd(true, &h, false));
+    VERIFY(isTemporarySilentEnd(true, &h, true));
+}
+
+void testProxyRetryKinds()
+{
+    using proxy_retry::FailureKind;
+    using proxy_retry::kindOf;
+    for (bool reason : {false, true}) {
+        const FailureKind byReason = reason ? FailureKind::kTemporary : FailureKind::kPermanent;
+        VERIFY(kindOf(ConnectError::kProxyUnreachable, reason) == FailureKind::kTemporary);
+        VERIFY(kindOf(ConnectError::kSocksUdpNoResponse, reason) == FailureKind::kTemporary);
+        VERIFY(kindOf(ConnectError::kProxyHandshakeFailed, reason) == byReason);
+        VERIFY(kindOf(ConnectError::kSocksUdpUnavailable, reason) == byReason);
+        VERIFY(kindOf(ConnectError::kProxySettingsInvalid, reason) == FailureKind::kPermanent);
+        VERIFY(kindOf(ConnectError::kProxyRequiresTcp, reason) == FailureKind::kPermanent);
+        VERIFY(kindOf(ConnectError::kProxyRequiresOpenVpn, reason) == FailureKind::kPermanent);
+        VERIFY(kindOf(ConnectError::kAuthFailure, reason) == FailureKind::kNotProxy);
+        VERIFY(kindOf(ConnectError::kTransientTunnelFailure, reason) == FailureKind::kNotProxy);
+        VERIFY(kindOf(ConnectError::kReservedEndpoint, reason) == FailureKind::kNotProxy);
+        VERIFY(kindOf(ConnectError::kDnsLeakProtectionFailed, reason) == FailureKind::kNotProxy);
+    }
+}
+
+void testProxyRetrySequence()
+{
+    using proxy_retry::FailureKind;
+    constexpr auto kErr = ConnectError::kProxyUnreachable;
+    constexpr int kHour = 3600 * 1000;
+    proxy_retry::Sequence s;
+    // the user's connect: never
+    s.onRequest(false);
+    VERIFY(!s.onFailure(kErr, FailureKind::kTemporary, kHour));
+    VERIFY(!s.isActive());
+    // the app's start, and a session that was connected
+    for (bool isAppStart : {true, false}) {
+        s.onRequest(isAppStart);
+        if (!isAppStart)
+            s.onConnected();
+        VERIFY(!s.onFailure(kErr, FailureKind::kPermanent, kHour));
+        VERIFY(!s.onFailure(kErr, FailureKind::kNotProxy, kHour));
+        VERIFY(!s.isActive());
+        for (int wait : {5000, 10000, 20000, 30000, 30000, 30000})
+            VERIFY(s.onFailure(kErr, FailureKind::kTemporary, kHour) == wait);
+        VERIFY(s.isActive() && s.lastError() == kErr);
+        s.onNetworkReturned();
+        VERIFY(s.isActive());
+        VERIFY(s.onFailure(ConnectError::kSocksUdpNoResponse, FailureKind::kTemporary, 5001) == 5000);
+        VERIFY(s.lastError() == ConnectError::kSocksUdpNoResponse);
+        // no attempt at or after the deadline
+        VERIFY(!s.onFailure(kErr, FailureKind::kTemporary, 10000));
+        VERIFY(s.onFailure(kErr, FailureKind::kTemporary, 10001) == 10000);
+        VERIFY(!s.onFailure(kErr, FailureKind::kTemporary, -1));
+        s.onConnected();
+        VERIFY(!s.isActive() && !s.isAppStart());
+        VERIFY(s.onFailure(kErr, FailureKind::kTemporary, kHour) == 5000);
+        s.onEnded();
+        VERIFY(!s.isActive());
+        VERIFY(!s.onFailure(kErr, FailureKind::kTemporary, kHour));
+    }
+    // a new request of the user's forgets both
+    s.onRequest(true);
+    s.onConnected();
+    s.onRequest(false);
+    VERIFY(!s.onFailure(kErr, FailureKind::kTemporary, kHour));
+}
+
+void testProxyRetryEnds()
+{
+    using proxy_retry::Change;
+    const auto active = [](bool isAppStart) {
+        proxy_retry::Sequence s;
+        s.onRequest(isAppStart);
+        if (!isAppStart)
+            s.onConnected();
+        s.onFailure(ConnectError::kProxyUnreachable, proxy_retry::FailureKind::kTemporary, 60000);
+        return s;
+    };
+    Change proxy, protocol, mode, profile;
+    proxy.isProxyChanged = true;
+    protocol.isProtocolChanged = true;
+    mode.isFirewallAlwaysOn = false;
+    profile.isImportedProfileGone = true;
+    for (bool isAppStart : {true, false}) {
+        const proxy_retry::Sequence s = active(isAppStart);
+        VERIFY(!s.isEndedBy(Change()));
+        VERIFY(s.isEndedBy(proxy) && s.isEndedBy(protocol) && s.isEndedBy(profile));
+        VERIFY(s.isEndedBy(mode) == isAppStart);
+        proxy_retry::Sequence idle;
+        idle.onRequest(isAppStart);
+        VERIFY(!idle.isEndedBy(proxy) && !idle.isEndedBy(mode));
+    }
+}
+
+void testAppStartConnect()
+{
+    using auto_connect::Action;
+    using auto_connect::actionFor;
+    constexpr auto kSecured = NETWORK_TRUST_SECURED;
+    constexpr auto kIn = LOGIN_STATE_LOGGED_IN;
+    VERIFY(actionFor(true, kSecured, kIn, true, true) == Action::kConnect);
+    VERIFY(actionFor(false, kSecured, kIn, true, true) == Action::kNone);
+    VERIFY(actionFor(true, kSecured, kIn, false, true) == Action::kNone);
+    VERIFY(actionFor(true, kSecured, kIn, true, false) == Action::kNone);
+    VERIFY(actionFor(true, NETWORK_TRUST_UNSECURED, kIn, true, true) == Action::kNone);
+    VERIFY(actionFor(true, NETWORK_TRUST_UNSECURED, kIn, false, false) == Action::kDisconnect);
+    for (LOGIN_STATE login : {LOGIN_STATE_LOGGED_OUT, LOGIN_STATE_LOGIN_ERROR, LOGIN_STATE_LOGGING_IN}) {
+        VERIFY(actionFor(true, kSecured, login, true, true) == Action::kNone);
+        VERIFY(actionFor(true, NETWORK_TRUST_UNSECURED, login, true, false) == Action::kNone);
+    }
+    {
+        // T0 R4: the saved account counts as logged in, the network's detection connects, then the
+        // login's error arrives, and a later network change connects again: only the first is the start.
+        auto_connect::AppStart start;
+        VERIFY(start.takeForAutomaticConnect());
+        VERIFY(!start.takeForAutomaticConnect());
+    }
+    {
+        // The user (window, tray, command line) was first, or a connection was completed.
+        auto_connect::AppStart start;
+        start.onOver();
+        VERIFY(!start.takeForAutomaticConnect());
+    }
+}
+
 } // namespace
 
 int main()
@@ -408,6 +579,11 @@ int main()
     testCarriesUdpAndWalk();
     testRefusalFor();
     testUdpToTcpPositions();
+    testTemporarySocksFailures();
+    testProxyRetryKinds();
+    testProxyRetrySequence();
+    testProxyRetryEnds();
+    testAppStartConnect();
 
     if (g_failures == 0) {
         printf("All proxy protocol tests passed.\n");

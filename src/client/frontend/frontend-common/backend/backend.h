@@ -6,6 +6,7 @@
 #include <wsnet/WSNet.h>
 
 #include "../../../../helper/common/protection_report.h"
+#include "autoconnect.h"
 #include "connectstatehelper.h"
 #include "firewallstatehelper.h"
 #include "locations/locationsmodel_manager.h"
@@ -358,5 +359,7 @@ private:
     uint connectRequestCount_ = 0;
 
     void triggerAutoConnect(const types::NetworkInterface &interface);
-    void startConnect(const LocationID &lid, const types::ConnectionSettings &connectionSettings);
+    void startConnect(const LocationID &lid, const types::ConnectionSettings &connectionSettings, bool isAppStart = false);
+    void autoConnectTo(const LocationID &lid);
+    auto_connect::AppStart appStartConnect_;
 };

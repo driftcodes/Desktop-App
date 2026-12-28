@@ -48,7 +48,7 @@ OpenVPNConnection::OpenVPNConnection(QObject *parent, Helper *helper, types::Pro
     proxyProbeTimer_.setSingleShot(true);
     connect(&proxyProbeTimer_, &QTimer::timeout, this, [this]() {
         const QString reason = "no answer within " + QString::number(kProxyProbeTimeoutMs) + " ms";
-        onProxyProbeFinished(probeSilentEndError(), reason);
+        onProxyProbeSilentEnd(reason, true);
     });
 
     stunnelManager_ = new StunnelManager(this, helper);
@@ -240,7 +240,7 @@ void OpenVPNConnection::finishPrepare()
         if (socket == proxyProbeSocket_) {
             // Closed or reset after connecting: during the greeting or login the proxy refused the
             // handshake; while the UDP association was awaited it cannot carry UDP.
-            onProxyProbeFinished(probeSilentEndError(), socket->errorString());
+            onProxyProbeSilentEnd(socket->errorString(), false);
         }
     });
     proxyProbeTimer_.start(kProxyProbeTimeoutMs);
@@ -283,10 +283,17 @@ void OpenVPNConnection::onSocksProbeData(QTcpSocket *socket)
         }
         onProxyProbeFinished(ConnectError::kNoError, QString());
     } else if (outcome == socks5::Outcome::kUdpRefused || outcome == socks5::Outcome::kUdpRelayUnusable) {
-        onProxyProbeFinished(ConnectError::kSocksUdpUnavailable, QString::fromLatin1(socks5::toString(outcome)));
+        onProxyProbeFinished(ConnectError::kSocksUdpUnavailable, QString::fromLatin1(socks5::toString(outcome)),
+                             socksHandshake_->isTemporaryFailure());
     } else {
         onProxyProbeFinished(ConnectError::kProxyHandshakeFailed, QString::fromLatin1(socks5::toString(outcome)));
     }
+}
+
+void OpenVPNConnection::onProxyProbeSilentEnd(const QString &reason, bool isTimeout)
+{
+    onProxyProbeFinished(probeSilentEndError(), reason,
+                         socks5::isTemporarySilentEnd(isProxyProbeConnected_, socksHandshake_.get(), isTimeout));
 }
 
 ConnectError OpenVPNConnection::probeSilentEndError() const
@@ -317,8 +324,9 @@ void OpenVPNConnection::closeProxyProbe()
     isProxyProbeConnected_ = false;
 }
 
-void OpenVPNConnection::onProxyProbeFinished(ConnectError err, const QString &reason)
+void OpenVPNConnection::onProxyProbeFinished(ConnectError err, const QString &reason, bool isTemporary)
 {
+    isProxyFailureTemporary_ = isTemporary;
     // The probe connection is closed before OpenVPN starts.
     closeProxyProbe();
 

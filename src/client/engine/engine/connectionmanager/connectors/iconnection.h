@@ -112,6 +112,11 @@ public:
     // the reason is not lost when the helper's restore completes before the queued event is processed.
     virtual bool isEndedByHelperRecovery() const { return false; }
 
+    // For a failure of the user's proxy that covers several reasons (kProxyHandshakeFailed,
+    // kSocksUdpUnavailable): whether the last one may pass by itself. Set before the failure is
+    // reported, read when it is handled. An unknown reason is not temporary.
+    virtual bool isProxyFailureTemporary() const { return false; }
+
 signals:
     void prepared();
     void prepareFailed(ConnectError err);

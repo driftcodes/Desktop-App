@@ -111,7 +111,9 @@ public:
     bool firewallOn(quint64 requestSequence = 0);
     bool firewallOff(quint64 requestSequence = 0);
 
-    void connectClick(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode = QPair<QString, QString>());
+    // isAppStart: the connection the app makes by itself when it starts (ConnectRequest::isAppStart).
+    void connectClick(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode = QPair<QString, QString>(),
+                      bool isAppStart = false);
     void disconnectClick(DISCONNECT_REASON reason);
 
     bool isBlockConnect() const;
@@ -264,7 +266,7 @@ private slots:
     void sendConfirmEmailImpl();
     // A new request from the user (or auto-connect): takes the proxy settings it is made with, then
     // connectImpl().
-    void connectClickImpl(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode);
+    void connectClickImpl(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode, bool isAppStart);
     void disconnectClickImpl(DISCONNECT_REASON reason);
     void sendDebugLogImpl();
     void getWebSessionTokenImpl(WEB_SESSION_PURPOSE purpose);
@@ -396,6 +398,12 @@ private:
     // firewallController_->firewallOff() and the state it came to (Windows: "off" only once removed).
     void turnFirewallOff();
     // The connected state's firewall request (firewall_policy::applyConnectedState).
+    // Ends the connection manager's retries through the proxy if the settings they belong to changed.
+    void endProxyRetryIfNeeded(bool isProtocolChanged);
+    QString importedProfileText(const QString &filename) const;
+    bool isFirewallAlwaysOnMode() const;
+    bool isAppStartRequest_ = false;       // the current request, until the next one
+    QString requestProfileText_;           // the imported profile it was made with ("" none)
     QString serverExceptionIp(const QString &serverIp) const;  // for this request (none through a proxy)
     void applyConnectedFirewall();
     // Points the engine's own traffic (API, firewall proxy exception, imported-server probes) at

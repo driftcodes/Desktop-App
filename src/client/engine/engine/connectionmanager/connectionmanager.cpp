@@ -72,6 +72,9 @@ void ConnectionManager::clickConnect(const ConnectRequest &req)
     usernameForCustomOvpn_.clear();
     passwordForCustomOvpn_.clear();
     bAttemptSucceeded_ = false;
+    proxyRetry_.onRequest(req.isAppStart);
+    nextAttemptWaitMs_ = 0;
+    recordAttemptError(ConnectError::kNoError);
 
     setState(State::kConnecting);
 
@@ -288,6 +291,7 @@ void ConnectionManager::onConnectionConnected(const AdapterGatewayInfo &connecti
 
     timerReconnection_.stop();
     connectingTimer_.stop();
+    proxyRetry_.onConnected();
     setState(State::kConnected);
 
     applyGaiIpv4Priority();
@@ -412,7 +416,7 @@ void ConnectionManager::onConnectionDisconnected()
             // no endpoint consumed, redial immediately as a regular reconnect.
             if (reconnectCause_ == ReconnectCause::Wake) {
                 setState(State::kReconnecting, ReconnectCause::Regular);
-                timerReconnection_.start(MAX_RECONNECTION_TIME);
+                startReconnectionTimer();  // stopped by the wake, so a new deadline
                 startAttempt();
                 break;
             }
@@ -509,6 +513,9 @@ void ConnectionManager::onConnectionError(ConnectError err)
     }
 
     qCInfo(LOG_CONNECTION) << "ConnectionManager::onConnectionError(), state_ =" << state_ << ", error =" << (int)err;
+    if (!bIgnoreConnectionErrors_) {
+        recordAttemptError(err);
+    }
 
     // Take it before any path that retires the connector. Empty for errors with no daemon text.
     const QString errorDetail = connector_ ? connector_->takeConnectErrorDetail() : QString();
@@ -651,9 +658,12 @@ void ConnectionManager::onSleepMode()
             break;
         case State::kConnecting:
         case State::kConnected:
-        case State::kReconnecting:
+        case State::kReconnecting: {
             emit reconnecting();
+            // The session goes on after the wake: what it was (connected before, or the app's start) does too.
+            const proxy_retry::Sequence proxyRetry = proxyRetry_;
             blockingDisconnect(true);
+            proxyRetry_ = proxyRetry;
             qCDebug(LOG_CONNECTION) << "ConnectionManager::onSleepMode(), blockingDisconnect completed";
             setState(State::kSleeping);
             if (bWakeSignalReceived_) {
@@ -663,6 +673,7 @@ void ConnectionManager::onSleepMode()
                 bWakeSignalReceived_ = false;
             }
             break;
+        }
         case State::kWaitingForNetwork:
             setState(State::kSleeping);
             break;
@@ -675,6 +686,7 @@ void ConnectionManager::onWakeMode()
     timerReconnection_.stop();
     connectTimer_.stop();
     bWakeSignalReceived_ = true;
+    proxyRetry_.onNetworkReturned();
 
     // We should not be in some of these states after wake up, but in some weird cases on Mac it is
     // possible for the network to keep changing after onSleep() which may trigger some state
@@ -710,8 +722,9 @@ void ConnectionManager::onNetworkOnlineStateChanged(bool isAlive)
         case State::kConnecting:
             if (!isAlive) {
                 setState(State::kWaitingForNetwork);
-                WS_ASSERT(!timerReconnection_.isActive());
-                timerReconnection_.start(MAX_RECONNECTION_TIME);
+                // Running already when this attempt belongs to an outage (credentials asked for again
+                // during a reconnect): its deadline stays.
+                startReconnectionTimer();
                 connector_->startDisconnect();
             }
             break;
@@ -719,7 +732,7 @@ void ConnectionManager::onNetworkOnlineStateChanged(bool isAlive)
             emit reconnecting();
             setState(isAlive ? State::kReconnecting : State::kWaitingForNetwork);
             WS_ASSERT(!timerReconnection_.isActive());
-            timerReconnection_.start(MAX_RECONNECTION_TIME);
+            startReconnectionTimer();
             connector_->startDisconnect();
             break;
         case State::kReconnecting:
@@ -731,6 +744,7 @@ void ConnectionManager::onNetworkOnlineStateChanged(bool isAlive)
             break;
         case State::kWaitingForNetwork:
             if (isAlive) {
+                proxyRetry_.onNetworkReturned();
                 setState(State::kReconnecting);
                 startReconnectionTimer();
                 connector_->startDisconnect();
@@ -748,6 +762,10 @@ void ConnectionManager::onTimerReconnection()
         return;
     }
     qCInfo(LOG_CONNECTION) << "Time for reconnection exceed";
+    if (proxyRetry_.isActive()) {
+        endWithLastProxyError();
+        return;
+    }
     if (connector_) {
         stopWithDisconnect(DISCONNECTED_BY_RECONNECTION_TIMEOUT_EXCEEDED, false);
         connector_->startDisconnect();
@@ -759,6 +777,7 @@ void ConnectionManager::onTimerReconnection()
 
 void ConnectionManager::startAttempt()
 {
+    nextAttemptWaitMs_ = 0;
     // An attempt this class starts on its own waits while the helper's recovery is outstanding, before
     // anything reaches the network (and before the attempt gate, which would end the session with a
     // DNS error while the helper cannot be asked). Resumed once by resumeDeferredAttempt().
@@ -1009,6 +1028,7 @@ void ConnectionManager::onConnectionPrepareFailed(ConnectError err)
     }
 
     qCInfo(LOG_CONNECTION) << "ConnectionManager::onConnectionPrepareFailed(), state_ =" << state_ << ", error =" << (int)err;
+    recordAttemptError(err);
 
     if (handleSocksUdpFailure(err, false)) {
         return;
@@ -1016,6 +1036,10 @@ void ConnectionManager::onConnectionPrepareFailed(ConnectError err)
 
     if (classifyPrepareError(err, attemptStrategy_->isAutomaticMode()) == PrepareErrorRouting::Failover) {
         startFailoverReconnect();
+        return;
+    }
+
+    if (retryThroughProxy(err, proxy_retry::kindOf(err, isLastFailureTemporary_))) {
         return;
     }
 
@@ -1057,6 +1081,9 @@ bool ConnectionManager::handleSocksUdpFailure(ConnectError err, bool isRuntime)
         return true;
     }
     qCWarning(LOG_CONNECTION) << "OpenVPN UDP through the SOCKS5 proxy is not usable and there is no OpenVPN TCP to move on to";
+    if (retryThroughProxy(err, proxy_retry::kindOf(err, isLastFailureTemporary_))) {
+        return true;
+    }
     if (isRuntime && connector_) {
         stopWithError(err, QString());
         connector_->startDisconnect();
@@ -1090,6 +1117,16 @@ void ConnectionManager::handleAttemptFailed(bool bDisconnectConnector)
             }
             break;
         case FailureAdvice::GiveUp:
+            // Every protocol was tried through the proxy; the walk starts again after the wait if the
+            // last failure was the proxy's and may pass. When the app starts, no answer from the server
+            // counts as well: the proxy program may be there before its own connection is.
+            if (retryThroughProxy(lastAttemptError_,
+                                  proxyRetry_.isAppStart() && lastAttemptError_ == ConnectError::kTransientTunnelFailure
+                                      ? proxy_retry::FailureKind::kTemporary
+                                      : proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_))) {
+                attemptStrategy_->reset();
+                break;
+            }
             stopWithDisconnect(DISCONNECTED_ITSELF, false);
             if (bDisconnectConnector && connector_) {
                 connector_->startDisconnect();
@@ -1214,6 +1251,7 @@ void ConnectionManager::onTimerWaitNetworkConnectivity()
     if (networkDetectionManager_->isOnline() && !platformPolicy_->detectDefaultAdapter().isEmpty()) {
         qCInfo(LOG_CONNECTION) << "We're online, making the connection";
         timerWaitNetworkConnectivity_.stop();
+        proxyRetry_.onNetworkReturned();
         // Leave the park before redialing: onConnectionConnected() drops connected() in
         // kWaitingForNetwork, so a redial left parked would discard its own success.
         if (state_ == State::kWaitingForNetwork) {
@@ -1224,6 +1262,10 @@ void ConnectionManager::onTimerWaitNetworkConnectivity()
         if (timerReconnection_.remainingTime() == 0) {
             qCInfo(LOG_CONNECTION) << "Timed out waiting for network connectivity";
             timerWaitNetworkConnectivity_.stop();
+            if (proxyRetry_.isActive()) {
+                endWithLastProxyError();
+                return;
+            }
             disconnect();
             emit disconnected(DISCONNECTED_BY_RECONNECTION_TIMEOUT_EXCEEDED);
         }
@@ -1332,9 +1374,70 @@ void ConnectionManager::recreateAttemptStrategy(const types::ConnectionSettings 
     connect(attemptStrategy_.data(), &IConnectionAttemptStrategy::protocolStatusChanged, this, &ConnectionManager::protocolStatusChanged);
 }
 
+bool ConnectionManager::retryThroughProxy(ConnectError err, proxy_retry::FailureKind kind)
+{
+    // The request's proxy: a changed preference never reaches a session that is already running.
+    if (!lastRequest_.proxySettings.isProxyEnabled() || lastRequest_.openVpn.isEmergencyConnect) {
+        return false;
+    }
+    const std::optional<int> wait = proxyRetry_.onFailure(
+        err, kind, timerReconnection_.isActive() ? timerReconnection_.remainingTime() : static_cast<int>(MAX_RECONNECTION_TIME));
+    if (!wait) {
+        return false;
+    }
+    qCInfo(LOG_CONNECTION) << "The connection through the proxy failed (error" << static_cast<int>(err)
+                           << "); trying again through the same proxy in" << *wait / 1000 << "s";
+    bIgnoreConnectionErrors_ = true;  // one failure, one retry
+    connectingTimer_.stop();
+    enterReconnecting();
+    dnsConfigurator_->stopDnsProxy();
+    nextAttemptWaitMs_ = *wait;
+    if (connector_ && isConnectorDialed_) {
+        connector_->startDisconnect();  // the wait starts when it has ended
+    } else {
+        if (connector_) {
+            connector_->teardown();
+            SAFE_DELETE_LATER(connector_);
+        }
+        connectOrStartConnectTimer();
+    }
+    return true;
+}
+
+void ConnectionManager::recordAttemptError(ConnectError err)
+{
+    lastAttemptError_ = err;
+    isLastFailureTemporary_ = connector_ && connector_->isProxyFailureTemporary();
+}
+
+bool ConnectionManager::endProxyRetryIfNeeded(const proxy_retry::Change &change)
+{
+    if (!isRetryingThroughProxy() || !proxyRetry_.isEndedBy(change)) {
+        return false;
+    }
+    qCInfo(LOG_CONNECTION) << "The settings changed; the retries through the proxy end";
+    endWithLastProxyError();
+    return true;
+}
+
+void ConnectionManager::endWithLastProxyError()
+{
+    const ConnectError err = proxyRetry_.lastError();
+    if (connector_ && isConnectorDialed_) {
+        stopWithError(err);
+        connector_->startDisconnect();
+    } else {
+        failWithError(err);
+    }
+}
+
 void ConnectionManager::connectOrStartConnectTimer()
 {
-    if (attemptStrategy_->hasProtocolChanged()) {
+    if (nextAttemptWaitMs_ > 0) {
+        connectTimer_.setSingleShot(true);
+        connectTimer_.start(nextAttemptWaitMs_);
+        nextAttemptWaitMs_ = 0;
+    } else if (attemptStrategy_->hasProtocolChanged()) {
         connectTimer_.setSingleShot(true);
         connectTimer_.setInterval(kConnectionWaitTimeMsec);
         connectTimer_.start();
@@ -1424,6 +1527,8 @@ void ConnectionManager::disconnect()
     // A surviving connectivity poll would redial from kDisconnected once the network returns.
     timerWaitNetworkConnectivity_.stop();
     deferredAttempt_.cancel();
+    proxyRetry_.onEnded();
+    nextAttemptWaitMs_ = 0;
     setState(State::kDisconnected);
     emit connectionEnded();
 }
@@ -1441,6 +1546,7 @@ void ConnectionManager::setFirewallAlwaysOnPlusEnabled(bool isEnabled)
 void ConnectionManager::onConnectingTimeout()
 {
     qCInfo(LOG_CONNECTION) << "Connection timed out";
+    recordAttemptError(ConnectError::kTransientTunnelFailure);
     // A cached config with stale credentials starts and configures fine but never completes the
     // handshake, so the failure lands here rather than in onConnectionError(). Run the exhaustion
     // check before the reconnect logic below can reset the attempt counter.

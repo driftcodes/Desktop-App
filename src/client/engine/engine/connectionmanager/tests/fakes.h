@@ -181,6 +181,8 @@ public:
     // The connector ended because the helper did not answer (review of 2a44341b, finding 2).
     void setEndedByHelperRecovery(bool value) { isEndedByHelperRecovery_ = value; }
     bool isEndedByHelperRecovery() const override { return isEndedByHelperRecovery_; }
+    bool isProxyFailureTemporary() const override { return isProxyFailureTemporary_; }
+    void setProxyFailureTemporary(bool value) { isProxyFailureTemporary_ = value; }
     void setPrepareBehavior(PrepareBehavior behavior) { prepareBehavior_ = behavior; }
     void setPrepareFailure(ConnectError err) { prepareFailure_ = err; }
     void setPrepareInputType(UserInputType type) { prepareInputType_ = type; }
@@ -203,6 +205,7 @@ private:
     bool isDisconnected_ = true;
     bool autoEmitDisconnected_ = true;
     bool isEndedByHelperRecovery_ = false;
+    bool isProxyFailureTemporary_ = false;
     bool dualStackEgress_ = false;
     bool allowFirewallAfterConnectionRuntime_ = true;
     int startConnectCount_ = 0;
@@ -228,6 +231,7 @@ public:
         lastCreated_->setTeardownTotal(&teardownTotal_);
         lastCreated_->setPrepareBehavior(prepareBehavior_);
         lastCreated_->setPrepareFailure(prepareFailure_);
+        lastCreated_->setProxyFailureTemporary(isProxyFailureTemporary_);
         lastCreated_->setPrepareInputType(prepareInputType_);
         lastCreated_->setTunnelDefaultDns(tunnelDefaultDns_);
         return lastCreated_;
@@ -251,6 +255,7 @@ public:
     // clickConnect, so the behavior must be set before the connector exists.
     void setPrepareBehavior(FakeConnection::PrepareBehavior behavior) { prepareBehavior_ = behavior; }
     void setPrepareFailure(ConnectError err) { prepareFailure_ = err; }
+    void setProxyFailureTemporary(bool value) { isProxyFailureTemporary_ = value; }
     void setPrepareInputType(UserInputType type) { prepareInputType_ = type; }
     void setTunnelDefaultDns(const QString &dns) { tunnelDefaultDns_ = dns; }
 
@@ -265,6 +270,7 @@ private:
     int createdCount_ = 0;
     QVector<types::Protocol> createdProtocols_;
     int removeIkev2Count_ = 0;
+    bool isProxyFailureTemporary_ = false;
     int prevTeardownCountAtCreate_ = -1;
     int teardownTotal_ = 0;
 };

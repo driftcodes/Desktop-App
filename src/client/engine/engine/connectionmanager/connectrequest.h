@@ -25,4 +25,7 @@ struct ConnectRequest
     IpStack ipStackEgress = IpStack::kAuto;
     bool bEmitAuthError = false;
     QString preferredNodeHostname;
+    // The connection the app makes by itself when it starts, under Always On or Always On+: while its
+    // proxy does not answer yet it is tried again (proxy/proxyretry.h).
+    bool isAppStart = false;
 };

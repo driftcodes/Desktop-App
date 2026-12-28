@@ -228,7 +228,14 @@ void Backend::logout(bool keepFirewallOn)
 void Backend::sendConnect(const LocationID &lid, const types::ConnectionSettings &connectionSettings)
 {
     connectRequestCount_++;
+    appStartConnect_.onOver();
     startConnect(lid, connectionSettings);
+}
+
+void Backend::autoConnectTo(const LocationID &lid)
+{
+    connectRequestCount_++;
+    startConnect(lid, types::ConnectionSettings(types::Protocol(), 0, true), appStartConnect_.takeForAutomaticConnect());
 }
 
 void Backend::sendAutomaticConnect(const LocationID &lid)
@@ -236,7 +243,7 @@ void Backend::sendAutomaticConnect(const LocationID &lid)
     startConnect(lid, types::ConnectionSettings(types::Protocol(), 0, true));
 }
 
-void Backend::startConnect(const LocationID &lid, const types::ConnectionSettings &connectionSettings)
+void Backend::startConnect(const LocationID &lid, const types::ConnectionSettings &connectionSettings, bool isAppStart)
 {
     if (isDisconnected()) {
         osDnsServers_ = DnsUtils::getOSDefaultDnsServers();
@@ -265,11 +272,12 @@ void Backend::startConnect(const LocationID &lid, const types::ConnectionSetting
         }
     }
 
-    engine_->connectClick(lid, connectionSettings, pinnedNode);
+    engine_->connectClick(lid, connectionSettings, pinnedNode, isAppStart);
 }
 
 void Backend::sendDisconnect(DISCONNECT_REASON reason)
 {
+    appStartConnect_.onOver();
     if (reason == DISCONNECTED_BY_USER) {
         connectStateHelper_.disconnectClickFromUser();
     } else {
@@ -605,6 +613,9 @@ void Backend::onEngineMyIpUpdated(const QString &ip, bool isDisconnected)
 
 void Backend::onEngineConnectStateChanged(CONNECT_STATE state, DISCONNECT_REASON reason, ConnectError err, const QString &errorDetail, const LocationID &locationId)
 {
+    if (state == CONNECT_STATE_CONNECTED) {
+        appStartConnect_.onOver();
+    }
     if (state == CONNECT_STATE_CONNECTING || state == CONNECT_STATE_DISCONNECTING) {
         tunnelTestSuccessful_ = false;
         bridgeApiAvailable_ = false;
@@ -902,32 +913,30 @@ void Backend::handleNetworkChange(types::NetworkInterface networkInterface, bool
 
 void Backend::triggerAutoConnect(const types::NetworkInterface &interface)
 {
-    if (!interface.active) {
-        return;
-    }
-
     // disconnect VPN on an unsecured network -- connect VPN on a secured network if auto-connect is on
-    if (interface.trustType == NETWORK_TRUST_UNSECURED && loginState_ == LOGIN_STATE_LOGGED_IN) {
-        if (!connectStateHelper_.isDisconnected()) {
-            qCInfo(LOG_BASIC) << "Network Whitelisting detected UNSECURED network -- Disconnecting..";
-            sendDisconnect();
-        }
-    } else if (loginState_ == LOGIN_STATE_LOGGED_IN) { // SECURED
-        if (preferences_.isAutoConnect() && connectStateHelper_.isDisconnected()) {
-            qCInfo(LOG_BASIC) << "Network Whitelisting detected SECURED network -- Connecting..";
-            if (PersistentState::instance().lastLocation().isValid()) {
-                qCInfo(LOG_BASIC) << "Using last location: " << PersistentState::instance().lastLocation().getHashString();
-                sendConnect(PersistentState::instance().lastLocation());
+    switch (auto_connect::actionFor(interface.active, interface.trustType, loginState_, preferences_.isAutoConnect(),
+                                    connectStateHelper_.isDisconnected())) {
+    case auto_connect::Action::kNone:
+        break;
+    case auto_connect::Action::kDisconnect:
+        qCInfo(LOG_BASIC) << "Network Whitelisting detected UNSECURED network -- Disconnecting..";
+        sendDisconnect();
+        break;
+    case auto_connect::Action::kConnect:
+        qCInfo(LOG_BASIC) << "Network Whitelisting detected SECURED network -- Connecting..";
+        if (PersistentState::instance().lastLocation().isValid()) {
+            qCInfo(LOG_BASIC) << "Using last location: " << PersistentState::instance().lastLocation().getHashString();
+            autoConnectTo(PersistentState::instance().lastLocation());
+        } else {
+            const LocationID bestLocation = locationsModelManager_->getBestLocationId();
+            if (bestLocation.isValid()) {
+                qCInfo(LOG_BASIC) << "Using best location: " << bestLocation.getHashString();
+                autoConnectTo(bestLocation);
             } else {
-                LocationID bestLocation = locationsModelManager_->getBestLocationId();
-                if (bestLocation.isValid()) {
-                    qCInfo(LOG_BASIC) << "Using best location: " << locationsModelManager_->getBestLocationId().getHashString();
-                    sendConnect(locationsModelManager_->getBestLocationId());
-                } else {
-                    qCDebug(LOG_BASIC) << "No last location or best location found, not connecting.";
-                }
+                qCDebug(LOG_BASIC) << "No last location or best location found, not connecting.";
             }
         }
+        break;
     }
 }
 

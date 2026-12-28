@@ -260,6 +260,28 @@ private slots:
     void testConnectingTimerUsesConnectorTimeout();
     void testStaleQueuedDisconnectedIgnoredAfterNewConnect();
     void testHostnamesResolvedDuringStoppingIgnored();
+    void testProxyRetryAfterNetworkReturn_data();
+    void testProxyRetryAfterNetworkReturn();
+    void testProxyRetrySameProxyNewConnector();
+    void testProxyRetryUdpAssociationIsFresh();
+    void testProxyRetryStopsOnPermanentError();
+    void testProxyRetryStopsOnUnknownReason();
+    void testProxyRetryDeadlineNotMoved();
+    void testProxyRetryDeadlineEndsWithLastError();
+    void testProxyRetryNoAttemptPastDeadline();
+    void testProxyRetryCancelledByDisconnect();
+    void testProxyRetryCancelledDuringDialedRetry();
+    void testProxyRetryEndsOnSettingsChange_data();
+    void testProxyRetryEndsOnSettingsChange();
+    void testProxyRetryTcpFallbackFirst();
+    void testProxyRetryNotForUserConnect();
+    void testProxyRetryAppStart();
+    void testProxyRetryAppStartWholeWalk();
+    void testProxyRetryUserConnectWalkGivesUp();
+    void testProxyRetrySurvivesSleep();
+    void testProxyRetryConnectedClearsOutage();
+    void testProxyRetryNotWithoutProxy();
+    void testOutageDeadlineKeptWhenCredentialsAskedAgain();
 
 private:
     ConnectionManager *cm_ = nullptr;

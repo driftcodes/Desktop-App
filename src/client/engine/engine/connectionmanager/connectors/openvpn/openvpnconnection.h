@@ -141,7 +141,9 @@ private:
     void finishPrepare();
     // err: kNoError when the proxy can be used, else kProxyUnreachable, kProxyHandshakeFailed or
     // kSocksUdpUnavailable (UDP attempt: UDP ASSOCIATE refused or the relay unusable).
-    void onProxyProbeFinished(ConnectError err, const QString &reason);
+    // isTemporary: IConnection::isProxyFailureTemporary.
+    void onProxyProbeFinished(ConnectError err, const QString &reason, bool isTemporary = false);
+    void onProxyProbeSilentEnd(const QString &reason, bool isTimeout);
     void onSocksProbeData(QTcpSocket *socket);
     void closeProxyProbe();
     // The error for a probe that ended without a reply (timeout, closed or reset), by how far it got.
@@ -152,11 +154,13 @@ private:
     QTimer proxyProbeTimer_;
     std::unique_ptr<socks5::Handshake> socksHandshake_;
     bool isProxyProbeConnected_ = false;
+    bool isProxyFailureTemporary_ = false;
     // What the final config itself says about default-gateway redirection; combined with the server's
     // push to decide whether the tunnel carries all IPv4 traffic (automatic firewall).
     customconfigs::OvpnRoutingPolicy routingPolicy_;
     QString takeConnectErrorDetail() override;
     bool isEndedByHelperRecovery() const override { return isEndedByHelperRecovery_.load(); }
+    bool isProxyFailureTemporary() const override { return isProxyFailureTemporary_; }
 
 #ifdef Q_OS_WIN
     using ManagementSocket = boost::asio::ip::tcp::socket;
