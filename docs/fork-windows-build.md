@@ -22,6 +22,12 @@ by Windscribe's own servers.
   test connection. A port that is not SOCKS5 (an HTTP-only port), a proxy that wants a login you did
   not set, or a wrong username/password stops with "The proxy … refused the SOCKS5 handshake or the
   username and password".
+- **The proxy was only away for a moment.** If a connected session drops because the proxy (or the
+  proxy's own connection) is down, for example after a change of network, the app tries again through the
+  same proxy after 5, 10, 20 and then every 30 seconds, for up to one hour. The same happens for the
+  connection the app makes by itself when it starts under Always On or Always On+, so Throne may start
+  later than Windscribe. A wrong login or a proxy that refuses is not retried. Disconnect, or a change of
+  the proxy or protocol settings, ends it. Nothing is ever tried without the proxy.
 - **Invalid proxy settings never mean "no proxy".** If the selected proxy's address (not an IP address),
   port (not 1-65535) or username/password (over 255 characters) is invalid, for example in settings
   saved by an older version or edited by hand, the proxy stays selected and Proxy Settings shows a
@@ -61,8 +67,10 @@ by Windscribe's own servers.
 - **A proxy that does not answer is reported as such.** If Throne (or another proxy set by IP address
   or `localhost`) is not running, the login error now says Windscribe cannot reach the proxy, instead
   of offering to ignore SSL errors. Once the proxy answers again (the app checks every few seconds),
-  or after you change the proxy settings, the app logs in again once with your saved session. It never
-  sends your password again on its own. The same one retry now also happens when the app started from
+  or after you change the proxy settings, the app logs in again with your saved session. If the proxy
+  answers and Windscribe's servers still cannot be reached, it tries three more times (after 3, 10 and
+  30 seconds) and then reports "no connectivity". It never sends your password again on its own.
+  `windscribe-cli connect` works with a saved account whose login only failed for lack of connectivity. The same one retry now also happens when the app started from
   a saved session with invalid proxy settings that you then corrected.
 - **No direct contact with imported servers before connecting.** While a proxy is set, the app does not
   look up imported hostnames when it loads the folder, does not ping imported servers to show their

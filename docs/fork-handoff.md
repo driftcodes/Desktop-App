@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-26, Stage 3): build #35 (`778ce0f9`) passed the live tests of the restart protection on the VPS**
+**Latest (2026-12-27, corrections after Stage 4, T0 and the IPv6 tests): written and pushed on `phase3/throne-udp`,
+not built** (section 11.21). The tests of build #35 showed traffic outside the VPN during a restart with Always On,
+over IPv4, IPv6 and DNS. That and eight further findings are corrected in seven commits (`9ed8a24f` to
+`d11471e3`). **Next: the review of the code and the test report, then the user's word for build #36.** The live
+tests listed in 11.21 come after it. No build, deployment, PR or merge before that.
+
+**Earlier (2026-12-26, Stage 3): build #35 (`778ce0f9`) passed the live tests of the restart protection on the VPS**
 (section 11.20). No attempt to reach a VPN server outside the proxy in any run; build #34 made 2 per restart. One
 case failed, a TorGuard server without traffic, which fails with build #34 too. Build #35 is installed on the VPS.
 **Next: the independent review of the results.** Then, on the user's word: the WireGuard build cache correction
@@ -2596,6 +2602,41 @@ captured, and the acknowledged hold releases were counted per process.
   5 of 5 tries); the helper's layer alone; a server-sent restart; the P4 and P5 moments (unit tests only).
 - **Open:** the Linux test suite before a merge; the WireGuard build cache correction before the next build.
 
+### 11.21 Corrections after Stage 4, T0 and the IPv6 tests (2026-12-27; not built)
+
+| Commit | What |
+|---|---|
+| `9ed8a24f` | Always On across a restart. The setting has a key of its own (`HKLM\SOFTWARE\WindscribeService`), written permanently and confirmed; an old value is taken over by the installer and by the helper before anything can remove protection; an unreadable or damaged value counts as on |
+| `1dabfebb` | OpenVPN UDP over SOCKS5 is on by default (the user's request; it reverses the earlier "off by default" rule). Off with `ws-no-openvpn-udp-over-socks` |
+| `ee105bfe` | `src/helper/windows/lan_rules.h`: with Allow LAN off an imported profile no longer opens the local network (LAN, ULA, mDNS, LLMNR, NetBIOS). DHCPv6 is let through in both rule sets: UDP 546 to 547, `ff02::1:2` and `fe80::/10`, the DHCP service only |
+| `80334393` | Through a proxy no direct exception for the VPN server; `10.255.255.0/24` is refused as an endpoint (`ConnectError::kReservedEndpoint`) |
+| `75997e7f` | `proxy/proxyretry.h`: a passing failure of the proxy is retried through the same proxy (5, 10, 20, 30, 30... s), one deadline per outage, for a session that was connected and for the app's own connection at its start under Always On or Always On+ |
+| `e721d840` | `ConnectStateHelper` delivers states in order: the command line no longer reports an old failure and drops Disconnect while the app connects. Reproduced first by `connectstatehelper.test` |
+| `d11471e3` | The saved session's login is retried (3, 10, 30 s) while the proxy answers, then reported as no connectivity, not as an SSL error; a saved account that only lacked connectivity may connect from the command line and automatically, whichever of the network change and the login error comes first (`savedsession.h`) |
+
+**Deliberate limits**
+
+- If a restart already removed the old value before the upgrade, nothing on the disk says that Always On was
+  selected until the app starts once: the first restart after such an upgrade is not guaranteed.
+- Rules that build #35 made permanent for an imported profile keep the local network open after the upgrade until
+  the app's first firewall request.
+- The user's own connect still reports a proxy failure at once; only the two cases above are retried. A SOCKS UDP
+  refusal is retried only for the codes 1 and 3 to 6; unknown reasons never.
+- A proxy that grants a UDP relay which does not work costs about 30 s per connection in Automatic mode before TCP.
+- An imported profile with Allow LAN off can no longer use a DNS server on the local network when connected, like
+  Windscribe's own locations. A profile with a host name whose DNS server is the router needs Allow LAN under
+  Always On+.
+- wsnet reports "no API" for a refused certificate as well. A saved-session login through a proxy that answers
+  therefore never offers to ignore certificates.
+
+**Tests changed on purpose:** the literal remote with a proxy (now no exception) in `firewallpolicy.test`; the
+answering proxy in `proxysettings.test` (now its own outcome, before "as before").
+
+**Live tests still to do on the corrected build:** see the list in the report of 2026-12-27 and in the review:
+fresh installation and upgrade from build #35, first and second restart, the old value present and already missing,
+both Always On modes and Off, delayed sign-in and app start, IPv4, IPv6 and DNS seen from outside; then LAN, DHCPv6
+renewal, retries, command line.
+
 ### 11.3 VM results, run #28 build (2026-12-12)
 
 Machine: Windows Server 2022 VPS, public address on the only adapter, no LAN, reached over RDP; the
@@ -2654,7 +2695,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-26, after the live tests of build #35; supersedes the paragraphs below):** read section 1,
+**Current (2026-12-27, after the corrections of 11.21; supersedes the paragraphs below):** read section 1,
+section 4's first "Latest" paragraph and section 11.21. Work on `phase3/throne-udp`; keep `adc34884` in its
+history. Wait for the review of these commits and the user's word: no build #36, deployment, live test, PR, merge
+or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-26, after the live tests of build #35):** read section 1,
 section 4's first "Latest" paragraph and sections 5.13 and 11.17 to 11.20. Work on `phase3/throne-udp`; keep
 `adc34884` (build #34) in its history. Wait for the review of the Stage 3 results and the user's word: no product
 code, build, PR, merge or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
