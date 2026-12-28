@@ -916,6 +916,13 @@ struct FakeHelperFirewallState {
     bool isFirewallOn = true;
     bool isBaselineIn = true;
     bool isAdopted = false;
+    // Always On's default blocks (within a firewall that is on), and restores of them that fail first.
+    bool areBlocksIn = true;
+    int failNextRestores = 0;
+    int restores = 0;
+    scoped_permits::ClientPresence presence = scoped_permits::ClientPresence::kAbsent;
+    uint64_t nowMs = 1000;
+    std::vector<scoped_permits::RuleSetCheck> blockReads;     // queued results; then the real state
     std::vector<scoped_permits::FirewallStatus> statusReads;  // queued results; then the real state
     int failNextOffs = 0;
     int offAttempts = 0;
@@ -938,6 +945,16 @@ struct FakeHelperFirewallState {
         }
         return isFirewallOn ? scoped_permits::FirewallStatus::kOn : scoped_permits::FirewallStatus::kOff;
     }
+    scoped_permits::PendingFirewallWork::Enforcement enforcement()  // enforcementNow
+    {
+        auto blocks = areBlocksIn ? scoped_permits::RuleSetCheck::kVerified : scoped_permits::RuleSetCheck::kMissing;
+        if (!blockReads.empty()) {
+            blocks = blockReads.front();
+            blockReads.erase(blockReads.begin());
+        }
+        return {blocks, nowMs};
+    }
+    bool isProtected() const { return isFirewallOn && areBlocksIn && isBaselineIn; }
     void run(scoped_permits::PendingFirewallWork::Action action)
     {
         using Action = scoped_permits::PendingFirewallWork::Action;
@@ -977,6 +994,17 @@ struct FakeHelperFirewallState {
             }
         } else if (action == Action::kAdoptBaseline) {
             isAdopted = true;
+        } else if (action == Action::kRestoreProtection) {
+            // As runFirewallAction: the DNS baseline first, then the blocks, read back.
+            ++restores;
+            isBaselineIn = true;
+            if (failNextRestores > 0) {
+                --failNextRestores;
+            } else {
+                isFirewallOn = true;
+                areBlocksIn = true;
+            }
+            work.onProtectionRestored(isFirewallOn && areBlocksIn);
         }
         hasLeaked = hasLeaked || (isFirewallOn && !isBaselineIn);
     }
@@ -999,13 +1027,13 @@ struct FakeHelperFirewallState {
     void start()
     {
         const auto setting = readSetting();
-        run(work.atStart(setting, readStatus()));
+        run(work.atStart(setting, readStatus(), presence, enforcement()));
     }
     void retry()
     {
         if (work.isPending()) {
             const auto setting = readSetting();
-            run(work.retry(setting, readStatus()));
+            run(work.retry(setting, readStatus(), presence, enforcement()));
         }
     }
     void clientOff() { run(work.requestTurnOff()); }
@@ -1013,6 +1041,7 @@ struct FakeHelperFirewallState {
     {
         work.onFirewallOn();
         isFirewallOn = true;
+        areBlocksIn = true;
         isBaselineIn = true;
     }
 };
@@ -1033,14 +1062,15 @@ void testAlwaysOnStartWithUnreadableStatusKeepsDnsBlock()
     VERIFY(helper.offAttempts == 0);
     VERIFY(!helper.hasLeaked);
 
-    // Unreadable, then read as really off: only then does the baseline go.
+    // Unreadable, then read as really off: Always On is enabled, so its blocks are put back, and the DNS
+    // baseline is never removed.
     FakeHelperFirewallState off;
     off.isFirewallOn = false;
     off.statusReads = {scoped_permits::FirewallStatus::kUnknown};
     off.start(true);
-    VERIFY(off.isBaselineIn && off.work.isPending());
+    VERIFY(off.isBaselineIn && off.work.isPending() && off.restores == 0);
     off.retry();
-    VERIFY(!off.isBaselineIn && !off.work.isPending());
+    VERIFY(off.isProtected() && !off.work.isPending() && off.restores == 1 && off.baselineRemovals == 0);
 
     // The client's firewallOn meanwhile decides instead.
     FakeHelperFirewallState client;
@@ -1050,6 +1080,204 @@ void testAlwaysOnStartWithUnreadableStatusKeepsDnsBlock()
     VERIFY(!client.work.isPending());
     client.retry();
     VERIFY(!client.isAdopted && client.isBaselineIn && client.isFirewallOn);
+}
+
+// Review of c1c32a43, 1: Always On is saved, but its blocks are not in force. The service puts them back
+// without the app, keeps what is there, and does not stop before they are read back.
+void testAlwaysOnBlocksAreRestoredWithoutTheApp()
+{
+    using scoped_permits::BootSetting;
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    using scoped_permits::PendingFirewallWork;
+    using scoped_permits::RuleSetCheck;
+    using Action = PendingFirewallWork::Action;
+    {
+        // The reviewer's example: enabled, no firewall. Not "remove the baseline and be done".
+        PendingFirewallWork work;
+        VERIFY(work.atStart(BootSetting::kEnabled, FirewallStatus::kOff) == Action::kRestoreProtection);
+        VERIFY(work.isPending());
+    }
+    {
+        // Absent, with a DNS baseline left or not: put back at the start.
+        for (const bool hasBaseline : {false, true}) {
+            FakeHelperFirewallState helper;
+            helper.isFirewallOn = false;
+            helper.isBaselineIn = hasBaseline;
+            helper.start(true);
+            VERIFY(helper.isProtected() && helper.restores == 1 && helper.baselineRemovals == 0 && !helper.work.isPending());
+        }
+    }
+    {
+        // The firewall is there without its blocks: added to it, nothing removed, no client asked for.
+        for (const ClientPresence presence : {ClientPresence::kAbsent, ClientPresence::kPresent, ClientPresence::kUnknown}) {
+            FakeHelperFirewallState helper;
+            helper.areBlocksIn = false;
+            helper.presence = presence;
+            helper.start(true);
+            VERIFY(helper.isProtected() && helper.restores == 1 && helper.offAttempts == 0 && helper.baselineRemovals == 0);
+            VERIFY(!helper.work.isPending() && !helper.hasLeaked);
+        }
+    }
+    {
+        // The restore fails, then works: retried, and pending (so reported) until it is verified.
+        FakeHelperFirewallState helper;
+        helper.isFirewallOn = false;
+        helper.failNextRestores = 3;
+        helper.start(true);
+        for (int i = 0; i < 2; ++i) {
+            VERIFY(!helper.isProtected() && helper.work.isPending() && helper.work.isRestorePending());
+            helper.retry();
+        }
+        VERIFY(!helper.isProtected() && helper.work.isPending());
+        helper.retry();
+        VERIFY(helper.isProtected() && !helper.work.isPending() && helper.restores == 4);
+    }
+    {
+        // Whether the blocks are there cannot be read: the rules stay, and it is checked until known.
+        FakeHelperFirewallState helper;
+        helper.areBlocksIn = false;
+        helper.blockReads = {RuleSetCheck::kUnreadable, RuleSetCheck::kUnreadable};
+        helper.start(true);
+        VERIFY(helper.work.isPending() && helper.isAdopted && helper.isFirewallOn && helper.restores == 0);
+        helper.isAdopted = false;
+        helper.retry();
+        VERIFY(helper.work.isPending() && !helper.isAdopted);  // the baseline is not taken over again and again
+        helper.retry();  // read: missing
+        VERIFY(helper.isProtected() && !helper.work.isPending() && helper.restores == 1);
+
+        FakeHelperFirewallState fine;
+        fine.blockReads = {RuleSetCheck::kUnreadable};
+        fine.start(true);
+        VERIFY(fine.work.isPending());
+        fine.retry();
+        VERIFY(!fine.work.isPending() && fine.restores == 0 && fine.isProtected());
+    }
+    {
+        // Blocks in place: nothing to restore.
+        FakeHelperFirewallState helper;
+        helper.start(true);
+        VERIFY(helper.isAdopted && helper.restores == 0 && !helper.work.isPending());
+    }
+}
+
+// No firewall at all while a client runs (or may): its own rules, with the permits its session and the
+// user's remote access need, come first; but it is not waited for without end.
+void testRunningClientRestoresItsRulesFirst()
+{
+    using scoped_permits::BootSetting;
+    using scoped_permits::ClientPresence;
+    using scoped_permits::PendingFirewallWork;
+    for (const ClientPresence presence : {ClientPresence::kPresent, ClientPresence::kUnknown}) {
+        FakeHelperFirewallState helper;
+        helper.isFirewallOn = false;
+        helper.presence = presence;
+        helper.start(true);
+        VERIFY(helper.restores == 0 && helper.work.isPending() && helper.isBaselineIn && helper.baselineRemovals == 0);
+        helper.nowMs += PendingFirewallWork::kClientTurnMs - 1;
+        helper.retry();
+        VERIFY(helper.restores == 0 && helper.work.isPending());
+        FakeHelperFirewallState hung = helper;
+        // It comes back in time: its firewallOn (or firewallOff) is what counts.
+        helper.clientOn();
+        VERIFY(!helper.work.isPending() && !helper.work.isRestorePending());
+        helper.nowMs += 60000;
+        helper.retry();
+        VERIFY(helper.restores == 0 && !helper.work.isPending() && helper.isProtected());
+        // It does not: the service puts the blocks back.
+        hung.nowMs += 1;
+        hung.retry();
+        VERIFY(hung.restores == 1 && hung.isProtected() && !hung.work.isPending());
+        // It ends meanwhile: at once.
+        FakeHelperFirewallState ended;
+        ended.isFirewallOn = false;
+        ended.presence = presence;
+        ended.start(true);
+        ended.presence = ClientPresence::kAbsent;
+        ended.retry();
+        VERIFY(ended.restores == 1 && ended.isProtected());
+    }
+}
+
+void testRestoreFollowsTheSetting()
+{
+    using scoped_permits::BootSetting;
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    using scoped_permits::PendingFirewallWork;
+    using Action = PendingFirewallWork::Action;
+    // Turned off by the client: superseded, never put back afterwards.
+    FakeHelperFirewallState off;
+    off.isFirewallOn = false;
+    off.failNextRestores = 1;
+    off.start(true);
+    off.clientOff();
+    off.retry();
+    VERIFY(!off.isFirewallOn && !off.isBaselineIn && !off.work.isPending() && off.restores == 1);
+
+    // The setting is off by the time of the retry: nothing is put back, the orphaned baseline goes.
+    FakeHelperFirewallState disabled;
+    disabled.isFirewallOn = false;
+    disabled.presence = ClientPresence::kPresent;
+    disabled.start(true);
+    disabled.isOnBootSaved = false;
+    disabled.retry();
+    VERIFY(disabled.restores == 0 && !disabled.isFirewallOn && !disabled.isBaselineIn && !disabled.work.isPending());
+    VERIFY(!disabled.work.isKeepingForClient());  // that client's commands are taken
+
+    // Not readable meanwhile (or a write pending): nothing is decided, and it goes on when it can be read.
+    FakeHelperFirewallState unreadable;
+    unreadable.isFirewallOn = false;
+    unreadable.failNextRestores = 1;
+    unreadable.start(true);
+    unreadable.failNextSettingReads = 1;
+    unreadable.retry();
+    VERIFY(unreadable.restores == 1 && unreadable.work.isPending() && unreadable.isBaselineIn);
+    unreadable.retry();
+    VERIFY(unreadable.restores == 2 && unreadable.isProtected());
+
+    // Never configured, or "off": no firewall is put up without evidence that it is wanted.
+    for (const BootSetting setting : {BootSetting::kNotRecorded, BootSetting::kDisabled, BootSetting::kUnreadable}) {
+        PendingFirewallWork work;
+        VERIFY(work.atStart(setting, FirewallStatus::kOff, ClientPresence::kAbsent) != Action::kRestoreProtection);
+        VERIFY(work.retry(setting, FirewallStatus::kOff, ClientPresence::kAbsent) != Action::kRestoreProtection);
+        VERIFY(!work.isRestorePending());
+    }
+
+    // The app says "on" after a start that could not read the setting, and there is no firewall: its own
+    // firewallOn is given its turn, then the service acts.
+    PendingFirewallWork late;
+    VERIFY(late.atStart(BootSetting::kUnreadable, FirewallStatus::kOff, ClientPresence::kAbsent) == Action::kNone);
+    VERIFY(late.onClientSetting(true, FirewallStatus::kOff, {scoped_permits::RuleSetCheck::kVerified, 5000}) == Action::kNone);
+    VERIFY(late.isPending());
+    VERIFY(late.retry(BootSetting::kEnabled, FirewallStatus::kOff, ClientPresence::kPresent,
+                      {scoped_permits::RuleSetCheck::kVerified, 5000 + PendingFirewallWork::kClientTurnMs}) == Action::kRestoreProtection);
+}
+
+void testBootBlocksAreCheckedPerLayer()
+{
+    using scoped_permits::BootBlockLayer;
+    using scoped_permits::classifyBootBlocks;
+    using scoped_permits::isBootBlockMissing;
+    using scoped_permits::RuleSetCheck;
+    const auto layers = [](int missing, int unread) {
+        std::vector<BootBlockLayer> all;
+        for (int i = 0; i < 4; ++i) {
+            all.push_back({i >= 2, i != missing && i != unread, i != unread});
+        }
+        return all;
+    };
+    VERIFY(classifyBootBlocks(layers(-1, -1)) == RuleSetCheck::kVerified);
+    VERIFY(classifyBootBlocks({}) == RuleSetCheck::kUnreadable);
+    for (int i = 0; i < 4; ++i) {
+        const auto missing = layers(i, -1);
+        VERIFY(classifyBootBlocks(missing) == RuleSetCheck::kMissing);
+        VERIFY(isBootBlockMissing(missing, i >= 2) && !isBootBlockMissing(missing, i < 2));
+        const auto unread = layers(-1, i);
+        VERIFY(classifyBootBlocks(unread) == RuleSetCheck::kUnreadable);
+        VERIFY(!isBootBlockMissing(unread, false) && !isBootBlockMissing(unread, true));
+        VERIFY(classifyBootBlocks(layers(i, (i + 1) % 4)) == RuleSetCheck::kMissing);
+    }
 }
 
 void testFailedFirewallOffKeepsDnsBaseline()
@@ -5030,6 +5258,10 @@ int main()
     testSplitTunnelFollowsFirewallRebuilds();
     testPartialSublayerRemovalIsAborted();
     testAlwaysOnStartWithUnreadableStatusKeepsDnsBlock();
+    testAlwaysOnBlocksAreRestoredWithoutTheApp();
+    testRunningClientRestoresItsRulesFirst();
+    testRestoreFollowsTheSetting();
+    testBootBlocksAreCheckedPerLayer();
     testFailedFirewallOffKeepsDnsBaseline();
     testLocalNetworkOfImportedProfiles();
     testEndpointInTheLocalNetwork();

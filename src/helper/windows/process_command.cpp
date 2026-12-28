@@ -477,7 +477,34 @@ void runFirewallAction(scoped_permits::PendingFirewallWork::Action action)
             spdlog::error("No DNS baseline at service start; holding the firewall's LAN permit");
             startStartupLanHold();
         }
+    } else if (action == Action::kRestoreProtection) {
+        // Always On is enabled and its blocks are not in force. The DNS baseline first, as in firewallOn;
+        // without it the local network stays closed to DNS as well.
+        const bool isBaselineIn = DnsFirewall::instance().isBaselineInPlace() || DnsFirewall::instance().adoptBaselineAtStart();
+        const bool isRestored = FirewallFilter::instance().restoreBootProtection(!isBaselineIn);
+        if (!isBaselineIn) {
+            spdlog::error("Always On: no DNS baseline yet; holding the firewall's LAN permit");
+            startStartupLanHold();
+        }
+        if (isRestored) {
+            spdlog::warn("Always On: its blocks were not in force; the service has put them back. Traffic could pass until now");
+        } else {
+            spdlog::error("Always On: its blocks are not in force and could not be put back yet; retrying");
+        }
+        g_pendingFirewallWork.onProtectionRestored(isRestored);
     }
+}
+
+// The default blocks as installed now, and the time, for a decision with Always On enabled. With
+// g_firewallOnMutex held.
+scoped_permits::PendingFirewallWork::Enforcement enforcementNow(scoped_permits::BootSetting setting, scoped_permits::FirewallStatus status)
+{
+    scoped_permits::PendingFirewallWork::Enforcement now;
+    now.nowMs = ::GetTickCount64();
+    if (setting == scoped_permits::BootSetting::kEnabled && status == scoped_permits::FirewallStatus::kOn) {
+        now.blocks = FirewallFilter::instance().checkBootBlocks();
+    }
+    return now;
 }
 
 // With g_firewallOnMutex held. Whether the client's Always On setting is written (nothing pending).
@@ -499,15 +526,14 @@ bool writePendingBootSetting()
 // it is on, it had been lost.
 bool g_wasBootSettingMissing = false;
 
-// Always On saved as enabled is only worth something with the rules it stands for in force.
-void logBootEnforcement(scoped_permits::FirewallStatus status)
+// What the start found; PendingFirewallWork acts on it.
+void logBootEnforcement(scoped_permits::FirewallStatus status, scoped_permits::RuleSetCheck blocks)
 {
     if (status == scoped_permits::FirewallStatus::kOff) {
-        spdlog::error("Service start: Always On is enabled but its firewall is not in place; traffic is not blocked until "
-                      "the app turns it on");
+        spdlog::error("Service start: Always On is enabled but its firewall is not in place");
         return;
     }
-    switch (FirewallFilter::instance().checkBootBlocks()) {
+    switch (blocks) {
     case scoped_permits::RuleSetCheck::kVerified:
         spdlog::info("Service start: Always On is enabled and its default blocks are in place");
         break;
@@ -529,6 +555,7 @@ void applyFirewallStateAtStart()
     const scoped_permits::FirewallStatus status = FirewallFilter::instance().firewallStatus();
     const scoped_permits::BootSetting setting = scoped_permits::resolveNotRecorded(saved, status);
     g_wasBootSettingMissing = saved == scoped_permits::BootSetting::kNotRecorded;
+    const scoped_permits::PendingFirewallWork::Enforcement now = enforcementNow(setting, status);
     scoped_permits::ClientPresence presence = scoped_permits::ClientPresence::kAbsent;
     if (setting == scoped_permits::BootSetting::kUnreadable) {
         // Not taken for "disabled": that would turn the saved Always On firewall off, DNS block included.
@@ -538,7 +565,10 @@ void applyFirewallStateAtStart()
                       saved == scoped_permits::BootSetting::kNotRecorded ? "is missing although firewall rules are (or may be) in place"
                                                                          : "could not be read or is damaged");
     } else if (setting == scoped_permits::BootSetting::kEnabled && status != scoped_permits::FirewallStatus::kUnknown) {
-        logBootEnforcement(status);
+        logBootEnforcement(status, now.blocks);
+        if (status == scoped_permits::FirewallStatus::kOff) {
+            presence = Utils::clientPresence();  // one that runs restores its own rules first
+        }
     } else if (setting == scoped_permits::BootSetting::kDisabled) {
         // A client already running means this is a restart of the helper inside its session (a
         // service restart, or a crash and a new start), not a boot: what it had in place is kept for
@@ -556,7 +586,7 @@ void applyFirewallStateAtStart()
         // permit included, may still be in force.
         spdlog::error("Service start: the firewall's state could not be read; the saved rules stay, retrying");
     }
-    runFirewallAction(g_pendingFirewallWork.atStart(setting, status, presence));
+    runFirewallAction(g_pendingFirewallWork.atStart(setting, status, presence, now));
     updateSplitSyncHold();
     if (g_pendingFirewallWork.isKeepingForClient()) {
         startClientKeepWatcher();
@@ -684,10 +714,14 @@ void retryPendingFirewallWork()
     // Read only when it can matter, with Always On disabled: a start decision still pending, or a
     // removal or clean-up decided without a client, revalidated before every attempt (a client back,
     // or one that cannot be ruled out, stops it).
-    const scoped_permits::ClientPresence presence = setting == scoped_permits::BootSetting::kDisabled
+    // With Always On enabled: when its firewall is missing (a client that runs restores its own first).
+    const scoped_permits::FirewallStatus status = FirewallFilter::instance().firewallStatus();
+    const bool isPresenceNeeded = setting == scoped_permits::BootSetting::kDisabled ||
+        (setting == scoped_permits::BootSetting::kEnabled && status == scoped_permits::FirewallStatus::kOff);
+    const scoped_permits::ClientPresence presence = isPresenceNeeded
         ? Utils::clientPresence() : scoped_permits::ClientPresence::kUnknown;
     const bool wasKeeping = g_pendingFirewallWork.isKeepingForClient();
-    runFirewallAction(g_pendingFirewallWork.retry(setting, FirewallFilter::instance().firewallStatus(), presence));
+    runFirewallAction(g_pendingFirewallWork.retry(setting, status, presence, enforcementNow(setting, status)));
     publishCompletedOff();
     updateSplitSyncHold();
     if (!wasKeeping && g_pendingFirewallWork.isKeepingForClient()) {
@@ -1370,7 +1404,9 @@ std::string setFirewallOnBoot(const std::string &pars)
     }
     if (!g_isRestoring) {
         // Not in a restore: its own steps decide about the firewall.
-        runFirewallAction(g_pendingFirewallWork.onClientSetting(bEnable, FirewallFilter::instance().firewallStatus()));
+        const scoped_permits::FirewallStatus status = FirewallFilter::instance().firewallStatus();
+        runFirewallAction(g_pendingFirewallWork.onClientSetting(
+            bEnable, status, enforcementNow(bEnable ? scoped_permits::BootSetting::kEnabled : scoped_permits::BootSetting::kDisabled, status)));
     }
     recordApplied(protection_report::kStepAlwaysOn, HelperCommand::setFirewallOnBoot, pars, isWritten);
     return serializeResult(isWritten);

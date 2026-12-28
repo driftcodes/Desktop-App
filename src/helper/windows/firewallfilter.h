@@ -57,6 +57,11 @@ public:
     // so that they are in force from the start of Windows: for rules an earlier instance built, whose
     // filters this one does not know. kUnreadable if they could not be read.
     scoped_permits::RuleSetCheck checkBootBlocks();
+    // Always On without its default blocks, and no request of a client to build from. No firewall: the
+    // smallest one (the default blocks, DHCP, loopback, neighbor discovery, the local network closed).
+    // Rules there without the blocks: these are added, and every permit in place stays. Returns whether
+    // the blocks were read back as installed afterwards.
+    bool restoreBootProtection(bool bHoldLanPermit);
     // The split-tunnel permits (app and IP exclusions) this instance built match the latest settings.
     bool areSplitTunnelPermitsInSync();
     // Checks every filter this instance's last build added (both default blocks, every permit and
@@ -106,6 +111,9 @@ private:
                                       const lan_rules::Request &lanRequest);
     bool addLanRule(HANDLE engineHandle, const lan_rules::Rule &rule, NET_LUID *luid);
     bool addLinkLocalDnsBlock(HANDLE engineHandle, std::vector<UINT64> *filterIds);
+    // What stays permitted whatever the settings: DHCP, loopback, IPv6 link-local and neighbor discovery.
+    bool addEssentialPermits(HANDLE engineHandle, std::vector<UINT64> *filterIds);
+    std::vector<scoped_permits::BootBlockLayer> readBootBlocks(HANDLE engineHandle);
     // Runs body in one WFP transaction; if it does not commit, the recorded split-tunnel filter ids
     // are put back as they were (Windows keeps the old filters). Returns whether it committed.
     // body returns false when a step failed (e.g. a filter could not be deleted): aborted then.

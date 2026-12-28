@@ -307,6 +307,39 @@ inline RuleSetCheck classifyInstalledRules(const InstalledRules &r)
     return r.unreadable > 0 ? RuleSetCheck::kUnreadable : RuleSetCheck::kVerified;
 }
 
+// The default blocks of rules an earlier helper instance built (their filter ids are not known here): one
+// unconditional persistent block in each of the four layers, connecting and accepting, IPv4 and IPv6. The
+// firewall's sublayer can be there without them, and then nothing is blocked.
+struct BootBlockLayer {
+    bool isV6 = false;
+    bool isFound = false;
+    bool isRead = false;  // the layer was listed to its end
+};
+inline RuleSetCheck classifyBootBlocks(const std::vector<BootBlockLayer> &layers)
+{
+    RuleSetCheck result = layers.empty() ? RuleSetCheck::kUnreadable : RuleSetCheck::kVerified;
+    for (const BootBlockLayer &layer : layers) {
+        if (layer.isFound) {
+            continue;
+        }
+        if (layer.isRead) {
+            return RuleSetCheck::kMissing;
+        }
+        result = RuleSetCheck::kUnreadable;
+    }
+    return result;
+}
+// Whether a family's blocks have to be added: only where a layer is known to lack one.
+inline bool isBootBlockMissing(const std::vector<BootBlockLayer> &layers, bool isV6)
+{
+    for (const BootBlockLayer &layer : layers) {
+        if (layer.isV6 == isV6 && layer.isRead && !layer.isFound) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Filter ids the helper records (to remove those filters later, e.g. the split-tunnel permits for an
 // excluded app or IP), changed inside a WFP transaction: if it does not commit, Windows keeps the old
 // filters, so the old ids must be kept too, or a later removal misses the permit still in force.
@@ -877,6 +910,11 @@ inline bool keepProtectionAtStop(bool isWindowsShutdown, ClientPresence presence
 //    periodically and only a client found absent ends the keep from the helper's side. Without a
 //    client the firewall goes, and with it the session's DNS filter and IPv6 block, which no client
 //    owns any more ("session clean-up").
+//  - Always On enabled, but its blocks are not in force (no firewall, or one whose default blocks are
+//    partly gone): put back by the helper itself, without waiting for the app, and tried again until they
+//    are verified ("restore"). What is still in place stays. With no firewall at all and a client that
+//    runs (or may), that client gets a short time to restore its own rules first: they hold the permits
+//    its session and the user's remote access depend on, which the helper does not know.
 // A firewallOn or firewallOff from the client decides afresh.
 class PendingFirewallWork
 {
@@ -886,8 +924,17 @@ public:
         kTurnOff,         // remove the main firewall, then report it with onTurnedOff()
         kAdoptBaseline,   // the firewall kept from before: keep (or build) its DNS baseline
         kRemoveBaseline,  // the main firewall is off: the DNS baseline goes too (then any session clean-up due)
-        kRetryBaselineRemoval  // a baseline removal that failed, again (nothing else); onBaselineRemoved()
+        kRetryBaselineRemoval, // a baseline removal that failed, again (nothing else); onBaselineRemoved()
+        kRestoreProtection     // Always On without its blocks: put them back (with the DNS baseline), then
+                               // report it with onProtectionRestored()
     };
+    // What the enforcement of Always On goes by: the default blocks as installed now (they matter only
+    // with the firewall on), and the time, for the client's turn.
+    struct Enforcement {
+        RuleSetCheck blocks = RuleSetCheck::kVerified;
+        uint64_t nowMs = 0;
+    };
+    static constexpr uint64_t kClientTurnMs = 15000;
 
     // Service start (and its retries): the Always On setting and the firewall's state, each of which
     // may be unreadable; then nothing is touched (the saved firewall and DNS baseline stay). Without
@@ -897,6 +944,10 @@ public:
         return atStart(setting, status, ClientPresence::kAbsent);
     }
     Action atStart(BootSetting setting, FirewallStatus status, ClientPresence presence)
+    {
+        return atStart(setting, status, presence, Enforcement());
+    }
+    Action atStart(BootSetting setting, FirewallStatus status, ClientPresence presence, Enforcement now)
     {
         setting = resolveNotRecorded(setting, status);
         if (setting == BootSetting::kUnreadable) {
@@ -916,14 +967,19 @@ public:
             isKeepingForClient_ = true;
             return decide(status);
         }
-        return decide(status);
+        return enforce(status, presence, now);
     }
     // The client saved its Always On setting (outside a restore) while the start decision was still
     // pending, because the saved one could not be read or trusted: the client's choice settles it now.
     // On: the rules in place stay. Off: what the start would have done with it, if no client was seen
     // at the start (a boot: no session can own the rules); otherwise the rules stay, and that client
     // removes them itself if it wants to. It is never "kept for" (it would be refused until a restore).
+    // On without the blocks: they are put back (that client's firewallOn, usually next, comes first).
     Action onClientSetting(bool isEnabled, FirewallStatus status)
+    {
+        return onClientSetting(isEnabled, status, Enforcement());
+    }
+    Action onClientSetting(bool isEnabled, FirewallStatus status, Enforcement now)
     {
         if (!isDecisionPending_ || isKeepingForClient_ || status == FirewallStatus::kUnknown) {
             return Action::kNone;
@@ -931,7 +987,7 @@ public:
         if (!isEnabled && !isClientSeen_) {
             return requestTurnOff();
         }
-        return decide(status);
+        return isEnabled ? enforce(status, ClientPresence::kPresent, now) : decide(status);
     }
     // The client's firewallOff. A client is here: a clean-up decided earlier without one is
     // superseded (the client owns the session's DNS filter and IPv6 block, through its own commands).
@@ -955,6 +1011,10 @@ public:
     // pending (no removal is reported done, isPending()) and retry() removes it again.
     void onBaselineRemoved(bool isRemoved) { isBaselineRemovalPending_ = !isRemoved; }
     bool isBaselineRemovalPending() const { return isBaselineRemovalPending_; }
+    // The result of a kRestoreProtection: whether the default blocks were read back as installed. Until
+    // then it is tried again.
+    void onProtectionRestored(bool isVerified) { isRestorePending_ = !isVerified; }
+    bool isRestorePending() const { return isRestorePending_; }
     // The client's firewallOn: it rebuilds everything (the baseline included).
     // A clean-up decided without a client is superseded: the new client owns what is installed.
     void onFirewallOn()
@@ -965,6 +1025,7 @@ public:
         isAbsenceTurnOff_ = false;
         isKeepingForClient_ = false;
         isSessionCleanupDue_ = false;
+        endRestore();
     }
     // The client restored its state (restoreClientState): the keep ends; what the client asked for
     // is in place now, and no clean-up decided without it applies any more.
@@ -988,6 +1049,10 @@ public:
         return retry(setting, status, ClientPresence::kAbsent);
     }
     Action retry(BootSetting setting, FirewallStatus status, ClientPresence presence)
+    {
+        return retry(setting, status, presence, Enforcement());
+    }
+    Action retry(BootSetting setting, FirewallStatus status, ClientPresence presence, Enforcement now)
     {
         if (isTurnOffPending_) {
             if (isAbsenceTurnOff_) {
@@ -1014,7 +1079,20 @@ public:
             if (isKeepingForClient_ && setting == BootSetting::kDisabled) {
                 return decide(status);
             }
-            return atStart(setting, status, presence);
+            return atStart(setting, status, presence, now);
+        }
+        if (isRestorePending_) {
+            setting = resolveNotRecorded(setting, status);
+            if (setting == BootSetting::kEnabled) {
+                return enforce(status, presence, now);
+            }
+            if (setting != BootSetting::kDisabled) {
+                return Action::kNone;  // not known now: checked again
+            }
+            // Turned off since. Without a client: as at a start. Otherwise that client decides about the
+            // rules in place; without any, the DNS baseline goes.
+            endRestore();
+            return presence == ClientPresence::kAbsent ? atStart(setting, status, presence, now) : decide(status);
         }
         if (isSessionCleanupDue_) {
             // The firewall is off; its baseline removal and the session clean-up after it, again,
@@ -1066,7 +1144,7 @@ public:
     }
     bool isPending() const
     {
-        return isTurnOffPending_ || isDecisionPending_ || isSessionCleanupDue_ || isBaselineRemovalPending_;
+        return isTurnOffPending_ || isDecisionPending_ || isSessionCleanupDue_ || isBaselineRemovalPending_ || isRestorePending_;
     }
 
 private:
@@ -1079,7 +1157,48 @@ private:
         isTurnOffPending_ = true;
         isAbsenceTurnOff_ = fromAbsence;
         isKeepingForClient_ = false;
+        endRestore();
         return Action::kTurnOff;
+    }
+
+    void endRestore()
+    {
+        isRestorePending_ = false;
+        isBaselineKept_ = false;
+        clientTurnStartMs_.reset();
+    }
+
+    // Always On is enabled: the setting is worth something only with its blocks in force, so they, not the
+    // sublayer's existence, decide.
+    Action enforce(FirewallStatus status, ClientPresence presence, Enforcement now)
+    {
+        isDecisionPending_ = status == FirewallStatus::kUnknown;
+        if (status == FirewallStatus::kUnknown) {
+            return Action::kNone;
+        }
+        isBaselineRemovalPending_ = false;  // the DNS baseline is wanted
+        isRestorePending_ = true;
+        if (status == FirewallStatus::kOff) {
+            if (presence != ClientPresence::kAbsent) {
+                if (!clientTurnStartMs_) {
+                    clientTurnStartMs_ = now.nowMs;
+                }
+                if (now.nowMs - *clientTurnStartMs_ < kClientTurnMs) {
+                    return Action::kNone;
+                }
+            }
+            return Action::kRestoreProtection;
+        }
+        if (now.blocks == RuleSetCheck::kMissing) {
+            return Action::kRestoreProtection;  // only adds to what is there
+        }
+        // In force, or not known (then checked again): its DNS baseline is kept or built, once.
+        const bool isKeptAlready = isBaselineKept_;
+        isBaselineKept_ = true;
+        if (now.blocks == RuleSetCheck::kVerified) {
+            endRestore();
+        }
+        return isKeptAlready ? Action::kNone : Action::kAdoptBaseline;
     }
 
     Action decide(FirewallStatus status)
@@ -1103,6 +1222,9 @@ private:
     bool isKeepingForClient_ = false;
     bool isSessionCleanupDue_ = false;
     bool isBaselineRemovalPending_ = false;
+    bool isRestorePending_ = false;    // Always On is enabled and its blocks are not known to be in force
+    bool isBaselineKept_ = false;      // meanwhile: kAdoptBaseline was given
+    std::optional<uint64_t> clientTurnStartMs_;
 };
 
 // Review round 5, 2: the client's firewallOff whose removal (the main firewall, then the DNS baseline)

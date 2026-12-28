@@ -258,21 +258,28 @@ scoped_permits::RuleSetCheck FirewallFilter::checkBootBlocks()
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
-    const GUID layers[] = {FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                           FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
-    scoped_permits::RuleSetCheck result = scoped_permits::RuleSetCheck::kVerified;
-    for (const GUID &layer : layers) {
+    const scoped_permits::RuleSetCheck result = scoped_permits::classifyBootBlocks(readBootBlocks(hEngine));
+    fwpmWrapper_.unlock();
+    return result;
+}
+
+std::vector<scoped_permits::BootBlockLayer> FirewallFilter::readBootBlocks(HANDLE engineHandle)
+{
+    const std::pair<GUID, bool> layers[] = {{FWPM_LAYER_ALE_AUTH_CONNECT_V4, false}, {FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, false},
+                                            {FWPM_LAYER_ALE_AUTH_CONNECT_V6, true}, {FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, true}};
+    std::vector<scoped_permits::BootBlockLayer> result;
+    for (const auto &[layer, isV6] : layers) {
         FWPM_FILTER_ENUM_TEMPLATE0 enumTemplate;
         ZeroMemory(&enumTemplate, sizeof(enumTemplate));
         enumTemplate.layerKey = layer;
         enumTemplate.actionMask = 0xFFFFFFFF;
         HANDLE enumHandle = NULL;
-        bool isRead = FwpmFilterCreateEnumHandle0(hEngine, &enumTemplate, &enumHandle) == ERROR_SUCCESS;
+        bool isRead = FwpmFilterCreateEnumHandle0(engineHandle, &enumTemplate, &enumHandle) == ERROR_SUCCESS;
         bool isFound = false;
         while (isRead) {
             FWPM_FILTER0 **filters = nullptr;
             UINT32 count = 0;
-            isRead = FwpmFilterEnum0(hEngine, enumHandle, 256, &filters, &count) == ERROR_SUCCESS;
+            isRead = FwpmFilterEnum0(engineHandle, enumHandle, 256, &filters, &count) == ERROR_SUCCESS;
             for (UINT32 i = 0; isRead && i < count; ++i) {
                 const FWPM_FILTER0 &f = *filters[i];
                 isFound = isFound || (f.subLayerKey == subLayerGUID_ && f.action.type == FWP_ACTION_BLOCK &&
@@ -284,16 +291,43 @@ scoped_permits::RuleSetCheck FirewallFilter::checkBootBlocks()
             }
         }
         if (enumHandle) {
-            FwpmFilterDestroyEnumHandle0(hEngine, enumHandle);
+            FwpmFilterDestroyEnumHandle0(engineHandle, enumHandle);
         }
-        if (!isFound && isRead) {
-            result = scoped_permits::RuleSetCheck::kMissing;
-        } else if (!isFound && result == scoped_permits::RuleSetCheck::kVerified) {
-            result = scoped_permits::RuleSetCheck::kUnreadable;
+        result.push_back({isV6, isFound, isRead});
+    }
+    return result;
+}
+
+bool FirewallFilter::restoreBootProtection(bool bHoldLanPermit)
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
+    const scoped_permits::FirewallStatus status = firewallStatusImpl(hEngine);
+    if (status == scoped_permits::FirewallStatus::kOff) {
+        fwpmWrapper_.unlock();  // on() takes it (not recursive)
+        if (!on(L"", {}, {}, false, false, std::wstring(), 0, bHoldLanPermit)) {
+            spdlog::error("FirewallFilter::restoreBootProtection(), the smallest firewall was not applied completely");
+        }
+        return checkBootBlocks() == scoped_permits::RuleSetCheck::kVerified;
+    }
+    if (status == scoped_permits::FirewallStatus::kOn) {
+        const std::vector<scoped_permits::BootBlockLayer> layers = readBootBlocks(hEngine);
+        const bool isV4Missing = scoped_permits::isBootBlockMissing(layers, false);
+        const bool isV6Missing = scoped_permits::isBootBlockMissing(layers, true);
+        if (isV4Missing || isV6Missing) {
+            // Added beside what is there, all or nothing. The permits this computer cannot do without
+            // come with the block (there may be none left); a second equal one changes nothing.
+            const bool isDone = runTransaction([&]() {
+                std::vector<UINT64> *ids = isRuleSetKnown_ ? &filterIdsDefaultBlocks_ : nullptr;
+                return addEssentialPermits(hEngine, isRuleSetKnown_ ? &filterIdsRequired_ : nullptr) &&
+                       (!isV4Missing || Utils::addFilterV4(hEngine, ids, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW)) &&
+                       (!isV6Missing || Utils::addFilterV6(hEngine, ids, FWP_ACTION_BLOCK, 0, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW));
+            });
+            spdlog::info("FirewallFilter::restoreBootProtection(), missing default blocks (v4 {}, v6 {}) added: {}", isV4Missing, isV6Missing, isDone);
         }
     }
     fwpmWrapper_.unlock();
-    return result;
+    return checkBootBlocks() == scoped_permits::RuleSetCheck::kVerified;
 }
 
 bool FirewallFilter::currentStatusImpl(HANDLE engineHandle)
@@ -567,65 +601,7 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
         }
     }
 
-    // add permit filter for DHCP.
-    // Weight must be higher than the LAN block below (weight 4): DHCP lease renewal is unicast to
-    // the DHCP server, which usually lives in a private range. With a lower weight the veto LAN
-    // block would override this permit when "Allow LAN" is off, breaking renewal and dropping Wi-Fi.
-    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 68);
-    if (!ret) {
-        spdlog::error("Could not add DHCP allow filter (68)");
-        isComplete = false;
-    }
-    // add permit filter for DHCP
-    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 67);
-    if (!ret) {
-        spdlog::error("Could not add DHCP allow filter (67)");
-        isComplete = false;
-    }
-
-    // DHCPv6: the DHCP client's own exchange with the link's servers only (lan_rules.h). Above the
-    // local-network block, which covers the multicast address it is sent to.
-    ret = Utils::addPermitFilterDhcpV6(engineHandle, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, &filterIdsRequired_);
-    if (!ret) {
-        spdlog::error("Could not add DHCPv6 allow filter");
-        isComplete = false;
-    }
-
-    // Always allow localhost
-    const std::vector<types::IpAddressRange> localhostV4 = { types::IpAddressRange("127.0.0.0/8") };
-    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV4);
-    if (!ret) {
-        spdlog::error("Could not add localhost v4 allow filter");
-        isComplete = false;
-    }
-    const std::vector<types::IpAddressRange> localhostV6 = { types::IpAddressRange("::1/128") };
-    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV6);
-    if (!ret) {
-        spdlog::error("Could not add localhost v6 allow filter.");
-        isComplete = false;
-    }
-
-    // Always allow IPv6 link-local (required for neighbor discovery, Apple Continuity, etc.)
-    const std::vector<types::IpAddressRange> linkLocalV6 = { types::IpAddressRange("fe80::/10") };
-    ret = Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &linkLocalV6);
-    if (!ret) {
-        spdlog::error("Could not add IPv6 link-local allow filter.");
-        isComplete = false;
-    }
-
-    // ICMPv6 NDP/MLD (types 130-137, 143): always permit, independent of the Allow LAN setting, so
-    // neighbor/router discovery and multicast-listener messages keep working even when LAN traffic
-    // is blocked. NS/RS and MLD reports use ff02:: multicast destinations that would otherwise be
-    // caught by the gated ff00::/8 rule (block when LAN off) or the weight-0 block-all. Weight 8,
-    // like the other always-on essentials. Mirrors the Linux/macOS rulesets.
-    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 130, 137, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, true, &filterIdsRequired_);
-    if (!ret) {
-        spdlog::error("Could not add ICMPv6 NDP/MLD (130-137) allow filter.");
-        isComplete = false;
-    }
-    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 143, 143, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, true, &filterIdsRequired_);
-    if (!ret) {
-        spdlog::error("Could not add ICMPv6 MLDv2 (143) allow filter.");
+    if (!addEssentialPermits(engineHandle, &filterIdsRequired_)) {
         isComplete = false;
     }
 
@@ -642,6 +618,73 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
             spdlog::error("Could not add a local network allow/block filter.");
             isComplete = false;
         }
+    }
+    return isComplete;
+}
+
+bool FirewallFilter::addEssentialPermits(HANDLE engineHandle, std::vector<UINT64> *filterIds)
+{
+    bool isComplete = true;
+    // add permit filter for DHCP.
+    // Weight must be higher than the LAN block below (weight 4): DHCP lease renewal is unicast to
+    // the DHCP server, which usually lives in a private range. With a lower weight the veto LAN
+    // block would override this permit when "Allow LAN" is off, breaking renewal and dropping Wi-Fi.
+    bool ret = Utils::addFilterV4(engineHandle, filterIds, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 68);
+    if (!ret) {
+        spdlog::error("Could not add DHCP allow filter (68)");
+        isComplete = false;
+    }
+    // add permit filter for DHCP
+    ret = Utils::addFilterV4(engineHandle, filterIds, FWP_ACTION_PERMIT, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, nullptr, 67);
+    if (!ret) {
+        spdlog::error("Could not add DHCP allow filter (67)");
+        isComplete = false;
+    }
+
+    // DHCPv6: the DHCP client's own exchange with the link's servers only (lan_rules.h). Above the
+    // local-network block, which covers the multicast address it is sent to.
+    ret = Utils::addPermitFilterDhcpV6(engineHandle, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, filterIds);
+    if (!ret) {
+        spdlog::error("Could not add DHCPv6 allow filter");
+        isComplete = false;
+    }
+
+    // Always allow localhost
+    const std::vector<types::IpAddressRange> localhostV4 = { types::IpAddressRange("127.0.0.0/8") };
+    ret = Utils::addFilterV4(engineHandle, filterIds, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV4);
+    if (!ret) {
+        spdlog::error("Could not add localhost v4 allow filter");
+        isComplete = false;
+    }
+    const std::vector<types::IpAddressRange> localhostV6 = { types::IpAddressRange("::1/128") };
+    ret = Utils::addFilterV6(engineHandle, filterIds, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &localhostV6);
+    if (!ret) {
+        spdlog::error("Could not add localhost v6 allow filter.");
+        isComplete = false;
+    }
+
+    // Always allow IPv6 link-local (required for neighbor discovery, Apple Continuity, etc.)
+    const std::vector<types::IpAddressRange> linkLocalV6 = { types::IpAddressRange("fe80::/10") };
+    ret = Utils::addFilterV6(engineHandle, filterIds, FWP_ACTION_PERMIT, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &linkLocalV6);
+    if (!ret) {
+        spdlog::error("Could not add IPv6 link-local allow filter.");
+        isComplete = false;
+    }
+
+    // ICMPv6 NDP/MLD (types 130-137, 143): always permit, independent of the Allow LAN setting, so
+    // neighbor/router discovery and multicast-listener messages keep working even when LAN traffic
+    // is blocked. NS/RS and MLD reports use ff02:: multicast destinations that would otherwise be
+    // caught by the gated ff00::/8 rule (block when LAN off) or the weight-0 block-all. Weight 8,
+    // like the other always-on essentials. Mirrors the Linux/macOS rulesets.
+    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 130, 137, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, true, filterIds);
+    if (!ret) {
+        spdlog::error("Could not add ICMPv6 NDP/MLD (130-137) allow filter.");
+        isComplete = false;
+    }
+    ret = Utils::addPermitFilterV6IcmpTypeRange(engineHandle, 143, 143, 8, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, true, filterIds);
+    if (!ret) {
+        spdlog::error("Could not add ICMPv6 MLDv2 (143) allow filter.");
+        isComplete = false;
     }
     return isComplete;
 }
