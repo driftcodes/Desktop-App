@@ -17,6 +17,7 @@
 #include "../../../utils/utils.h"
 #include "../../../utils/wide_string.h"
 #include "../../../../../../helper/windows/service_registry.h"
+#include "../../../../../../helper/windows/start_rules_update.h"
 #include "executable_signature/executable_signature.h"
 #include "global_consts.h"
 #include "servicecontrolmanager.h"
@@ -353,6 +354,11 @@ bool UninstallPrev::uninstallOldVersion(const wstring &uninstallString, DWORD &l
 
     DWORD error = 0;
 
+    // This version's service takes over the rules for the first seconds of Windows. Not said, they would
+    // be removed and be missing until it runs.
+    if (!::SetEnvironmentVariable(start_rules_update::kInstallerKnowsThem, L"1")) {
+        spdlog::warn("UninstallPrev::uninstallOldVersion: SetEnvironmentVariable failed ({})", ::GetLastError());
+    }
     const auto res = Utils::instExec(sUnInstallString, L"/VERYSILENT", INFINITE, SW_HIDE, L"", &error);
     if (!res.has_value() || res.value() == MAXDWORD) {
         lastError = error;

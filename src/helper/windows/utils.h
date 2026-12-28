@@ -84,6 +84,8 @@ namespace Utils
     void debugOut(const char* format, ...);
     // Whether every rule was removed (the -firewall_off command's exit code).
     bool disableFirewall();
+    // Only the rules for the first seconds of Windows (start_filters.h); the firewall stays as it is.
+    bool removeStartRules();
 
     // Whether the Windscribe client that owns the rules is running: the client process recorded by
     // recordClientOwner() (by id and creation time, kept in a volatile registry value across helper

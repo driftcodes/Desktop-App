@@ -1,7 +1,6 @@
 #include "start_filters.h"
 
-#include <Fwpmu.h>
-
+#include <algorithm>
 #include <functional>
 
 #include <spdlog/spdlog.h>
@@ -78,11 +77,6 @@ bool forEachFilter(HANDLE engineHandle, const GUID &layer, const std::function<v
     return ret == ERROR_SUCCESS;
 }
 
-bool isCallout(const GUID &key)
-{
-    return key == FWPM_CALLOUT_WFP_TRANSPORT_LAYER_V4_SILENT_DROP || key == FWPM_CALLOUT_WFP_TRANSPORT_LAYER_V6_SILENT_DROP;
-}
-
 FWPM_FILTER_CONDITION0 condition(const GUID &field, FWP_DATA_TYPE type)
 {
     FWPM_FILTER_CONDITION0 result = {};
@@ -92,7 +86,9 @@ FWPM_FILTER_CONDITION0 condition(const GUID &field, FWP_DATA_TYPE type)
     return result;
 }
 
-bool addRule(HANDLE engineHandle, const start_rules::Rule &rule, const AppsIds &serviceHost, std::vector<UINT64> *filterIds)
+// Calls visit for each filter a rule stands for; false if it cannot be expressed. What the filter points to
+// is valid during the call only.
+bool buildFilters(const start_rules::Rule &rule, const AppsIds &serviceHost, const std::function<void(FWPM_FILTER0 &)> &visit)
 {
     std::vector<FWPM_FILTER_CONDITION0> conditions;
     // What the conditions point to; none of it moves until the filters are added.
@@ -188,25 +184,34 @@ bool addRule(HANDLE engineHandle, const start_rules::Rule &rule, const AppsIds &
             filter.weight.uint8 = rule.weight;
             filter.filterCondition = conditions.data();
             filter.numFilterConditions = static_cast<UINT32>(conditions.size());
-            UINT64 id = 0;
-            const DWORD ret = FwpmFilterAdd0(engineHandle, &filter, nullptr, &id);
-            if (ret != ERROR_SUCCESS) {
-                spdlog::error("start_filters: a filter could not be added: {}", ret);
-                isDone = false;
-            } else if (filterIds != nullptr) {
-                filterIds->push_back(id);
-            }
+            visit(filter);
         }
     }
-    return isDone;
+    return true;
 }
 
-} // namespace
-
-bool add(HANDLE engineHandle, std::vector<UINT64> *filterIds)
+// Every filter that belongs there; false if one cannot be expressed (then no set is known).
+bool buildAll(const std::function<void(FWPM_FILTER0 &)> &visit)
 {
-    if (!remove(engineHandle)) {
+    AppsIds serviceHost;
+    serviceHost.setFromList({Utils::getSystemDir() + L"\\svchost.exe"});
+    bool isComplete = true;
+    for (const start_rules::Rule &rule : start_rules::rules()) {
+        isComplete = buildFilters(rule, serviceHost, visit) && isComplete;
+    }
+    return isComplete;
+}
+
+// The sublayer, made if it is not there.
+bool ensureSubLayer(HANDLE engineHandle, bool &isNew)
+{
+    isNew = false;
+    bool isGone = false;
+    if (!Utils::isSublayerGone(engineHandle, kSubLayer, isGone)) {
         return false;
+    }
+    if (!isGone) {
+        return true;
     }
     FWPM_SUBLAYER0 subLayer = {};
     subLayer.subLayerKey = kSubLayer;
@@ -219,55 +224,173 @@ bool add(HANDLE engineHandle, std::vector<UINT64> *filterIds)
         spdlog::error("start_filters: FwpmSubLayerAdd0 failed: {}", ret);
         return false;
     }
-    AppsIds serviceHost;
-    serviceHost.setFromList({Utils::getSystemDir() + L"\\svchost.exe"});
-    bool isComplete = true;
-    for (const start_rules::Rule &rule : start_rules::rules()) {
-        isComplete = addRule(engineHandle, rule, serviceHost, filterIds) && isComplete;
+    isNew = true;
+    return true;
+}
+
+bool listFilters(HANDLE engineHandle, std::vector<UINT64> &ids)
+{
+    bool areListed = true;
+    for (const LayerInfo &layer : layers()) {
+        areListed = forEachFilter(engineHandle, layer.key, [&ids](const FWPM_FILTER0 &f) { ids.push_back(f.filterId); }) && areListed;
     }
-    return isComplete;
+    return areListed;
+}
+
+scoped_permits::DeleteResult classifyDelete(DWORD ret, DWORD notFound)
+{
+    if (ret == ERROR_SUCCESS) {
+        return scoped_permits::DeleteResult::kDeleted;
+    }
+    if (ret == notFound) {
+        return scoped_permits::DeleteResult::kNotFound;
+    }
+    spdlog::error("start_filters: a filter or the sublayer could not be deleted: {}", ret);
+    return scoped_permits::DeleteResult::kFailed;
+}
+
+std::string hex(const void *data, size_t size)
+{
+    std::string text;
+    for (size_t i = 0; i < size; ++i) {
+        text += fmt::format("{:02x}", static_cast<const unsigned char *>(data)[i]);
+    }
+    return text;
+}
+
+std::string describe(const FWP_VALUE0 &value)
+{
+    switch (value.type) {
+    case FWP_UINT8:
+        return fmt::format("u8 {}", value.uint8);
+    case FWP_UINT16:
+        return fmt::format("u16 {}", value.uint16);
+    case FWP_UINT32:
+        return fmt::format("u32 {}", value.uint32);
+    default:
+        return fmt::format("type {}", static_cast<int>(value.type));  // not one of ours
+    }
+}
+
+std::string describe(const FWP_CONDITION_VALUE0 &value)
+{
+    switch (value.type) {
+    case FWP_BYTE_BLOB_TYPE:
+        return "blob " + hex(value.byteBlob->data, value.byteBlob->size);
+    case FWP_RANGE_TYPE:
+        return describe(value.rangeValue->valueLow) + " to " + describe(value.rangeValue->valueHigh);
+    case FWP_V4_ADDR_MASK:
+        return fmt::format("{:08x}/{:08x}", value.v4AddrMask->addr, value.v4AddrMask->mask);
+    case FWP_V6_ADDR_MASK:
+        return hex(value.v6AddrMask->addr, sizeof(value.v6AddrMask->addr)) + fmt::format("/{}", value.v6AddrMask->prefixLength);
+    case FWP_UINT8:
+        return fmt::format("u8 {}", value.uint8);
+    case FWP_UINT16:
+        return fmt::format("u16 {}", value.uint16);
+    case FWP_UINT32:
+        return fmt::format("u32 {}", value.uint32);
+    default:
+        return fmt::format("type {}", static_cast<int>(value.type));
+    }
+}
+
+} // namespace
+
+std::string describe(const FWPM_FILTER0 &filter)
+{
+    // Without the flag Windows sets itself (an index for its own use).
+    std::string text = fmt::format("layer {} flags {:x} action {:x} weight {}", hex(&filter.layerKey, sizeof(GUID)),
+                                   filter.flags & ~UINT32(FWPM_FILTER_FLAG_INDEXED), filter.action.type, describe(filter.weight));
+    if ((filter.action.type & FWP_ACTION_FLAG_CALLOUT) != 0) {
+        text += " callout " + hex(&filter.action.calloutKey, sizeof(GUID));
+    }
+    std::vector<std::string> conditions;
+    for (UINT32 i = 0; i < filter.numFilterConditions; ++i) {
+        const FWPM_FILTER_CONDITION0 &c = filter.filterCondition[i];
+        conditions.push_back(fmt::format(" if {} match {} {}", hex(&c.fieldKey, sizeof(GUID)), static_cast<int>(c.matchType),
+                                         describe(c.conditionValue)));
+    }
+    std::sort(conditions.begin(), conditions.end());
+    for (const std::string &c : conditions) {
+        text += c;
+    }
+    return text;
+}
+
+bool ensure(HANDLE engineHandle)
+{
+    const auto isWhole = [engineHandle]() {
+        return scoped_permits::classifyBootBlocks(readBlocks(engineHandle)) == scoped_permits::RuleSetCheck::kVerified;
+    };
+    if (isWhole()) {
+        return true;
+    }
+    std::vector<UINT64> oldIds;
+    bool isNew = false;
+    if (!listFilters(engineHandle, oldIds) || !ensureSubLayer(engineHandle, isNew)) {
+        spdlog::error("start_filters: the filters could not be replaced; those in place stay");
+        return false;
+    }
+    const auto addNew = [engineHandle](std::vector<UINT64> &newIds) {
+        bool areAdded = true;
+        const bool isBuilt = buildAll([&](FWPM_FILTER0 &filter) {
+            UINT64 id = 0;
+            const DWORD ret = areAdded ? FwpmFilterAdd0(engineHandle, &filter, nullptr, &id) : ERROR_CANCELLED;
+            if (ret == ERROR_SUCCESS) {
+                newIds.push_back(id);
+            } else if (areAdded) {
+                spdlog::error("start_filters: a filter could not be added: {}", ret);
+                areAdded = false;
+            }
+        });
+        return isBuilt && areAdded;
+    };
+    const bool isReplaced = scoped_permits::replaceFilters(oldIds, addNew, [engineHandle](UINT64 id) {
+        return classifyDelete(FwpmFilterDeleteById0(engineHandle, id), FWP_E_FILTER_NOT_FOUND);
+    });
+    if (!isReplaced) {
+        spdlog::error("start_filters: the filters could not be replaced as a whole; {} in place before stay", oldIds.size());
+        if (isNew) {
+            classifyDelete(FwpmSubLayerDeleteByKey0(engineHandle, &kSubLayer), FWP_E_SUBLAYER_NOT_FOUND);
+        }
+        return false;
+    }
+    if (!isWhole()) {
+        spdlog::error("start_filters: the filters just added do not read back as written");
+        return false;
+    }
+    return true;
 }
 
 bool remove(HANDLE engineHandle)
 {
-    bool areListed = true;
     std::vector<UINT64> ids;
-    for (const LayerInfo &layer : layers()) {
-        areListed = forEachFilter(engineHandle, layer.key, [&ids](const FWPM_FILTER0 &f) { ids.push_back(f.filterId); }) && areListed;
-    }
-    const auto classify = [](DWORD ret, DWORD notFound) {
-        if (ret == ERROR_SUCCESS) {
-            return scoped_permits::DeleteResult::kDeleted;
-        }
-        if (ret == notFound) {
-            return scoped_permits::DeleteResult::kNotFound;
-        }
-        spdlog::error("start_filters: a filter or the sublayer could not be deleted: {}", ret);
-        return scoped_permits::DeleteResult::kFailed;
-    };
+    const bool areListed = listFilters(engineHandle, ids);
     return scoped_permits::removeSublayerAndFilters(
         areListed, ids,
-        [&](UINT64 id) { return classify(FwpmFilterDeleteById0(engineHandle, id), FWP_E_FILTER_NOT_FOUND); },
-        [&]() { return classify(FwpmSubLayerDeleteByKey0(engineHandle, &kSubLayer), FWP_E_SUBLAYER_NOT_FOUND); });
+        [&](UINT64 id) { return classifyDelete(FwpmFilterDeleteById0(engineHandle, id), FWP_E_FILTER_NOT_FOUND); },
+        [&]() { return classifyDelete(FwpmSubLayerDeleteByKey0(engineHandle, &kSubLayer), FWP_E_SUBLAYER_NOT_FOUND); });
 }
 
 std::vector<scoped_permits::BootBlockLayer> readBlocks(HANDLE engineHandle)
 {
+    std::vector<std::pair<GUID, std::string>> expected;
+    const bool isExpectedKnown = buildAll([&](FWPM_FILTER0 &filter) { expected.emplace_back(filter.layerKey, describe(filter)); });
     std::vector<scoped_permits::BootBlockLayer> result;
     for (const LayerInfo &layer : layers()) {
-        const bool isUnanswered = layer.layer == start_rules::Layer::kUnanswered;
-        bool hasBootTime = false;
-        bool hasPersistent = false;
-        const bool isRead = forEachFilter(engineHandle, layer.key, [&](const FWPM_FILTER0 &f) {
-            const bool isBlock = isUnanswered ? f.action.type == FWP_ACTION_CALLOUT_TERMINATING && isCallout(f.action.calloutKey)
-                                              : f.action.type == FWP_ACTION_BLOCK && f.numFilterConditions == 0;
-            hasBootTime = hasBootTime || (isBlock && (f.flags & FWPM_FILTER_FLAG_BOOTTIME) != 0);
-            hasPersistent = hasPersistent || (isBlock && (f.flags & FWPM_FILTER_FLAG_PERSISTENT) != 0);
-        });
+        std::vector<std::string> expectedHere;
+        for (const auto &[key, text] : expected) {
+            if (key == layer.key) {
+                expectedHere.push_back(text);
+            }
+        }
+        std::vector<std::string> installed;
+        const bool isListed = forEachFilter(engineHandle, layer.key, [&](const FWPM_FILTER0 &f) { installed.push_back(describe(f)); });
         scoped_permits::BootBlockLayer block;
         block.isV6 = layer.isV6;
-        block.isFound = hasBootTime && (hasPersistent || !isUnanswered);
-        block.isRead = isRead;
+        // No filter at all is missing whatever was expected.
+        block.isRead = isListed && (isExpectedKnown || installed.empty());
+        block.isFound = isListed && isExpectedKnown && scoped_permits::isSameFilterSet(expectedHere, installed);
         block.isStartRule = true;
         result.push_back(block);
     }

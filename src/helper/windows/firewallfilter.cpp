@@ -48,10 +48,10 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
     // offImpl/addFilters replace the recorded split-tunnel filter ids; kept as they were unless this
     // commits (Windows keeps the old filters then).
     scoped_permits::FilterIdsSnapshot<std::vector<UINT64>> ids(
-        {&filterIdsApps_, &filterIdsSplitRoutingIps_, &filterIdsDefaultBlocks_, &filterIdsRequired_, &filterIdsStart_});
+        {&filterIdsApps_, &filterIdsSplitRoutingIps_, &filterIdsDefaultBlocks_, &filterIdsRequired_});
     const bool wasRuleSetKnown = isRuleSetKnown_;
 
-    if (currentStatusImpl(hEngine) == true && !offImpl(hEngine)) {
+    if (currentStatusImpl(hEngine) == true && !removeMainRules(hEngine)) {
         // Some of the old rules would stay in force beside the new ones: commit nothing.
         spdlog::error("FirewallFilter::on(), the rules in place could not all be removed; aborted, they stay");
         fwpmWrapper_.abortTransaction();
@@ -62,7 +62,6 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
     }
     filterIdsDefaultBlocks_.clear();
     filterIdsRequired_.clear();
-    filterIdsStart_.clear();
 
     FWPM_SUBLAYER0 subLayer = {0};
     subLayer.subLayerKey = subLayerGUID_;
@@ -78,10 +77,11 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
     if (dwRet == ERROR_SUCCESS) {
         areOtherRulesComplete = addFilters(hEngine, connectingIp, ips, windscribeOnlyIps, bAllowLocalTraffic, bIsCustomConfig, endpoints,
                                            bHoldLanPermit, areDefaultBlocksAdded, &isSplitTunnelComplete);
-        // The same blocks for the first seconds of Windows. Without them the firewall is still worth having
-        // now, so they do not stop it, but the request is reported incomplete and sent again.
-        if (!start_filters::add(hEngine, &filterIdsStart_)) {
-            spdlog::error("FirewallFilter::on(), the rules for the start of Windows could not all be added");
+        // The blocks for the first seconds of Windows: not removed with the rules above, only put right if
+        // they are not whole. If that fails, those that were there stay, and the firewall is still worth
+        // having now, so it goes on; the request is reported incomplete and sent again.
+        if (!start_filters::ensure(hEngine)) {
+            spdlog::error("FirewallFilter::on(), the rules for the start of Windows are not complete");
             areOtherRulesComplete = false;
         }
     } else {
@@ -216,7 +216,7 @@ bool FirewallFilter::off()
 bool FirewallFilter::runTransaction(const std::function<bool()> &body)
 {
     scoped_permits::FilterIdsSnapshot<std::vector<UINT64>> ids(
-        {&filterIdsApps_, &filterIdsSplitRoutingIps_, &filterIdsDefaultBlocks_, &filterIdsRequired_, &filterIdsStart_});
+        {&filterIdsApps_, &filterIdsSplitRoutingIps_, &filterIdsDefaultBlocks_, &filterIdsRequired_});
     const bool wasRuleSetKnown = isRuleSetKnown_;
     if (!fwpmWrapper_.beginTransaction()) {
         spdlog::error("FirewallFilter: could not begin a transaction; nothing changed");
@@ -344,10 +344,9 @@ bool FirewallFilter::restoreBootProtection(bool bHoldLanPermit)
         // On its own: a failure here must not take the blocks above back.
         if (scoped_permits::isStartRuleMissing(layers)) {
             const bool isDone = runTransaction([&]() {
-                filterIdsStart_.clear();
-                return start_filters::add(hEngine, isRuleSetKnown_ ? &filterIdsStart_ : nullptr);
+                return start_filters::ensure(hEngine);
             });
-            spdlog::info("FirewallFilter::restoreBootProtection(), missing rules for the start of Windows added: {}", isDone);
+            spdlog::info("FirewallFilter::restoreBootProtection(), rules for the start of Windows put right: {}", isDone);
         }
     }
     fwpmWrapper_.unlock();
@@ -374,16 +373,20 @@ scoped_permits::FirewallStatus FirewallFilter::firewallStatusImpl(HANDLE engineH
     return scoped_permits::FirewallStatus::kUnknown;
 }
 
-bool FirewallFilter::offImpl(HANDLE engineHandle)
+bool FirewallFilter::removeMainRules(HANDLE engineHandle)
 {
     // Cleared either way: on failure the caller aborts its transaction and puts the ids back.
     filterIdsApps_.clear();
     filterIdsSplitRoutingIps_.clear();
     filterIdsDefaultBlocks_.clear();
     filterIdsRequired_.clear();
-    filterIdsStart_.clear();
     isRuleSetKnown_ = false;
-    if (Utils::deleteSublayerAndAllFilters(engineHandle, &subLayerGUID_) && start_filters::remove(engineHandle)) {
+    return Utils::deleteSublayerAndAllFilters(engineHandle, &subLayerGUID_);
+}
+
+bool FirewallFilter::offImpl(HANDLE engineHandle)
+{
+    if (removeMainRules(engineHandle) && start_filters::remove(engineHandle)) {
         spdlog::info("FirewallFilter::offImpl(), all filters deleted");
         return true;
     }
@@ -629,7 +632,7 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     return isComplete;
 }
 
-// start_rules::rules() has the same set for the first seconds of Windows: change both together.
+// start_rules::rules() has the part of it that the first seconds of Windows need.
 bool FirewallFilter::addEssentialPermits(HANDLE engineHandle, std::vector<UINT64> *filterIds)
 {
     bool isComplete = true;
@@ -912,10 +915,13 @@ scoped_permits::RuleSetCheck FirewallFilter::verifyInstalledRules()
     if (rules.isKnown) {
         check(filterIdsDefaultBlocks_, false);
         check(filterIdsRequired_, false);
-        check(filterIdsStart_, false);
         check(filterIdsApps_, true);
         check(filterIdsSplitRoutingIps_, true);
     }
+    // Those for the first seconds of Windows by what they are, not only by their existence.
+    const scoped_permits::RuleSetCheck startRules = scoped_permits::classifyBootBlocks(start_filters::readBlocks(hEngine));
+    rules.missing += startRules == scoped_permits::RuleSetCheck::kMissing ? 1 : 0;
+    rules.unreadable += startRules == scoped_permits::RuleSetCheck::kUnreadable ? 1 : 0;
     fwpmWrapper_.unlock();
     const scoped_permits::RuleSetCheck result = scoped_permits::classifyInstalledRules(rules);
     if (result == scoped_permits::RuleSetCheck::kMissing) {

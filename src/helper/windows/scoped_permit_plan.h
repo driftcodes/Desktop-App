@@ -340,8 +340,8 @@ inline bool isBootBlockMissing(const std::vector<BootBlockLayer> &layers, bool i
     }
     return false;
 }
-// The same for the rules of the first seconds, which are replaced as a whole. Missing after an update from
-// a version without them.
+// The same for the rules of the first seconds, which are replaced as a whole: a layer whose rules are not
+// exactly as they must be, or that has none (after an update from a version without them).
 inline bool isStartRuleMissing(const std::vector<BootBlockLayer> &layers)
 {
     return std::any_of(layers.begin(), layers.end(), [](const BootBlockLayer &layer) {
@@ -443,6 +443,30 @@ inline bool removeSublayerAndFilters(bool areFiltersListed, const std::vector<Id
         return false;  // the sublayer cannot go while one is left
     }
     return deleteSublayer() != DeleteResult::kFailed;
+}
+
+// Replacing a set of filters inside the caller's transaction. Windows has no nested transactions, so the
+// new ones go in beside the old, and the old ones go only once every new one is in. false: not the whole new
+// set and nothing else. The caller may commit either way, never with less than what was there: one that could
+// not be added leaves the old set as it was; an old one that could not be deleted stays beside the new set.
+template <typename Id, typename AddNew, typename DeleteById>
+inline bool replaceFilters(const std::vector<Id> &oldIds, AddNew addNew, DeleteById deleteById)
+{
+    std::vector<Id> newIds;
+    if (!addNew(newIds)) {
+        deleteRecordedFilters(newIds, deleteById);
+        return false;
+    }
+    return deleteRecordedFilters(oldIds, deleteById);
+}
+
+// Whether what is installed is exactly what belongs there, each filter written out as text, in any order. One
+// missing, changed, disabled, doubled or added (a wider permit) is a difference.
+inline bool isSameFilterSet(std::vector<std::string> expected, std::vector<std::string> installed)
+{
+    std::sort(expected.begin(), expected.end());
+    std::sort(installed.begin(), installed.end());
+    return expected == installed;
 }
 
 // firewallOn with the DNS baseline: the baseline goes in first. Without it in place the main firewall

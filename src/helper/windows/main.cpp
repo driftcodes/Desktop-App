@@ -52,6 +52,10 @@ int main(int argc, char *argv[])
         // complete (and run it again) from one that did.
         return Utils::disableFirewall() ? 0 : 1;
     }
+    if ((argc == 2) && (strcmp(argv[1], "-start_rules_off") == 0)) {
+        // start_rules_update::kRemoveCommand, for the uninstaller.
+        return Utils::removeStartRules() ? 0 : 1;
+    }
 
     if (!configureSpdlog()) {
         return 0;

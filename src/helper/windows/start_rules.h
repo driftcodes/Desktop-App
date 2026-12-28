@@ -12,8 +12,8 @@
 //
 // Windows has boot-time filters for that: in force as soon as the network driver runs, and switched off
 // by Windows itself the moment the persistent ones apply, without a gap between them. So the firewall
-// puts in a boot-time copy of its smallest set (the default blocks and FirewallFilter::addEssentialPermits)
-// with its rules, and takes it out with them. It never affects a running Windows.
+// puts in boot-time blocks with its rules, and takes them out with them. They never affect a running
+// Windows, so they permit less than FirewallFilter::addEssentialPermits: only what gets the network up.
 //
 // Portable, so it can be tested: start_filters.cpp turns the rules into Windows filters.
 namespace start_rules {
@@ -65,13 +65,13 @@ inline std::vector<Rule> rules()
     add(false, false, 0);
     add(true, false, 0);
 
-    // DHCP.
-    for (const uint16_t port : {uint16_t(68), uint16_t(67)}) {
-        Rule &dhcp = add(false, true, 5);
-        dhcp.protocol = kUdp;
-        dhcp.localPort = port;
-    }
-    // DHCPv6, with the link's own servers.
+    // DHCP and DHCPv6, for Windows's own client (in svchost.exe) and towards a server's port only. A DHCP
+    // server can have any address: the first requests are broadcast, but the answers come from its own.
+    Rule &dhcp = add(false, true, 5);
+    dhcp.protocol = kUdp;
+    dhcp.localPort = 68;
+    dhcp.remotePort = 67;
+    dhcp.isServiceHostOnly = true;
     Rule &dhcpV6 = add(true, true, 5);
     dhcpV6.protocol = kUdp;
     dhcpV6.localPort = lan_rules::kDhcpV6ClientPort;
@@ -83,13 +83,8 @@ inline std::vector<Rule> rules()
     add(false, true, 8).remotes = {types::IpAddressRange("127.0.0.0/8")};
     add(true, true, 8).remotes = {types::IpAddressRange("::1/128")};
 
-    // IPv6 link-local, but no DNS to it: a router can be a resolver, and the DNS baseline is not in force yet.
-    add(true, true, 8).remotes = {types::IpAddressRange("fe80::/10")};
-    Rule &linkLocalDns = add(true, false, 9);
-    linkLocalDns.remotes = {types::IpAddressRange("fe80::/10")};
-    linkLocalDns.remotePort = 53;
-
-    // Neighbor and router discovery, multicast listeners.
+    // Neighbor and router discovery, multicast listeners: all that IPv6 needs of the local network besides
+    // DHCPv6. The rest of link-local stays closed, DNS to a router included.
     for (const auto &[low, high] : {std::pair<uint16_t, uint16_t>(130, 137), std::pair<uint16_t, uint16_t>(143, 143)}) {
         Rule &icmp = add(true, true, 8);
         icmp.protocol = kIcmpV6;

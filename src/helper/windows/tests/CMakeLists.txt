@@ -104,10 +104,9 @@ if(IS_BUILD_TESTS)
     ws_add_test(serviceregistry)
 
     # The filters for the first seconds of Windows, written to and read from Windows itself in a transaction
-    # that is always aborted: nothing stays.
+    # that is always aborted: nothing stays. The test includes start_filters.cpp, to make its calls fail.
     add_executable(startfilters.test
         startfilters.test.cpp
-        ../start_filters.cpp
         ../apps_ids.cpp
         ../../../client/client-common/types/ipaddress.cpp
     )

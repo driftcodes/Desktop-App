@@ -24,6 +24,7 @@
 #include "scoped_permit_plan.h"
 #include "service_registry.h"
 #include "split_tunneling/split_tunneling.h"
+#include "start_filters.h"
 
 #if defined(USE_SIGNATURE_CHECK)
 #include "utils/executable_signature/executable_signature.h"
@@ -1220,6 +1221,27 @@ bool disableFirewall()
         printf("Please run the program with administrator rights.\n");
     }
     return false;
+}
+
+bool removeStartRules()
+{
+    FwpmWrapper fwpmWrapper;
+    if (!isElevated() || !fwpmWrapper.initialize()) {
+        printf("No access to the Windows firewall manager (administrator rights are needed).\n");
+        return false;
+    }
+    HANDLE hEngine = fwpmWrapper.getHandleAndLock();
+    bool isDone = fwpmWrapper.beginTransaction();
+    if (isDone) {
+        isDone = start_filters::remove(hEngine) && fwpmWrapper.endTransaction();
+        if (!isDone) {
+            fwpmWrapper.abortTransaction();
+        }
+    }
+    isDone = start_filters::isRemoved(hEngine) && isDone;
+    fwpmWrapper.unlock();
+    printf("Rules for the start of Windows removed: %d\n", isDone);
+    return isDone;
 }
 
 namespace {

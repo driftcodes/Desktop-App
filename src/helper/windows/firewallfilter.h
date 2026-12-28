@@ -103,6 +103,8 @@ private:
 
     bool currentStatusImpl(HANDLE engineHandle);
     scoped_permits::FirewallStatus firewallStatusImpl(HANDLE engineHandle);
+    // The firewall's own rules; offImpl also takes those for the first seconds of Windows.
+    bool removeMainRules(HANDLE engineHandle);
     bool offImpl(HANDLE engineHandle);
 
     bool addFilters(HANDLE engineHandle, const wchar_t *connectingIp, const std::vector<std::wstring> &ips,
@@ -140,8 +142,6 @@ private:
 
     std::vector<UINT64> filterIdsApps_;
     std::vector<UINT64> filterIdsSplitRoutingIps_;
-    // Those for the first seconds of Windows (start_filters.h).
-    std::vector<UINT64> filterIdsStart_;
     // Every other filter of the last committed build, for verifyInstalledRules().
     std::vector<UINT64> filterIdsDefaultBlocks_;
     std::vector<UINT64> filterIdsRequired_;

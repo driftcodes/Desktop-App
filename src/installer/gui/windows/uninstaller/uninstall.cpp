@@ -12,6 +12,7 @@
 #include "../utils/path.h"
 #include "../utils/utils.h"
 #include "../../../../helper/windows/service_registry.h"
+#include "../../../../helper/windows/start_rules_update.h"
 
 #include "global_consts.h"
 #include "servicecontrolmanager.h"
@@ -185,6 +186,15 @@ bool Uninstaller::RunSecondPhase()
     if (!isSilent_) {
         spdlog::info(L"turn off firewall: {}", path_for_installation);
         Utils::instExec(Path::append(path_for_installation, L"WindscribeService.exe"), L"-firewall_off", INFINITE, SW_HIDE);
+    } else if (::GetEnvironmentVariable(start_rules_update::kInstallerKnowsThem, nullptr, 0) == 0) {
+        // An update by a version that may not know them: it could not remove them later.
+        const auto result = Utils::instExec(Path::append(path_for_installation, L"WindscribeService.exe"),
+                                            start_rules_update::kRemoveCommand, 30 * 1000, SW_HIDE);
+        if (result.has_value() && result.value() == 0) {
+            spdlog::info(L"The firewall stays; its rules for the start of Windows are removed");
+        } else {
+            spdlog::error(L"The firewall's rules for the start of Windows could not be removed");
+        }
     }
 
     spdlog::info(L"uninstall WireGuard service");

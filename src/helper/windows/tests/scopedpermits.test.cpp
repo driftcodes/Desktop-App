@@ -1670,6 +1670,68 @@ void testStartRulesAreCheckedLikeDefaultBlocks()
     }
 }
 
+// The start rules are replaced inside the firewall's transaction, which commits whatever their replacement
+// did: never with less than what was there.
+void testFiltersAreReplacedAllOrNone()
+{
+    using scoped_permits::DeleteResult;
+    constexpr int kNew = 5;
+    for (const int oldCount : {0, 1, 4}) {
+        for (int failAdd = -1; failAdd < kNew; ++failAdd) {
+            for (int failDelete = -1; failDelete < oldCount + kNew; ++failDelete) {
+                std::vector<int> installed;
+                for (int i = 0; i < oldCount; ++i) {
+                    installed.push_back(i);
+                }
+                const std::vector<int> old = installed;
+                bool isEverLess = false;
+                const auto holds = [&](const std::vector<int> &ids) {
+                    return std::all_of(ids.begin(), ids.end(), [&](int id) {
+                        return std::find(installed.begin(), installed.end(), id) != installed.end();
+                    });
+                };
+                std::vector<int> whole;
+                for (int i = 0; i < kNew; ++i) {
+                    whole.push_back(100 + i);
+                }
+                const auto addNew = [&](std::vector<int> &ids) {
+                    for (int i = 0; i < kNew; ++i) {
+                        if (i == failAdd) {
+                            return false;
+                        }
+                        installed.push_back(100 + i);
+                        ids.push_back(100 + i);
+                    }
+                    return true;
+                };
+                int deletes = 0;
+                const auto deleteById = [&](int id) {
+                    if (deletes++ == failDelete) {
+                        return DeleteResult::kFailed;
+                    }
+                    installed.erase(std::remove(installed.begin(), installed.end(), id), installed.end());
+                    isEverLess = isEverLess || (!holds(old) && !holds(whole));
+                    return DeleteResult::kDeleted;
+                };
+                const bool isDone = scoped_permits::replaceFilters(old, addNew, deleteById);
+                VERIFY(!isEverLess && (holds(old) || holds(whole)));
+                VERIFY(isDone == (installed == whole));
+                if (failAdd >= 0) {
+                    VERIFY(!isDone && holds(old));
+                    VERIFY(failDelete >= 0 || installed == old);
+                } else {
+                    VERIFY(holds(whole));
+                }
+            }
+        }
+    }
+
+    using scoped_permits::isSameFilterSet;
+    VERIFY(isSameFilterSet({}, {}) && isSameFilterSet({"a", "b"}, {"b", "a"}));
+    VERIFY(!isSameFilterSet({"a", "b"}, {"a"}) && !isSameFilterSet({"a"}, {"a", "b"}) && !isSameFilterSet({"a"}, {"a", "a"}));
+    VERIFY(!isSameFilterSet({"a", "b"}, {"a", "c"}) && !isSameFilterSet({"a"}, {}));
+}
+
 struct StartPacket
 {
     const char *remote;
@@ -1725,18 +1787,30 @@ void testFirstSecondsOfWindowsAreClosed()
     }
     VERIFY(!passesStartRules({"8.8.8.8", kIcmp, 8, 0}));
     VERIFY(!passesStartRules({"2001:4860:4860::8888", kIcmpV6, 128, 0}));  // ping
-    // No DNS to a router over IPv6 link-local, although link-local is open.
-    VERIFY(!passesStartRules({"fe80::1", kUdp, 50000, 53, true}) && !passesStartRules({"fe80::1", kTcp, 50000, 53, true}));
+    // IPv6 link-local is closed too, for Windows's own programs as for any other: DNS to a router, a web
+    // page, SMB, and what comes in.
+    for (const uint16_t port : {uint16_t(53), uint16_t(80), uint16_t(443), uint16_t(445), uint16_t(5355)}) {
+        VERIFY(!passesStartRules({"fe80::1", kUdp, 50000, port, true}) && !passesStartRules({"fe80::1", kTcp, 50000, port, true}));
+        VERIFY(!passesStartRules({"fe80::1", kUdp, port, 50000, true}) && !passesStartRules({"fe80::1", kTcp, port, 50000, true}));
+    }
+    VERIFY(!passesStartRules({"fe80::1", kIcmpV6, 128}));  // ping
 
     // What Windows needs to get its network up.
-    VERIFY(passesStartRules({"255.255.255.255", kUdp, 68, 67}) && passesStartRules({"192.168.1.1", kUdp, 68, 67}));
+    VERIFY(passesStartRules({"255.255.255.255", kUdp, 68, 67, true}) && passesStartRules({"192.168.1.1", kUdp, 68, 67, true}));
     VERIFY(passesStartRules({"ff02::1:2", kUdp, 546, 547, true}) && passesStartRules({"fe80::1", kUdp, 546, 547, true}));
     for (const uint16_t type : {uint16_t(130), uint16_t(133), uint16_t(134), uint16_t(135), uint16_t(136), uint16_t(143)}) {
         VERIFY(passesStartRules({"ff02::1", kIcmpV6, type}) && passesStartRules({"ff02::16", kIcmpV6, type}));
+        VERIFY(passesStartRules({"fe80::1", kIcmpV6, type}));
     }
     VERIFY(passesStartRules({"127.0.0.1", kTcp, 50000, 80}) && passesStartRules({"::1", kTcp, 50000, 80}));
     // And no more than that.
-    VERIFY(!passesStartRules({"8.8.8.8", kTcp, 68, 443}));                         // the DHCP port, but TCP
+    VERIFY(!passesStartRules({"8.8.8.8", kTcp, 68, 443, true}));                   // the DHCP port, but TCP
+    for (const char *address : {"255.255.255.255", "192.168.1.1", "8.8.8.8"}) {
+        VERIFY(!passesStartRules({address, kUdp, 68, 53, true}));                  // the DHCP port, but DNS
+        VERIFY(!passesStartRules({address, kUdp, 68, 67, false}));                 // another program
+        VERIFY(!passesStartRules({address, kUdp, 67, 68, true}));                  // a DHCP server is not needed yet
+        VERIFY(!passesStartRules({address, kUdp, 50000, 67, true}));
+    }
     VERIFY(!passesStartRules({"2001:db8::1", kUdp, 546, 547, true}));              // a DHCPv6 server elsewhere
     VERIFY(!passesStartRules({"ff02::1:2", kUdp, 546, 547, false}));               // another program
 
@@ -5926,6 +6000,7 @@ int main()
     testRestoreFollowsTheSetting();
     testBootBlocksAreCheckedPerLayer();
     testStartRulesAreCheckedLikeDefaultBlocks();
+    testFiltersAreReplacedAllOrNone();
     testFirstSecondsOfWindowsAreClosed();
     testFailedFirewallOffKeepsDnsBaseline();
     testLocalNetworkOfImportedProfiles();
