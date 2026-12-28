@@ -1,5 +1,7 @@
 #include "connectstatehelper.h"
 
+#include <QPointer>
+
 ConnectStateHelper::ConnectStateHelper(QObject *parent) : QObject(parent),
     isDisconnected_(true)
 {
@@ -8,27 +10,21 @@ ConnectStateHelper::ConnectStateHelper(QObject *parent) : QObject(parent),
 
 void ConnectStateHelper::connectClickFromUser()
 {
-    isDisconnected_ = false;
     types::ConnectState cs;
     cs.connectState = CONNECT_STATE_CONNECTING;
-    curState_ = cs;
-    emit connectStateChanged(cs);
+    setState(cs, false);
 }
 
 void ConnectStateHelper::disconnectClickFromUser()
 {
-    isDisconnected_ = false;
     types::ConnectState cs;
     cs.connectState = CONNECT_STATE_DISCONNECTING;
-    curState_ = cs;
-    emit connectStateChanged(cs);
+    setState(cs, false);
 }
 
 void ConnectStateHelper::setConnectStateFromEngine(const types::ConnectState &connectState)
 {
-    isDisconnected_ = connectState.connectState == CONNECT_STATE_DISCONNECTED;
-    curState_ = connectState;
-    emit connectStateChanged(connectState);
+    setState(connectState, connectState.connectState == CONNECT_STATE_DISCONNECTED);
 }
 
 bool ConnectStateHelper::isDisconnected() const
@@ -43,10 +39,27 @@ types::ConnectState ConnectStateHelper::currentConnectState() const
 
 void ConnectStateHelper::disconnect(DISCONNECT_REASON reason)
 {
-    isDisconnected_ = true;
     types::ConnectState cs;
     cs.connectState = CONNECT_STATE_DISCONNECTING;
     cs.disconnectReason = reason;
-    curState_ = cs;
-    emit connectStateChanged(cs);
+    setState(cs, true);
+}
+
+void ConnectStateHelper::setState(const types::ConnectState &connectState, bool isDisconnected)
+{
+    // The answers of this class change at once; the listeners hear it after the state before.
+    isDisconnected_ = isDisconnected;
+    curState_ = connectState;
+    undelivered_.enqueue(connectState);
+    if (isDelivering_) {
+        return;
+    }
+    isDelivering_ = true;
+    const QPointer<ConnectStateHelper> self(this);
+    while (self && !undelivered_.isEmpty()) {
+        emit connectStateChanged(undelivered_.dequeue());
+    }
+    if (self) {
+        isDelivering_ = false;
+    }
 }

@@ -183,6 +183,13 @@ qt_suite "$d" "$FB/firewallstatehelper.h $FB/tests/firewallrequests.test.h" \
     "-I$C -Isrc $QTI" ""
 run_suite firewallrequests "$d" $?
 
+# 3d. The connection state as the window and the command line hear it (T0, ignored Disconnect)
+d="$work/connectstatehelper"
+qt_suite "$d" "$FB/connectstatehelper.h $FB/tests/connectstatehelper.test.h" \
+    "$FB/tests/connectstatehelper.test.cpp $FB/connectstatehelper.cpp" \
+    "-I$C -Isrc $QTI" ""
+run_suite connectstatehelper "$d" $?
+
 # 4. Proxy settings (Qt Test), also with the Linux CLI's INI code (CLI_ONLY)
 for variant in default cli; do
     d="$work/proxysettings-$variant"; extra=""; [ $variant = cli ] && extra="-DCLI_ONLY"
