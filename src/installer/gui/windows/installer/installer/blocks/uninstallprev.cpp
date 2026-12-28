@@ -82,14 +82,36 @@ static bool setDebugPrivilege(bool enable, bool *wasEnabled = NULL)
 
 // The Always On setting of the version being replaced can live in a registry key that does not survive a
 // restart. It is copied to where this version keeps it while it is still there: before that version's
-// service is stopped and its uninstaller runs, and so before any restart. Not a reason to fail: the
-// service does the same when it starts, and the app then saves its own preference again.
-static void captureBootSetting()
+// service is stopped and its uninstaller runs, and so before any restart. false: it is on (or cannot be
+// read at all) and has no copy that survives a restart, so going on could lose it. Then nothing has been
+// stopped or removed yet, and the version in place keeps protecting.
+static bool captureBootSetting()
 {
     auto registry = service_registry::BootSettingRegistry::service();
-    if (!scoped_permits::BootSettingStore(registry).capture()) {
-        spdlog::error("The Always On setting of the previous version could not be copied; the service will try again.");
+    scoped_permits::BootSettingStore store(registry);
+    scoped_permits::BootCapture capture = store.capture();
+    // Held by another program for a moment, for example.
+    for (int i = 0; i < 10 && !scoped_permits::mayReplaceAfter(capture); ++i) {
+        Sleep(300);
+        capture = store.capture();
     }
+    switch (capture) {
+    case scoped_permits::BootCapture::kOnSaved:
+        spdlog::info("Always On is enabled; the setting is saved for this version.");
+        break;
+    case scoped_permits::BootCapture::kOnNotSaved:
+        spdlog::error("Always On is enabled, but the setting could not be saved for this version.");
+        break;
+    case scoped_permits::BootCapture::kOldUnreadable:
+        spdlog::error("The Always On setting of the previous version could not be read.");
+        break;
+    case scoped_permits::BootCapture::kOwnUntrusted:
+        spdlog::warn("The saved Always On setting cannot be read or is damaged; the service keeps the firewall rules in place until the app confirms it.");
+        break;
+    case scoped_permits::BootCapture::kNoneOn:
+        break;
+    }
+    return scoped_permits::mayReplaceAfter(capture);
 }
 
 UninstallPrev::UninstallPrev(bool isFactoryReset, double weight) : IInstallBlock(weight, L"UninstallPrev"),
@@ -141,7 +163,14 @@ int UninstallPrev::executeStep()
         state_++;
         return 30;
     } else if (state_ == 1) {
-        captureBootSetting();
+        if (!captureBootSetting()) {
+            // A factory reset discards the settings on purpose, and is the way out if the registry stays broken.
+            if (!isFactoryReset_) {
+                spdlog::error("The previous version is left as it is: replacing it now could lose its Always On protection.");
+                return -wsl::ERROR_OTHER;
+            }
+            spdlog::warn("Factory reset: going on without the previous Always On setting.");
+        }
         stopService();
         state_++;
         return 60;

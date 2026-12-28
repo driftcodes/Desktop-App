@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <string>
 
+#include <sddl.h>
+
 #include "service_registry.h"
 
 namespace {
@@ -127,7 +129,7 @@ void testMigrationFromAVolatileParent()
     setValue(kLegacyParent + L"\\Record", L"Owner", REG_DWORD, &on, sizeof(on));
     auto registry = makeRegistry();
     scoped_permits::BootSettingStore store(registry);
-    VERIFY(store.capture());  // the installer
+    VERIFY(store.capture() == scoped_permits::BootCapture::kOnSaved);  // the installer
     VERIFY(hasValue(kLegacyParent, L"FirewallOnBoot") && registry.readOwn() == StoredBootValue::kEnabled);
     VERIFY(store.read() == BootSetting::kEnabled);  // the service
     VERIFY(volatility(kOwn) == 0);
@@ -169,6 +171,83 @@ void testDamagedValues()
     VERIFY(store.write(true) && store.read() == BootSetting::kEnabled);
 }
 
+// The key's access list, for this account's own test keys only.
+void setAccess(const std::wstring &name, const wchar_t *sddl)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    VERIFY(::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr));
+    HKEY key = nullptr;
+    // The owner may always change the access list, also of a key it may not read.
+    VERIFY(::RegOpenKeyExW(HKEY_CURRENT_USER, name.c_str(), 0, WRITE_DAC, &key) == ERROR_SUCCESS);
+    VERIFY(::RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, descriptor) == ERROR_SUCCESS);
+    ::RegCloseKey(key);
+    ::LocalFree(descriptor);
+}
+const wchar_t *const kNoReading = L"D:P(A;;RCWDWO;;;WD)";
+const wchar_t *const kReadOnly = L"D:P(A;;KRRCWDWO;;;WD)";
+const wchar_t *const kEverything = L"D:P(A;;KA;;;WD)";
+
+// Review of c1c32a43, 2, with keys that really deny access.
+void testDeniedAccessNeverLosesAnOn()
+{
+    using scoped_permits::BootCapture;
+    const DWORD on = 1;
+    auto registry = makeRegistry();
+    scoped_permits::BootSettingStore store(registry);
+
+    // The earlier version's key cannot be read: not "nothing there", with or without an own "off".
+    for (const bool hasOwnOff : {false, true}) {
+        removeTree();
+        create(kLegacyParent, REG_OPTION_NON_VOLATILE);
+        setValue(kLegacyParent, L"FirewallOnBoot", REG_DWORD, &on, sizeof(on));
+        VERIFY(!hasOwnOff || registry.writeOwn(false));
+        setAccess(kLegacyParent, kNoReading);
+        VERIFY(registry.readLegacy() == StoredBootValue::kUnreadable);
+        VERIFY(store.capture() == BootCapture::kOldUnreadable);
+        VERIFY(store.read() == BootSetting::kUnreadable);
+        setAccess(kLegacyParent, kEverything);
+        VERIFY(store.capture() == BootCapture::kOnSaved && store.read() == BootSetting::kEnabled);
+    }
+
+    // The own key cannot be read or written, the old value is "on": known, not saved, and nothing is lost.
+    removeTree();
+    create(kLegacyParent, REG_OPTION_NON_VOLATILE);
+    setValue(kLegacyParent, L"FirewallOnBoot", REG_DWORD, &on, sizeof(on));
+    VERIFY(registry.writeOwn(false));
+    for (const wchar_t *access : {kNoReading, kReadOnly}) {
+        setAccess(kOwn, access);
+        VERIFY(store.capture() == BootCapture::kOnNotSaved);
+        VERIFY(store.read() == BootSetting::kEnabled && store.isMigrationPending());
+        VERIFY(hasValue(kLegacyParent, L"FirewallOnBoot"));
+    }
+    setAccess(kOwn, kEverything);
+    VERIFY(store.capture() == BootCapture::kOnSaved);
+    VERIFY(store.read() == BootSetting::kEnabled && !store.isMigrationPending() && !hasValue(kLegacyParent, L"FirewallOnBoot"));
+}
+
+// An own "on" in a key that would not survive a restart: it reads as "on", and is only counted as saved
+// once it is in a permanent one.
+void testCaptureMakesAnOnDurable()
+{
+    using scoped_permits::BootCapture;
+    const DWORD on = 1;
+    removeTree();
+    create(kRoot, REG_OPTION_NON_VOLATILE);
+    create(kOwn, REG_OPTION_VOLATILE);
+    setValue(kOwn, L"FirewallOnBoot", REG_DWORD, &on, sizeof(on));
+    auto registry = makeRegistry();
+    scoped_permits::BootSettingStore store(registry);
+    VERIFY(registry.readOwn() == StoredBootValue::kEnabled && volatility(kOwn) == 1);
+    VERIFY(store.capture() == BootCapture::kOnSaved && volatility(kOwn) == 0);
+    // Where it cannot be made permanent, it is not reported as saved.
+    removeTree();
+    create(kRoot, REG_OPTION_VOLATILE);
+    create(kOwn, REG_OPTION_VOLATILE);
+    setValue(kOwn, L"FirewallOnBoot", REG_DWORD, &on, sizeof(on));
+    VERIFY(store.capture() == BootCapture::kOnNotSaved);
+    VERIFY(registry.readOwn() == StoredBootValue::kEnabled);  // and the only copy there is stays
+}
+
 void testUninstallRemovesOnlyTheSetting()
 {
     removeTree();
@@ -193,6 +272,8 @@ int main()
     testMigrationFromAVolatileParent();
     testVolatileOwnKeyIsMadeAnew();
     testDamagedValues();
+    testDeniedAccessNeverLosesAnOn();
+    testCaptureMakesAnOnDurable();
     testUninstallRemovesOnlyTheSetting();
     removeTree();
     if (g_failures == 0) {

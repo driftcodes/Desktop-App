@@ -1503,12 +1503,14 @@ void testBootSettingOfBothPlaces()
         return scoped_permits::BootSettingStore<FakeBootBackend>(f).read();
     };
     const V all[] = {V::kMissing, V::kEnabled, V::kDisabled, V::kDamaged, V::kUnreadable};
-    // The own value counts, whatever the old one is; except "off" beside an old "on" (an earlier
-    // version ran since): protection wins.
+    // An own "on" counts, whatever the old one is. So does an old "on" (an earlier version ran since, or
+    // the other copy cannot be read): protection wins. "Off" needs the old place to be known: one that
+    // cannot be read or trusted there may be an "on".
     for (const V legacy : all) {
         VERIFY(read(V::kEnabled, legacy) == B::kEnabled);
-        VERIFY(read(V::kDisabled, legacy) == (legacy == V::kEnabled ? B::kEnabled : B::kDisabled));
-        VERIFY(read(V::kUnreadable, legacy) == B::kUnreadable);
+        VERIFY(read(V::kDisabled, legacy) == (legacy == V::kEnabled ? B::kEnabled
+                                              : legacy == V::kMissing || legacy == V::kDisabled ? B::kDisabled : B::kUnreadable));
+        VERIFY(read(V::kUnreadable, legacy) == (legacy == V::kEnabled ? B::kEnabled : B::kUnreadable));
         VERIFY(read(V::kDamaged, legacy) == (legacy == V::kEnabled ? B::kEnabled : B::kUnreadable));
     }
     // No own value: an old one is taken; one that cannot be trusted is not "off"; none is "not recorded".
@@ -1557,14 +1559,111 @@ void testOldBootSettingIsMoved()
         FakeBootBackend f;
         f.legacy = V::kEnabled;
         scoped_permits::BootSettingStore<FakeBootBackend> store(f);
-        VERIFY(store.capture() && f.own == V::kEnabled && f.legacy == V::kEnabled);
+        VERIFY(store.capture() == scoped_permits::BootCapture::kOnSaved && f.own == V::kEnabled && f.legacy == V::kEnabled);
         FakeBootBackend none;
-        VERIFY(scoped_permits::BootSettingStore<FakeBootBackend>(none).capture() && none.steps.empty());
-        FakeBootBackend failing;
-        failing.legacy = V::kEnabled;
-        failing.canWrite = false;
-        VERIFY(!scoped_permits::BootSettingStore<FakeBootBackend>(failing).capture());
+        VERIFY(scoped_permits::BootSettingStore<FakeBootBackend>(none).capture() == scoped_permits::BootCapture::kNoneOn);
+        VERIFY(none.steps.empty());
     }
+}
+
+// Review of c1c32a43, 2: the version in place is only replaced when a known "on" has a copy that survives a
+// restart, and never while its own value has not been read.
+void testInstallerNeverLosesAKnownOn()
+{
+    using scoped_permits::BootCapture;
+    using V = StoredBootValue;
+    const V all[] = {V::kMissing, V::kEnabled, V::kDisabled, V::kDamaged, V::kUnreadable};
+    for (const V own : all) {
+        for (const V legacy : all) {
+            for (const bool canWrite : {true, false}) {
+                FakeBootBackend f;
+                f.own = own;
+                f.legacy = legacy;
+                f.canWrite = canWrite;
+                const BootCapture result = scoped_permits::BootSettingStore<FakeBootBackend>(f).capture();
+                VERIFY(f.legacy == legacy);  // the version in place keeps its own, whatever comes of the update
+                if (own == V::kEnabled || legacy == V::kEnabled) {
+                    // An own "on" as well: that it can be read does not say its key survives a restart.
+                    VERIFY(result == (canWrite ? BootCapture::kOnSaved : BootCapture::kOnNotSaved));
+                    VERIFY(scoped_permits::mayReplaceAfter(result) == canWrite);
+                    VERIFY(!canWrite || f.own == V::kEnabled);
+                } else if (legacy == V::kUnreadable) {
+                    VERIFY(result == BootCapture::kOldUnreadable && !scoped_permits::mayReplaceAfter(result));
+                    VERIFY(f.own == own);
+                } else {
+                    // "Off", nothing saved, or a value that stays where it is: an update goes on, also if
+                    // the copy of an "off" fails.
+                    VERIFY(scoped_permits::mayReplaceAfter(result));
+                    VERIFY((result == BootCapture::kOwnUntrusted) ==
+                           (own == V::kUnreadable || own == V::kDamaged || legacy == V::kDamaged));
+                }
+            }
+        }
+    }
+    // Not written at first, then it is: the installer's retry.
+    FakeBootBackend f;
+    f.legacy = V::kEnabled;
+    f.canWrite = false;
+    scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+    VERIFY(store.capture() == BootCapture::kOnNotSaved);
+    f.canWrite = true;
+    VERIFY(store.capture() == BootCapture::kOnSaved && f.own == V::kEnabled);
+    // Cut short before or after the write, then the restart takes the old key with it if it did not
+    // survive one: the update had not gone on without the copy, so the "on" is still there.
+    for (int cut = 0; cut <= 1; ++cut) {
+        FakeBootBackend g;
+        g.legacy = V::kEnabled;
+        g.stepsBeforeCut = cut;
+        const bool mayReplace = scoped_permits::mayReplaceAfter(scoped_permits::BootSettingStore<FakeBootBackend>(g).capture());
+        VERIFY(mayReplace == (cut == 1));
+        g.stepsBeforeCut = 1000;
+        if (mayReplace) {
+            g.legacy = V::kMissing;  // the replaced version and its volatile key are gone
+        }
+        VERIFY(scoped_permits::BootSettingStore<FakeBootBackend>(g).read() == scoped_permits::BootSetting::kEnabled);
+    }
+}
+
+// "Off" beside an old value that cannot be read: the rules in place stay, it is read again, and either the
+// old value or the client's choice settles it.
+void testUnresolvedMigrationKeepsTheRules()
+{
+    using scoped_permits::BootSetting;
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    using Action = scoped_permits::PendingFirewallWork::Action;
+    using V = StoredBootValue;
+    for (const V unknown : {V::kUnreadable, V::kDamaged}) {
+        for (const V becomes : {V::kEnabled, V::kDisabled, V::kMissing}) {
+            FakeBootBackend f;
+            f.own = V::kDisabled;
+            f.legacy = unknown;
+            scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+            scoped_permits::PendingFirewallWork work;
+            VERIFY(work.atStart(store.read(), FirewallStatus::kOn, ClientPresence::kAbsent) == Action::kNone);
+            VERIFY(work.isPending() && f.steps.empty());
+            VERIFY(work.retry(store.read(), FirewallStatus::kOn, ClientPresence::kAbsent) == Action::kNone && work.isPending());
+            f.legacy = becomes;
+            VERIFY(work.retry(store.read(), FirewallStatus::kOn, ClientPresence::kAbsent) ==
+                   (becomes == V::kEnabled ? Action::kAdoptBaseline : Action::kTurnOff));
+        }
+        // The client's "off" settles it: the old value goes first, then "off" is an answer.
+        FakeBootBackend f;
+        f.own = V::kDisabled;
+        f.legacy = unknown;
+        scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+        VERIFY(store.write(false) && store.read() == BootSetting::kDisabled);
+    }
+    // The own copy cannot be read, the old one says "on": known, and saved again once it can be.
+    FakeBootBackend f;
+    f.own = V::kUnreadable;
+    f.legacy = V::kEnabled;
+    f.canWrite = false;
+    scoped_permits::BootSettingStore<FakeBootBackend> store(f);
+    VERIFY(store.read() == BootSetting::kEnabled && store.isMigrationPending() && f.legacy == V::kEnabled);
+    f.canWrite = true;
+    VERIFY(store.read() == BootSetting::kEnabled && !store.isMigrationPending());
+    VERIFY(f.own == V::kEnabled && f.legacy == V::kMissing);
 }
 
 // A power cut after every step of every operation, from every state an "on" can be in: the next start
@@ -5268,6 +5367,8 @@ int main()
     testStoredBootValue();
     testBootSettingOfBothPlaces();
     testOldBootSettingIsMoved();
+    testInstallerNeverLosesAKnownOn();
+    testUnresolvedMigrationKeepsTheRules();
     testInterruptedBootSettingWrites();
     testMissingBootSettingIsResolvedByTheRulesInPlace();
     testClientSettingSettlesThePendingStart();

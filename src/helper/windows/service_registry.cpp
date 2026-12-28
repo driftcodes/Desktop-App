@@ -127,11 +127,25 @@ LONG BootSettingRegistry::openOwnForWriting(HKEY *key)
         // Not made by this version. Nothing in it would survive a restart; it holds the setting only
         // (a key with keys below it is not deleted by this call).
         spdlog::warn(L"Always On setting: {} is volatile; creating it anew", ownKey_);
+        DWORD type = 0;
+        DWORD data = 0;
+        DWORD size = sizeof(data);
+        const bool hasValue = ::RegQueryValueExW(*key, ownValue_.c_str(), nullptr, &type, reinterpret_cast<BYTE *>(&data), &size) ==
+                                  ERROR_SUCCESS && type == REG_DWORD;
         ::RegCloseKey(*key);
         *key = nullptr;
         ret = ::RegDeleteKeyExW(root_, ownKey_.c_str(), 0, 0);
         if (ret == ERROR_SUCCESS) {
             ret = create();
+            if (ret != ERROR_SUCCESS && hasValue) {
+                // Put back as it was: until the next restart it is still what the user chose.
+                HKEY old = nullptr;
+                if (::RegCreateKeyExW(root_, ownKey_.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE, &attributes, &old,
+                                      nullptr) == ERROR_SUCCESS) {
+                    ::RegSetValueExW(old, ownValue_.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE *>(&data), sizeof(data));
+                    ::RegCloseKey(old);
+                }
+            }
         }
     }
     ::LocalFree(attributes.lpSecurityDescriptor);

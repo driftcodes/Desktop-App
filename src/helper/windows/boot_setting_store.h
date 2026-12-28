@@ -45,19 +45,22 @@ struct BootSettingPlan {
 };
 
 // Both copies read, before anything is decided about the firewall. In doubt the protection wins: an old
-// value "on" beside a new "off" can only have been written by an earlier version run since.
+// value "on" beside a new "off" can only have been written by an earlier version run since. For the same
+// reason "off" is an answer only with the old place known not to say otherwise: while that cannot be read
+// or trusted the setting is unresolved (unreadable: the rules in place stay and it is read again), until
+// the client saves its choice.
 inline BootSettingPlan planBootSetting(StoredBootValue own, StoredBootValue legacy)
 {
-    if (own == StoredBootValue::kUnreadable) {
-        return {BootSetting::kUnreadable, std::nullopt, false};
-    }
     if (own == StoredBootValue::kEnabled) {
         return {BootSetting::kEnabled, std::nullopt, legacy == StoredBootValue::kEnabled || legacy == StoredBootValue::kDisabled};
     }
     if (legacy == StoredBootValue::kEnabled) {
-        return {BootSetting::kEnabled, true, true};
+        return {BootSetting::kEnabled, true, true};  // known, whatever the other copy is
     }
-    if (own == StoredBootValue::kDisabled) {
+    if (own == StoredBootValue::kUnreadable) {
+        return {BootSetting::kUnreadable, std::nullopt, false};
+    }
+    if (own == StoredBootValue::kDisabled && (legacy == StoredBootValue::kDisabled || legacy == StoredBootValue::kMissing)) {
         return {BootSetting::kDisabled, std::nullopt, legacy == StoredBootValue::kDisabled};
     }
     if (own == StoredBootValue::kDamaged || legacy == StoredBootValue::kDamaged || legacy == StoredBootValue::kUnreadable) {
@@ -67,6 +70,23 @@ inline BootSettingPlan planBootSetting(StoredBootValue own, StoredBootValue lega
         return {BootSetting::kDisabled, false, true};
     }
     return {BootSetting::kNotRecorded, std::nullopt, false};
+}
+
+// What the installer's copy of the setting came to, before it replaces the version in place.
+enum class BootCapture {
+    kNoneOn,           // nothing saved, or "off": nothing that must not be lost
+    kOnSaved,          // "on", and its copy was read back from a key that survives a restart
+    kOnNotSaved,       // "on", and that copy could not be made
+    kOldUnreadable,    // the earlier version's value could not be read: it may be "on", in a key that does not survive a restart
+    kOwnUntrusted      // the setting's own value (or a damaged old one) could not be read or trusted; it stays where it is
+};
+
+// Whether the version in place may be stopped and removed after this. The service takes a value it cannot
+// trust for unresolved and keeps the rules, so that is no obstacle; a known "on" without a durable copy, or
+// an old value nobody has read, could be lost with the next restart.
+inline bool mayReplaceAfter(BootCapture capture)
+{
+    return capture != BootCapture::kOnNotSaved && capture != BootCapture::kOldUnreadable;
 }
 
 // Backend:
@@ -98,11 +118,26 @@ public:
 
     // The installer, before anything of the earlier version is stopped or removed: the setting is
     // copied to its own key, and the old value stays for that version (an installation can still fail).
-    // false: there was one to copy and it could not be.
-    bool capture()
+    // An "on" is written again even if its own key has it: only a write proves that the key survives a
+    // restart. Can be repeated.
+    BootCapture capture()
     {
-        const BootSettingPlan plan = planBootSetting(backend_.readOwn(), backend_.readLegacy());
-        return !plan.write || backend_.writeOwn(*plan.write);
+        const StoredBootValue own = backend_.readOwn();
+        const StoredBootValue legacy = backend_.readLegacy();
+        const BootSettingPlan plan = planBootSetting(own, legacy);
+        if (plan.setting == BootSetting::kEnabled) {
+            return backend_.writeOwn(true) ? BootCapture::kOnSaved : BootCapture::kOnNotSaved;
+        }
+        if (legacy == StoredBootValue::kUnreadable) {
+            return BootCapture::kOldUnreadable;
+        }
+        if (plan.setting == BootSetting::kUnreadable) {
+            return BootCapture::kOwnUntrusted;
+        }
+        if (plan.write) {
+            backend_.writeOwn(*plan.write);  // an "off": without its copy the service reads the old value
+        }
+        return BootCapture::kNoneOn;
     }
 
     // false: not saved, a restart could still follow the old setting (asked for again by the caller).
