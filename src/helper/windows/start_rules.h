@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "lan_rules.h"
@@ -20,8 +21,10 @@ namespace start_rules {
 
 enum class Layer {
     kPrograms,    // what programs send, and what they accept
-    kUnanswered   // what arrives for a port nobody listens on, before Windows refuses it. No program is
-                  // involved, so the blocks above do not see the refusal it would send.
+    kUnanswered,  // what arrives for a port nobody listens on, before Windows refuses it with a TCP reset.
+                  // No program is involved, so the blocks above do not see the refusal it would send.
+    kErrorReplies // the ICMP errors Windows itself sends, for example for a closed UDP port. The layer above
+                  // does not stop these.
 };
 
 struct Rule
@@ -33,16 +36,18 @@ struct Rule
     uint8_t protocol = 0;                       // 0: any
     uint16_t localPort = 0;                     // 0: any
     uint16_t remotePort = 0;                    // 0: any
-    uint16_t icmpTypeLow = 0;                   // both 0: any (with protocol ICMPv6 only)
+    uint16_t icmpTypeLow = 0;                   // both 0: any (with protocol ICMPv6 or kErrorReplies only)
     uint16_t icmpTypeHigh = 0;
+    bool hasIcmpCode = false;                   // false: any (true with kErrorReplies only)
+    uint16_t icmpCode = 0;
     bool isServiceHostOnly = false;             // svchost.exe, which hosts the DHCP client
     std::vector<types::IpAddressRange> remotes; // empty: any
-    // Also in force once Windows runs. Only for kUnanswered: the main firewall has no such rule.
+    // Also in force once Windows runs. Not for kPrograms: the main firewall has rules for those only.
     bool isPersistentToo = false;
 
     bool isDefaultBlock() const
     {
-        return !isPermit && protocol == 0 && localPort == 0 && remotePort == 0 && icmpTypeHigh == 0 &&
+        return !isPermit && protocol == 0 && localPort == 0 && remotePort == 0 && icmpTypeHigh == 0 && !hasIcmpCode &&
                !isServiceHostOnly && remotes.empty();
     }
 };
@@ -98,6 +103,28 @@ inline std::vector<Rule> rules()
         Rule &quiet = add(isV6, false, 0);
         quiet.layer = Layer::kUnanswered;
         quiet.isPersistentToo = true;
+    }
+
+    // Nor an ICMP error, whatever it is about, except to this computer itself. Seen with build #39: "port
+    // unreachable" to two strangers' UDP packets, 16 s and 31 s after the start; Windows's own firewall had
+    // not loaded its rules yet, and permits these errors until then.
+    // Permitted are the two errors a router sends about a packet it passes on, for a computer that shares its
+    // connection: without the first, the others' connections hang. What is addressed to this computer never
+    // causes them.
+    for (const bool isV6 : {false, true}) {
+        Rule &silent = add(isV6, false, 0);
+        silent.layer = Layer::kErrorReplies;
+        silent.isPersistentToo = true;
+        // Too big: 3/4 (fragmentation needed), ICMPv6 2/0. Hop limit reached on the way: 11/0, ICMPv6 3/0.
+        for (const auto &[type, code] : {std::pair<uint16_t, uint16_t>(isV6 ? 2 : 3, isV6 ? 0 : 4),
+                                         std::pair<uint16_t, uint16_t>(isV6 ? 3 : 11, 0)}) {
+            Rule &router = add(isV6, true, 1);
+            router.layer = Layer::kErrorReplies;
+            router.isPersistentToo = true;
+            router.icmpTypeLow = router.icmpTypeHigh = type;
+            router.hasIcmpCode = true;
+            router.icmpCode = code;
+        }
     }
     return result;
 }

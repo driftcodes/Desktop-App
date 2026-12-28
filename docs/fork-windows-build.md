@@ -246,7 +246,9 @@ Emergency Connect is unchanged and never uses the proxy.
   Windows has its network up shortly before it applies the firewall's rules, and a few packets (DNS questions to
   the local resolver) got out at each start. The firewall now also has rules for that moment, which Windows
   itself ends; confirmed on restarts with build #38. While the firewall is on, a
-  connection from outside to a port nothing listens on gets no answer instead of a refusal.
+  connection from outside to a port nothing listens on gets no answer instead of a refusal. Build #39 still answered
+  UDP packets from outside with "port unreachable" (ICMP) in the first half minute of a start, until Windows's own
+  firewall was ready. These answers are now blocked as well; programs on this PC still get them from each other.
   **Going back to an older version:** the rules for the start of Windows are removed by the uninstaller of the
   version you leave, which the older installer runs by itself. To check, or to remove them by hand (as administrator):
   `powershell -ExecutionPolicy Bypass -File tools\fork-recovery\start-rules.ps1` (looks) and the same with `-Remove`.

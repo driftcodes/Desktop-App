@@ -356,7 +356,7 @@ bool UninstallPrev::uninstallOldVersion(const wstring &uninstallString, DWORD &l
 
     // This version's service takes over the rules for the first seconds of Windows. Not said, they would
     // be removed and be missing until it runs.
-    if (!::SetEnvironmentVariable(start_rules_update::kInstallerKnowsThem, L"1")) {
+    if (!::SetEnvironmentVariable(start_rules_update::kInstallerKnowsThem, start_rules_update::kRulesVersion)) {
         spdlog::warn("UninstallPrev::uninstallOldVersion: SetEnvironmentVariable failed ({})", ::GetLastError());
     }
     const auto res = Utils::instExec(sUnInstallString, L"/VERYSILENT", INFINITE, SW_HIDE, L"", &error);

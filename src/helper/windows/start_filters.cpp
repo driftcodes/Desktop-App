@@ -35,7 +35,9 @@ const std::vector<LayerInfo> &layers()
         {FWPM_LAYER_ALE_AUTH_CONNECT_V6, Layer::kPrograms, true},
         {FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, Layer::kPrograms, true},
         {FWPM_LAYER_INBOUND_TRANSPORT_V4_DISCARD, Layer::kUnanswered, false},
-        {FWPM_LAYER_INBOUND_TRANSPORT_V6_DISCARD, Layer::kUnanswered, true}};
+        {FWPM_LAYER_INBOUND_TRANSPORT_V6_DISCARD, Layer::kUnanswered, true},
+        {FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4, Layer::kErrorReplies, false},
+        {FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6, Layer::kErrorReplies, true}};
     return all;
 }
 
@@ -119,6 +121,10 @@ bool buildFilters(const start_rules::Rule &rule, const AppsIds &serviceHost, con
         conditions.back().matchType = FWP_MATCH_RANGE;
         conditions.back().conditionValue.rangeValue = &icmpTypes;
     }
+    if (rule.hasIcmpCode) {
+        conditions.push_back(condition(FWPM_CONDITION_ICMP_CODE, FWP_UINT16));
+        conditions.back().conditionValue.uint16 = rule.icmpCode;
+    }
     if (rule.isServiceHostOnly) {
         if (serviceHost.count() == 0) {
             spdlog::error("start_filters: the service host's identity is unknown; no permit without it");
@@ -150,7 +156,8 @@ bool buildFilters(const start_rules::Rule &rule, const AppsIds &serviceHost, con
         }
     }
     const bool isUnanswered = rule.layer == start_rules::Layer::kUnanswered;
-    if (isUnanswered) {
+    if (isUnanswered || (rule.layer == start_rules::Layer::kErrorReplies && !rule.isPermit)) {
+        // Not for this computer's own connections: a program learns from the refusal that nobody listens.
         conditions.push_back(condition(FWPM_CONDITION_FLAGS, FWP_UINT32));
         conditions.back().matchType = FWP_MATCH_FLAGS_NONE_SET;
         conditions.back().conditionValue.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;

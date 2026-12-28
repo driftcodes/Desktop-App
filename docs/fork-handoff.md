@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-28, live tests of build #38)** (section 11.25). Build #38 (`71729eae`) passed on the second VPS except
+**Latest (2026-12-28, live tests of build #39)** (section 11.26). Build #39 (`d15d0c02`) passed everything on the second
+VPS. On the main VPS the update from build #35 with Always On and a restart passed too, except that Windows answered two
+strangers' UDP packets with "port unreachable" in the first 31 s. Corrected, not built. **Next, on the user's word:
+build #40, the restart on the main VPS again, then its remaining tests** (the user at its console, a new snapshot). The
+main VPS has build #39. The Linux test suite is still required before a merge.
+
+**Earlier (2026-12-28, live tests of build #38)** (section 11.25). Build #38 (`71729eae`) passed on the second VPS except
 one leak without a proxy, stopped there: Always On let every program reach 1.1.1.1:443. Corrected, with the
 reviewer's three changes. **Next, approved by the reviewer and the user: build #39, its tests on the second VPS, then
 the main VPS** (it stays on build #35 until the user is at its console). The Linux test suite is still required before a merge.
@@ -2906,6 +2912,53 @@ device of the machine; its files are unchanged) and the Linux suite.
 runs; the fresh installation with Always On and two restarts again; that login, location latency and a connection
 without a proxy work with Always On on; the remote; SOCKS5 and Always On+ again.
 
+### 11.26 Build #39 live, and the ICMP errors of the first seconds (2026-12-28; not built)
+
+**Build #39 (`d15d0c02`), second VPS: no leak.** The update from #38 (its wide permits are gone 5.8 s after the update
+begins, without the app) and two restarts; a fresh installation with Always On and two restarts; first sign-in,
+connecting, reconnecting and location measurements under Always On without a proxy; the advanced `remote`; an imported
+profile; the app closed or ended; SOCKS5 with Always On and Always On+.
+
+**Two faults found there that are upstream's too, not changed.** A protocol chosen for one connection is lost when the
+network changes while connecting (`Engine::onNetworkChange`). Stealth and WStunnel cannot connect with an advanced
+`remote`: OpenVPN then dials the remote instead of the wrapper on this computer (`makeovpnfile.cpp`).
+
+**Main VPS, update from #35 with Always On and one restart.** All checks of the app passed and no program got out. The
+recording from the start of Windows shows two packets that should not leave: ICMP "port unreachable" (type 3 code 3) at 16.5
+and 31.0 s, each the answer to a stranger's UDP packet to a closed port. They tell the stranger that a computer is there; nothing
+of the user's is in them. The second VPS could not show it: only TCP to two ports reaches it from outside.
+
+**Cause.** The silent drop of 11.23 stops TCP resets, not ICMP errors: those pass a layer of their own
+(`FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4/V6`), without a program. Windows's own firewall blocks them there, but only once it
+has loaded its rules; until then Windows permits them.
+
+**Correction.** A third kind of rule in `start_rules.h` (`Layer::kErrorReplies`), boot-time and persistent like the silent drop,
+with the same installation, repair and removal: every ICMP error is blocked, except to this computer itself (a program
+still learns at once that nobody listens) and except the two a router sends about packets it passes on, "too big"
+(3/4, ICMPv6 2/0) and "hop limit reached" (11/0, ICMPv6 3/0), for a computer that shares its connection. 32 filters in
+all (24 boot-time, 8 persistent). After an update from #38 or #39 the service finds the set incomplete and replaces it,
+without the app.
+
+**Downgrade.** #38 and #39 remove these rules only in the layers they know, so with the new ones left behind they could
+not turn their firewall off. The installer's variable now carries the version of the rules it knows
+(`start_rules_update.h`: `kRulesVersion`, to be raised with every new layer); the uninstaller removes the rules unless the installer knows them all.
+
+**Checked, without a build (Windows, 2026-12-28).** `scopedpermits` (new: every type and code of both families; the
+installer's version) and `startfilters` (against Windows itself, in a transaction that is always aborted; it takes about
+95 s now); 15 deliberate breaks, all noticed. `rulesmigration`, `serviceregistry`, `networkvalidation`, `ovpnmsgparse` and
+`wireguardconfigwriter` pass; the installer's and the uninstaller's changed files compile. Not run here: the Linux suite.
+
+**Live, on the second VPS,** with a small program built from these sources. Answers to DNS questions whose sockets were
+already closed arrive like a stranger's packets, so the fault shows there after all. Four restarts, recorded from the
+start of Windows, only these rules in place, about 1470 such answers each: without the rules 5 and 3 "port unreachable" left the
+computer (2.4 to 4.0 s, IPv4 and IPv6), with them none, twice. With Windows running, the new filters are the ones that
+block, and programs on the computer itself are still refused at once. The service's own code: on, on again, a rule lost and
+put right, an older version's off, off. `start-rules.ps1` finds and removes all 32. **#39's own removal fails with them
+in place** (exit code 1, all 32 stay), hence the version in the installer's variable.
+
+**Still to show with a finished installer:** the update from #39, going back to #39, and the main VPS's restart, where
+strangers' packets arrive by themselves.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -2922,7 +2975,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-28, after the tests of build #38; supersedes the paragraphs below):** read section 1, section 4's
+**Current (2026-12-28, after the tests of build #39; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.26. Work on `phase3/throne-udp`; keep `adc34884` in its history.
+Build #40 only on the user's word; the main VPS only with the user at its console and a new snapshot. No PR, merge
+or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
+
+**Earlier (2026-12-28, after the tests of build #38):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.25. Work on `phase3/throne-udp`; keep `adc34884` in its history.
 Build #39 and its tests on the second VPS are authorized; the main VPS only with the user at its console. No PR, merge
 or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.

@@ -144,8 +144,8 @@ void runTests(HANDLE engine)
     VERIFY(state(engine) == RuleSetCheck::kMissing);
     VERIFY(start_filters::remove(engine));  // nothing there: still a success
 
-    // Two layers for each rule about programs (connecting and accepting), one for an unanswered packet, in
-    // force at the start and later.
+    // Two layers for each rule about programs (connecting and accepting), one for an unanswered packet and for
+    // an ICMP error; those are in force at the start and later.
     size_t expected = 0;
     size_t expectedPersistent = 0;
     for (const auto &rule : start_rules::rules()) {
@@ -164,7 +164,7 @@ void runTests(HANDLE engine)
     VERIFY(start_filters::ensure(engine));
     VERIFY(g_adds == static_cast<int>(expected) && g_deletes == 0);
     VERIFY(state(engine) == RuleSetCheck::kVerified);
-    VERIFY(start_filters::readBlocks(engine).size() == 6);
+    VERIFY(start_filters::readBlocks(engine).size() == 8);
     VERIFY(!start_filters::isRemoved(engine));
     std::map<UINT64, std::string> whole = installed(engine);
     VERIFY(whole.size() == expected);
@@ -173,9 +173,12 @@ void runTests(HANDLE engine)
     failNone();
     VERIFY(start_filters::ensure(engine) && g_adds == 0 && g_deletes == 0 && installed(engine) == whole);
 
-    // What Windows stored. Only the start of Windows is closed: nothing persistent but the silent drops.
+    // What Windows stored. Only the start of Windows is closed: nothing persistent but the silent drops and
+    // what is about ICMP errors.
     size_t bootTimeBlocks = 0;
     size_t silentDrops = 0;
+    size_t errorBlocks = 0;
+    size_t errorPermits = 0;
     for (const auto &[id, text] : whole) {
         FWPM_FILTER0 *filter = nullptr;
         if (!VERIFY(FwpmFilterGetById0(engine, id, &filter) == ERROR_SUCCESS)) {
@@ -184,11 +187,30 @@ void runTests(HANDLE engine)
         const bool isBootTime = (filter->flags & FWPM_FILTER_FLAG_BOOTTIME) != 0;
         const bool isPersistent = (filter->flags & FWPM_FILTER_FLAG_PERSISTENT) != 0;
         const bool isSilentDrop = filter->action.type == FWP_ACTION_CALLOUT_TERMINATING;
+        const bool isErrorV4 = filter->layerKey == FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4;
+        const bool isError = isErrorV4 || filter->layerKey == FWPM_LAYER_OUTBOUND_ICMP_ERROR_V6;
         VERIFY(isBootTime != isPersistent);
-        VERIFY(!isPersistent || isSilentDrop);
+        VERIFY(!isPersistent || isSilentDrop || isError);
         VERIFY((filter->flags & FWPM_FILTER_FLAG_DISABLED) == 0);
-        if (isSilentDrop) {
-            ++silentDrops;
+        if (isError && filter->action.type == FWP_ACTION_PERMIT) {
+            ++errorPermits;
+            // One type and one code, never a whole type.
+            UINT16 type = 0;
+            int code = -1;
+            for (UINT32 i = 0; i < filter->numFilterConditions; ++i) {
+                const FWPM_FILTER_CONDITION0 &c = filter->filterCondition[i];
+                if (c.fieldKey == FWPM_CONDITION_ICMP_TYPE && c.matchType == FWP_MATCH_RANGE &&
+                    c.conditionValue.rangeValue->valueLow.uint16 == c.conditionValue.rangeValue->valueHigh.uint16) {
+                    type = c.conditionValue.rangeValue->valueLow.uint16;
+                } else if (c.fieldKey == FWPM_CONDITION_ICMP_CODE && c.matchType == FWP_MATCH_EQUAL) {
+                    code = c.conditionValue.uint16;
+                }
+            }
+            VERIFY(filter->numFilterConditions == 2);
+            VERIFY(isErrorV4 ? (type == 3 && code == 4) || (type == 11 && code == 0) : (type == 2 || type == 3) && code == 0);
+        }
+        if (isSilentDrop || (isError && filter->action.type == FWP_ACTION_BLOCK)) {
+            ++(isSilentDrop ? silentDrops : errorBlocks);
             // Never for this computer's own connections.
             VERIFY(filter->numFilterConditions == 1 && filter->filterCondition[0].fieldKey == FWPM_CONDITION_FLAGS &&
                    filter->filterCondition[0].matchType == FWP_MATCH_FLAGS_NONE_SET &&
@@ -204,7 +226,7 @@ void runTests(HANDLE engine)
         VERIFY(enabled == text && start_filters::describe(*filter) != enabled);
         FwpmFreeMemory0((void **)&filter);
     }
-    VERIFY(bootTimeBlocks == 4 && silentDrops == 4);
+    VERIFY(bootTimeBlocks == 4 && silentDrops == 4 && errorBlocks == 4 && errorPermits == 8);
 
     // Each filter that goes missing, block or permit, is noticed; the next ensure() puts the whole set in.
     for (size_t i = 0; i < expected; ++i) {

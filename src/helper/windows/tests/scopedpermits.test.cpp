@@ -15,6 +15,7 @@
 #include "lan_rules.h"
 #include "scoped_permit_plan.h"
 #include "start_rules.h"
+#include "start_rules_update.h"
 #include "../common/protection_report.h"
 #include "../common/protection_report_io.h"
 #include "split_tunneling/filter_transaction.h"
@@ -1832,6 +1833,58 @@ bool passesStartRules(const StartPacket &p)
     return isPermit;
 }
 
+// Whether Windows may send this ICMP error to another computer.
+bool sendsErrorReply(bool isV6, uint16_t type, uint16_t code)
+{
+    int weight = -1;
+    bool isPermit = true;  // no rule: open
+    for (const auto &rule : start_rules::rules()) {
+        if (rule.layer != start_rules::Layer::kErrorReplies || rule.isV6 != isV6 ||
+            (rule.icmpTypeHigh != 0 && (type < rule.icmpTypeLow || type > rule.icmpTypeHigh)) ||
+            (rule.hasIcmpCode && code != rule.icmpCode)) {
+            continue;
+        }
+        VERIFY(rule.weight != weight || rule.isPermit == isPermit);
+        if (rule.weight > weight) {
+            weight = rule.weight;
+            isPermit = rule.isPermit;
+        }
+    }
+    return isPermit;
+}
+
+void testNoErrorRepliesToStrangers()
+{
+    // Seen in the recording of build #39: port unreachable, for UDP to closed ports.
+    VERIFY(!sendsErrorReply(false, 3, 3) && !sendsErrorReply(true, 1, 4));
+    // Every other error, but for the two of a router: what it passes on is too big, or has come too far.
+    int permitted = 0;
+    for (const bool isV6 : {false, true}) {
+        for (uint16_t type = 0; type < 256; ++type) {
+            for (uint16_t code = 0; code < 256; ++code) {
+                const bool isRouters = isV6 ? (type == 2 || type == 3) && code == 0 : (type == 3 && code == 4) || (type == 11 && code == 0);
+                if (sendsErrorReply(isV6, type, code) != isRouters) {
+                    VERIFY(!"an ICMP error that is wrongly sent or wrongly stopped");
+                }
+                permitted += isRouters;
+            }
+        }
+    }
+    VERIFY(permitted == 4);
+}
+
+void testInstallerMustKnowAllStartRules()
+{
+    using start_rules_update::doesInstallerKnowThem;
+    VERIFY(doesInstallerKnowThem(start_rules_update::kRulesVersion));  // this version's own installer
+    VERIFY(doesInstallerKnowThem(L"3") && doesInstallerKnowThem(L"10"));
+    // The first versions with such rules do not know the ICMP errors; earlier ones say nothing at all.
+    VERIFY(!doesInstallerKnowThem(L"1") && !doesInstallerKnowThem(L""));
+    for (const wchar_t *text : {L"0", L"-2", L"2x", L" 2", L"yes", L"99999999999999999999"}) {
+        VERIFY(!doesInstallerKnowThem(text));
+    }
+}
+
 void testFirstSecondsOfWindowsAreClosed()
 {
     constexpr uint8_t kTcp = 6, kUdp = 17, kIcmp = 1, kIcmpV6 = 58;
@@ -1878,16 +1931,20 @@ void testFirstSecondsOfWindowsAreClosed()
     VERIFY(!passesStartRules({"2001:db8::1", kUdp, 546, 547, true}));              // a DHCPv6 server elsewhere
     VERIFY(!passesStartRules({"ff02::1:2", kUdp, 546, 547, false}));               // another program
 
-    // Each family: a block without a condition, and no refusal for closed ports, that one also later.
+    // Each family: a block without a condition, and no refusal for closed ports, those also later.
     for (const bool isV6 : {false, true}) {
         int blocks = 0;
         int quiet = 0;
+        int silent = 0;
         for (const auto &rule : start_rules::rules()) {
             if (rule.isV6 != isV6) {
                 continue;
             }
             if (rule.layer == start_rules::Layer::kUnanswered) {
                 quiet += rule.isDefaultBlock() && rule.isPersistentToo ? 1 : 100;
+            } else if (rule.layer == start_rules::Layer::kErrorReplies) {
+                silent += rule.isDefaultBlock() ? 1 : 0;
+                VERIFY(rule.isPersistentToo && (rule.isDefaultBlock() || rule.isPermit));
             } else {
                 blocks += rule.isDefaultBlock() ? 1 : 0;
                 VERIFY(!rule.isPersistentToo);  // the main firewall has them; twice would outlive its changes
@@ -1896,7 +1953,7 @@ void testFirstSecondsOfWindowsAreClosed()
                 VERIFY(range.isValid() && range.isV6() == isV6);
             }
         }
-        VERIFY(blocks == 1 && quiet == 1);
+        VERIFY(blocks == 1 && quiet == 1 && silent == 1);
     }
 }
 
@@ -6068,6 +6125,8 @@ int main()
     testStartRulesAreCheckedLikeDefaultBlocks();
     testFiltersAreReplacedAllOrNone();
     testFirstSecondsOfWindowsAreClosed();
+    testNoErrorRepliesToStrangers();
+    testInstallerMustKnowAllStartRules();
     testFailedFirewallOffKeepsDnsBaseline();
     testLocalNetworkOfImportedProfiles();
     testEndpointInTheLocalNetwork();

@@ -24,6 +24,16 @@ using namespace std;
 wstring Uninstaller::UninstExeFile;
 bool Uninstaller::isSilent_ = false;
 
+// Whether this runs as part of an update to a version that can remove this version's rules for the start of
+// Windows.
+static bool doesInstallerKnowStartRules()
+{
+    wchar_t value[16] = {};
+    const DWORD length = ::GetEnvironmentVariable(start_rules_update::kInstallerKnowsThem, value, _countof(value));
+    // Longer than the buffer, it is not one of ours.
+    return length < _countof(value) && start_rules_update::doesInstallerKnowThem(wstring(value, length));
+}
+
 static bool deleteFile(const wstring &fileName)
 {
     return ::DeleteFile(fileName.c_str());
@@ -186,8 +196,8 @@ bool Uninstaller::RunSecondPhase()
     if (!isSilent_) {
         spdlog::info(L"turn off firewall: {}", path_for_installation);
         Utils::instExec(Path::append(path_for_installation, L"WindscribeService.exe"), L"-firewall_off", INFINITE, SW_HIDE);
-    } else if (::GetEnvironmentVariable(start_rules_update::kInstallerKnowsThem, nullptr, 0) == 0) {
-        // An update by a version that may not know them: it could not remove them later.
+    } else if (!doesInstallerKnowStartRules()) {
+        // An update by a version that may not know all of them: it could not remove them later.
         const auto result = Utils::instExec(Path::append(path_for_installation, L"WindscribeService.exe"),
                                             start_rules_update::kRemoveCommand, 30 * 1000, SW_HIDE);
         if (result.has_value() && result.value() == 0) {
