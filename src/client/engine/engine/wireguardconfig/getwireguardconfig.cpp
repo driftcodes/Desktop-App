@@ -85,7 +85,7 @@ void GetWireGuardConfig::onWgConfigsInitAnswer(wsnet::ApiRetCode serverApiRetCod
 {
     request_.reset();
 
-    if (serverApiRetCode == ServerApiRetCode::kFailoverFailed) {
+    if (serverApiRetCode == ServerApiRetCode::kFailoverFailed || serverApiRetCode == ServerApiRetCode::kCertificateError) {
         emit getWireGuardConfigAnswer(WireGuardConfigRetCode::kFailoverFailed, wireGuardConfig_);
         return;
     } else if (serverApiRetCode != ServerApiRetCode::kSuccess) {

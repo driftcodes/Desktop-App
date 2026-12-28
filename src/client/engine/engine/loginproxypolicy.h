@@ -13,26 +13,30 @@ namespace login_proxy {
 
 enum class LoginKind { kSession, kCredentials };
 
-// What a "no API connectivity" login result is reported as.
+// What a login that did not reach the servers is reported as. Review of c1c32a43, finding 3: the choice to
+// ignore certificate errors is offered only when a server's certificate was really refused (wsnet says so
+// since wsnet patch 0002), never for a failure whose cause is not known: after a yes the last login is
+// sent again unprotected, a password, a 2FA code or a signup included.
 enum class NoApiConnectivityError {
-    kBlockedByProxy,      // the proxy setting is invalid: say so (no SSL prompt)
-    kSslError,            // as before: offer to ignore SSL errors
-    kNoApiConnectivity    // as before, SSL errors already ignored
+    kBlockedByProxy,      // the proxy setting is invalid: say so
+    kCertificateError,    // a certificate was refused: offer to ignore certificate errors
+    kNoApiConnectivity    // no connection to the servers
 };
 
-inline NoApiConnectivityError mapNoApiConnectivity(bool isProxyEnabled, bool isProxyValid, bool isIgnoringSslErrors)
+inline NoApiConnectivityError mapNoApiConnectivity(bool isProxyEnabled, bool isProxyValid, bool isCertificateRefused,
+                                                   bool isIgnoringSslErrors)
 {
     if (isProxyEnabled && !isProxyValid) {
         return NoApiConnectivityError::kBlockedByProxy;
     }
-    return isIgnoringSslErrors ? NoApiConnectivityError::kNoApiConnectivity : NoApiConnectivityError::kSslError;
+    return isCertificateRefused && !isIgnoringSslErrors ? NoApiConnectivityError::kCertificateError
+                                                        : NoApiConnectivityError::kNoApiConnectivity;
 }
 
 // Phase 2.1 (from the reboot): a valid proxy that does not answer (not running, refused) gave the same
 // "SSL error" prompt. Before a "no API connectivity" result through a valid proxy is reported, the
 // engine checks whether the proxy accepts a TCP connection. Only a confirmed failure is reported as the
-// proxy's: a proxy that answers, or one that could not be checked, keeps the result as before
-// (certificate validation and the "ignore SSL errors" choice are unchanged).
+// proxy's; otherwise it stays a connection error.
 enum class ProxyReachability {
     kNotChecked,    // no proxy, an invalid one, or one given by host name (not resolved directly)
     kReachable,     // it accepted a TCP connection
@@ -109,7 +113,7 @@ enum class InitialCheckOutcome {
                          // is reported; the session login is tried once with the new settings
     kReportUnreachable,  // the proxy did not answer
     kProxyAnswers,       // the proxy answers now (T0 R3): a session login is tried again (onProxyAnswers)
-    kReportAsBefore      // the check could not tell: the usual no-API report
+    kReportNoApiConnectivity  // the check could not tell: no connection to the servers
 };
 inline InitialCheckOutcome initialCheckOutcome(const InitialCheckTicket &started, const InitialCheckTicket &now,
                                                ProxyReachability reachability)
@@ -124,7 +128,7 @@ inline InitialCheckOutcome initialCheckOutcome(const InitialCheckTicket &started
         return InitialCheckOutcome::kReportUnreachable;
     }
     return reachability == ProxyReachability::kReachable ? InitialCheckOutcome::kProxyAnswers
-                                                         : InitialCheckOutcome::kReportAsBefore;
+                                                         : InitialCheckOutcome::kReportNoApiConnectivity;
 }
 // A periodic check's result may make the waiting retry now only when it is the current wait's.
 inline bool isPollResultCurrent(const ProxyCheckTicket &started, const ProxyCheckTicket &now, bool isWaitingForReachable)
@@ -176,12 +180,12 @@ inline bool shouldResetFailoverBeforeSend(const LoginAttempt &attempt)
 struct AnswerDecision
 {
     enum class Action {
-        kReportAsBefore,         // not a session login (or not known which): unchanged
-        kRetryLater,             // the session login again after waitMs, nothing is reported yet
-        kReportNoApiConnectivity // the retries are used up: no connection to the servers. Not an SSL
-                                 // error: ignoring certificates is not offered for it
+        kReportNoApiConnectivity, // no connection to the servers: credentials, a result that is not known
+                                  // to be the saved session's, or the retries are used up. Not a
+                                  // certificate error: ignoring those is not offered for it
+        kRetryLater               // the session login again after waitMs, nothing is reported yet
     };
-    Action action = Action::kReportAsBefore;
+    Action action = Action::kReportNoApiConnectivity;
     int waitMs = 0;
 };
 
@@ -260,7 +264,6 @@ public:
         }
         constexpr int kWaitsMs[] = {3000, 10000, 30000};
         if (timedRetries_ >= 3) {
-            decision.action = AnswerDecision::Action::kReportNoApiConnectivity;
             return decision;
         }
         decision.action = AnswerDecision::Action::kRetryLater;

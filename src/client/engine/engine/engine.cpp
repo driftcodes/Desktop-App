@@ -3416,6 +3416,8 @@ void Engine::onApiResourcesManagerLoginFailed(LoginResult loginResult, const QSt
             return;
         }
         reportNoApiConnectivity(isResultTaken, attempt, isUnambiguous, true);
+    } else if (loginResult == LoginResult::kSslError) {
+        reportCertificateError();
     } else if (loginResult == LoginResult::kIncorrectJson) {
         emit loginError(LoginResult::kIncorrectJson, QString());
         tryLoginNextConnectOrDisconnect_ = true;
@@ -3463,7 +3465,7 @@ bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::Lo
     if (!isResultTaken) {
         // No login in flight: one from before a logout (wsnet normally drops those).
         const types::ProxySettings proxy = requestProxySettings();
-        if (login_proxy::mapNoApiConnectivity(proxy.isProxyEnabled(), proxy.isValid(), ignoreSslErrors_) ==
+        if (login_proxy::mapNoApiConnectivity(proxy.isProxyEnabled(), proxy.isValid(), false, ignoreSslErrors_) ==
             login_proxy::NoApiConnectivityError::kBlockedByProxy) {
             qCInfo(LOG_BASIC) << "A login started before the logout was blocked by the proxy settings; ignored";
             return true;
@@ -3471,7 +3473,7 @@ bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::Lo
         return false;
     }
     // Judged by the proxy the attempt started with, not the one set now.
-    if (login_proxy::mapNoApiConnectivity(attempt.isProxyBlocked, !attempt.isProxyBlocked, ignoreSslErrors_) !=
+    if (login_proxy::mapNoApiConnectivity(attempt.isProxyBlocked, !attempt.isProxyBlocked, false, ignoreSslErrors_) !=
         login_proxy::NoApiConnectivityError::kBlockedByProxy) {
         return false;
     }
@@ -3537,7 +3539,7 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
     // The attempt stays in flight while its login or signup follows (with the token, or after a
     // captcha); every other outcome here is its final result.
     const bool isFinal = loginResult == LoginResult::kNoConnectivity || loginResult == LoginResult::kNoApiConnectivity ||
-                         loginResult == LoginResult::kIncorrectJson;
+                         loginResult == LoginResult::kSslError || loginResult == LoginResult::kIncorrectJson;
     login_proxy::LoginAttempt attempt;
     bool isUnambiguous = false;
     const bool isResultTaken = isFinal && takeLoginResult(attempt, isUnambiguous);
@@ -3552,6 +3554,8 @@ void Engine::onApiResourcesManagerAuthTokenFinished(LoginResult loginResult)
             return;
         }
         reportNoApiConnectivity(isResultTaken, attempt, isUnambiguous, false);
+    } else if (loginResult == LoginResult::kSslError) {
+        reportCertificateError();
     } else if (loginResult == LoginResult::kIncorrectJson) {
         emit loginError(LoginResult::kIncorrectJson, QString());
     } else {
@@ -4133,6 +4137,20 @@ QString Engine::proxyCheckAddress() const
                                                                  proxy.address().toStdString(), !address.isNull()));
 }
 
+void Engine::reportCertificateError()
+{
+    updateDiagnosticProxyState();
+    if (connectivityDiagnostic_)
+        connectivityDiagnostic_->run();
+    // A server's certificate was refused (through a proxy or directly): the one case in which ignoring
+    // certificate errors is offered. Nothing is sent again without the user's yes. Already ignored (the
+    // choice was made while the request was under way): no question.
+    const bool isOffered = login_proxy::mapNoApiConnectivity(false, true, true, ignoreSslErrors_) ==
+                           login_proxy::NoApiConnectivityError::kCertificateError;
+    qCWarning(LOG_BASIC) << "Login failed: a server's certificate was refused";
+    emit loginError(isOffered ? LoginResult::kSslError : LoginResult::kNoApiConnectivity, QString());
+}
+
 void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::LoginAttempt &attempt, bool isUnambiguous,
                                      bool isLoginFailedPath)
 {
@@ -4143,19 +4161,19 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
     if (connectivityDiagnostic_)
         connectivityDiagnostic_->run();
 
-    const auto reportAsBefore = [this, isLoginFailedPath]() {
-        if (ignoreSslErrors_) {
-            emit loginError(LoginResult::kNoApiConnectivity, QString());
-            if (isLoginFailedPath) {
-                tryLoginNextConnectOrDisconnect_ = true;
-            }
-        } else {
-            emit loginError(LoginResult::kSslError, QString());
+    // What is made again on the next connection or disconnection is the saved session's login, so not after
+    // the user's own credentials.
+    const bool isTriedNextTime =
+        isLoginFailedPath && !(isResultTaken && attempt.kind == login_proxy::LoginKind::kCredentials);
+    const auto report = [this, isTriedNextTime]() {
+        emit loginError(LoginResult::kNoApiConnectivity, QString());
+        if (isTriedNextTime) {
+            tryLoginNextConnectOrDisconnect_ = true;
         }
     };
     const QString address = proxyCheckAddress();
     if (address.isEmpty()) {
-        reportAsBefore();
+        report();
         return;
     }
     // Checked first: the result is reported when the check ends (within its time limit). A logout or a
@@ -4164,7 +4182,7 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
     // revision, and checked before either result is reported.
     const login_proxy::InitialCheckTicket started = initialCheckTicket();
     checkProxyReachability(address, requestProxySettings().getPort(),
-                           [this, reportAsBefore, started, isResultTaken, attempt,
+                           [this, report, started, isResultTaken, attempt,
                             isUnambiguous](login_proxy::ProxyReachability reachability) {
         switch (login_proxy::initialCheckOutcome(started, initialCheckTicket(), reachability)) {
         case login_proxy::InitialCheckOutcome::kIgnore:
@@ -4199,17 +4217,12 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
                 });
                 return;
             }
-            if (decision.action == login_proxy::AnswerDecision::Action::kReportNoApiConnectivity) {
-                qCWarning(LOG_BASIC) << "The servers could not be reached through the proxy";
-                emit loginError(LoginResult::kNoApiConnectivity, QString());
-                tryLoginNextConnectOrDisconnect_ = true;
-                return;
-            }
-            reportAsBefore();
+            qCWarning(LOG_BASIC) << "The servers could not be reached through the proxy";
+            report();
             return;
         }
-        case login_proxy::InitialCheckOutcome::kReportAsBefore:
-            reportAsBefore();
+        case login_proxy::InitialCheckOutcome::kReportNoApiConnectivity:
+            report();
             return;
         case login_proxy::InitialCheckOutcome::kReportUnreachable:
             break;

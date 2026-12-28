@@ -1,17 +1,21 @@
-﻿# Builds and runs the ServerAPI tests (run #32, N1) on Windows with MSVC.
+﻿# Builds and runs the ServerAPI tests (run #32, N1; certificate failures) on Windows with MSVC.
 #
 # Compiles wsnet's ServerAPI, ServerAPI_impl, FailoverProbeExecutor and BaseRequest from the wsnet
-# source at the pinned commit (cmake/fetch_wsnet.cmake) with a fake HTTP layer; no network is used.
+# source at the pinned commit (cmake/fetch_wsnet.cmake) with the patches in cmake/wsnet-patches applied:
+#   serverapi_tests    with a fake HTTP layer; no network is used;
+#   certificate_tests  with ApiResourcesManager and the real curl layer, against a TLS server of its own
+#                      on 127.0.0.1.
 # Needs: Visual Studio 2022 (vcvars64.bat), the vcpkg tree the app is built with (boost, spdlog, fmt,
-# rapidjson, skyr-url, OpenSSL, ADVobfuscator).
+# rapidjson, skyr-url, OpenSSL, libcurl, ADVobfuscator).
 #
-# Usage: tools\wsnet-serverapi-tests\run_tests.ps1 -WsnetSrc <wsnet source at the pinned commit>
-#            [-Vcpkg <installed triplet dir>] [-Work <scratch dir>]
+# Usage: tools\wsnet-serverapi-tests\run_tests.ps1 -WsnetSrc <patched wsnet source>
+#            [-Vcpkg <installed triplet dir>] [-Work <scratch dir>] [-Only <test name>]
 # Does not build anything in build/.
 param(
     [Parameter(Mandatory = $true)][string]$WsnetSrc,
     [string]$Vcpkg = 'C:\vcpkg\installed-ws-x64-windows-static-release\ws-x64-windows-static-release',
-    [string]$Work = (Join-Path $env:TEMP 'wsnet-serverapi-tests')
+    [string]$Work = (Join-Path $env:TEMP 'wsnet-serverapi-tests'),
+    [string]$Only = ''    # one of the two, by name
 )
 $ErrorActionPreference = 'Stop'
 $WsnetSrc = (Resolve-Path $WsnetSrc).Path
@@ -22,8 +26,7 @@ if (-not $vcvars) { throw 'vcvars64.bat (Visual Studio 2022) not found' }
 New-Item -ItemType Directory -Force $Work | Out-Null
 
 $w = Join-Path $WsnetSrc 'src'
-$sources = @(
-    "$here\session_retry_failover.test.cpp",
+$common = @(
     "$w\api\serverapi\serverapi.cpp",
     "$w\api\serverapi\serverapi_impl.cpp",
     "$w\api\serverapi\failoverprobeexecutor.cpp",
@@ -38,15 +41,41 @@ $sources = @(
     "$w\utils\utils.cpp",
     "$w\utils\crypto_utils.cpp",
     "$w\utils\wsnet_logger.cpp"
-) | ForEach-Object { '"' + $_ + '"' }
-$includes = @($w, "$w\failover", "$w\api", "$WsnetSrc\include\wsnet", "$WsnetSrc\include", "$Vcpkg\include", "$repo\src\client\engine") |
+)
+$certificate = @(
+    "$w\apiresourcesmanager\apiresourcesmanager.cpp",
+    "$w\apiresourcesmanager\inventoryparser.cpp",
+    "$w\apiresourcesmanager\sessionstatus.cpp",
+    "$w\httpnetworkmanager\curlnetworkmanager.cpp",
+    "$w\utils\requesterror.cpp"
+)
+$includes = @("$here\stub", $w, "$w\failover", "$w\api", "$WsnetSrc\include\wsnet", "$WsnetSrc\include", "$Vcpkg\include", "$repo\src\client\engine",
+              "$repo\src\client\client-common", "$repo\src\client\frontend\frontend-common\backend",
+              "$Vcpkg\include\Qt6", "$Vcpkg\include\Qt6\QtCore") |
     ForEach-Object { '/I"' + $_ + '"' }
 $libs = @('skyr-url.lib', 'spdlog.lib', 'fmt.lib', 'libssl.lib', 'libcrypto.lib', 'ws2_32.lib', 'crypt32.lib', 'user32.lib', 'advapi32.lib', 'bcrypt.lib')
 
-$cmd = "call `"$($vcvars.FullName)`" >nul && cd /d `"$Work`" && cl /nologo /std:c++17 /EHsc /utf-8 /permissive- /Zc:__cplusplus /MT /O1 /bigobj /W3 /wd4996 " +
-       "/D_WIN32_WINNT=0x0A00 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DSPDLOG_COMPILED_LIB /DSPDLOG_FMT_EXTERNAL /DBOOST_ALL_NO_LIB " +
-       ($includes -join ' ') + ' ' + ($sources -join ' ') + " /Fe:serverapi_tests.exe /link /LIBPATH:`"$Vcpkg\lib`" " + ($libs -join ' ')
-cmd /c $cmd
-if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-& (Join-Path $Work 'serverapi_tests.exe')
-exit $LASTEXITCODE
+$failed = 0
+foreach ($test in @(
+        @{ Name = 'serverapi_tests'; Sources = @("$here\session_retry_failover.test.cpp") + $common; Libs = @() },
+        @{ Name = 'certificate_tests'; Sources = @("$here\certificate_failure.test.cpp") + $common + $certificate
+           Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') })) {
+    if ($Only -and $Only -ne $test.Name) { continue }
+    $dir = Join-Path $Work $test.Name
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $sources = $test.Sources | ForEach-Object { '"' + $_ + '"' }
+    # The command line is long: passed to cl in a response file.
+    $arguments = @('/nologo', '/MP', '/std:c++17', '/EHsc', '/utf-8', '/permissive-', '/Zc:__cplusplus', '/MT', '/O1', '/bigobj', '/W3', '/wd4996',
+                   '/D_WIN32_WINNT=0x0A00', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', '/DBOOST_ALL_NO_LIB',
+                   '/DCURL_STATICLIB', '/DCARES_STATICLIB', ('/DWSNET_TEST_SOURCE_DIR="\"' + $WsnetSrc.Replace('\', '/') + '\""')) + $includes + $sources +
+                 @("/Fe:$($test.Name).exe")
+    [IO.File]::WriteAllLines((Join-Path $dir 'cl.rsp'), $arguments)
+    cmd /c "call `"$($vcvars.FullName)`" >nul && cd /d `"$dir`" && cl @cl.rsp /link /LIBPATH:`"$Vcpkg\lib`" $(($test.Libs + $libs) -join ' ') >build.log 2>&1"
+    if ($LASTEXITCODE -ne 0) {
+        Get-Content (Join-Path $dir 'build.log') | Select-String ' error |fatal' | Select-Object -First 40 | ForEach-Object { $_.Line }
+        throw "build of $($test.Name) failed ($LASTEXITCODE)"
+    }
+    & (Join-Path $dir "$($test.Name).exe")
+    if ($LASTEXITCODE -ne 0) { $failed = 1 }
+}
+exit $failed

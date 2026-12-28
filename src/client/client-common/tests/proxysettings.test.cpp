@@ -229,21 +229,27 @@ void TestProxySettings::testInvalidProxyLoginIsNotAnSslError()
     using login_proxy::NoApiConnectivityError;
     const types::ProxySettings invalid = make(PROXY_OPTION_SOCKS, "not-an-ip", 1080);
     QVERIFY(invalid.isProxyEnabled() && !invalid.isValid());
-    // Before: kSslError (the "ignore SSL errors" prompt), which cannot help.
-    QVERIFY(login_proxy::mapNoApiConnectivity(invalid.isProxyEnabled(), invalid.isValid(), false) ==
-            NoApiConnectivityError::kBlockedByProxy);
-    QVERIFY(login_proxy::mapNoApiConnectivity(invalid.isProxyEnabled(), invalid.isValid(), true) ==
-            NoApiConnectivityError::kBlockedByProxy);
-    // A valid proxy, or none: unchanged (genuine certificate handling is kept).
+    // Before: the "ignore SSL errors" prompt, which cannot help.
+    for (bool isRefused : {false, true}) {
+        for (bool isIgnoring : {false, true}) {
+            QVERIFY(login_proxy::mapNoApiConnectivity(invalid.isProxyEnabled(), invalid.isValid(), isRefused, isIgnoring) ==
+                    NoApiConnectivityError::kBlockedByProxy);
+        }
+    }
+    // A valid proxy, or none (review of c1c32a43, finding 3): the prompt only for a certificate that was
+    // really refused, and only while certificate errors are not ignored yet.
     const types::ProxySettings valid = make(PROXY_OPTION_HTTP, "192.0.2.10", 8080);
     QVERIFY(valid.isValid());
-    QVERIFY(login_proxy::mapNoApiConnectivity(valid.isProxyEnabled(), valid.isValid(), false) ==
-            NoApiConnectivityError::kSslError);
-    QVERIFY(login_proxy::mapNoApiConnectivity(valid.isProxyEnabled(), valid.isValid(), true) ==
-            NoApiConnectivityError::kNoApiConnectivity);
     const types::ProxySettings none;
-    QVERIFY(login_proxy::mapNoApiConnectivity(none.isProxyEnabled(), none.isValid(), false) ==
-            NoApiConnectivityError::kSslError);
+    for (const types::ProxySettings &proxy : {valid, none}) {
+        const auto map = [&proxy](bool isRefused, bool isIgnoring) {
+            return login_proxy::mapNoApiConnectivity(proxy.isProxyEnabled(), proxy.isValid(), isRefused, isIgnoring);
+        };
+        QVERIFY(map(false, false) == NoApiConnectivityError::kNoApiConnectivity);
+        QVERIFY(map(false, true) == NoApiConnectivityError::kNoApiConnectivity);
+        QVERIFY(map(true, false) == NoApiConnectivityError::kCertificateError);
+        QVERIFY(map(true, true) == NoApiConnectivityError::kNoApiConnectivity);
+    }
 }
 
 void TestProxySettings::testSessionLoginRetriedOnceAfterFix()
@@ -1177,7 +1183,8 @@ void TestProxySettings::testCredentialsNeverRetriedWhileProxyAnswers()
         login_proxy::SessionLoginRecovery recovery;  // a password, a 2FA code or a signup
         recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
         QVERIFY(recovery.onResult(attempt, isUnambiguous));
-        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportAsBefore);
+        // review of c1c32a43, finding 3: a connection error, not the certificate question
+        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportNoApiConnectivity);
         QVERIFY(!recovery.isPending());
     }
     {
@@ -1185,14 +1192,14 @@ void TestProxySettings::testCredentialsNeverRetriedWhileProxyAnswers()
         recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
         recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
         QVERIFY(recovery.onResult(attempt, isUnambiguous));
-        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportAsBefore);
+        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportNoApiConnectivity);
         QVERIFY(!recovery.isPending());
     }
     {
         login_proxy::SessionLoginRecovery recovery;  // started with an invalid proxy
         recovery.onLoginStarted(login_proxy::LoginKind::kSession, true);
         QVERIFY(recovery.onResult(attempt, isUnambiguous));
-        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportAsBefore);
+        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportNoApiConnectivity);
         QVERIFY(!recovery.isPending());
     }
 }
@@ -1431,9 +1438,9 @@ void TestProxySettings::testInitialCheckBoundToLoginAndProxyRevision()
     QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kUnreachable) ==
             InitialCheckOutcome::kReportUnreachable);
     QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kReachable) ==
-            InitialCheckOutcome::kProxyAnswers);  // T0 R3: no longer reported as an SSL error at once
+            InitialCheckOutcome::kProxyAnswers);
     QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kNotChecked) ==
-            InitialCheckOutcome::kReportAsBefore);
+            InitialCheckOutcome::kReportNoApiConnectivity);
 }
 
 void TestProxySettings::testSettingsChangedDuringInitialCheckRetriesOnce()

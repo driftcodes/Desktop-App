@@ -173,7 +173,32 @@ callers relies on the pinned IP for security (TLS still verifies the host name):
 | wsnet `pingmanager/pingmethod_http.cpp` | HTTP latency ping of a server IP | measures through the proxy to the ping host name |
 | engine `connectivitydiagnostic/httpprobes.cpp` | diagnostic probes forced to an A/AAAA address | the probe goes through the proxy by host name |
 
+## 0002-certificate-refusal-is-reported.patch
+
+Upstream reports every failed search for an API server with one code (`kFailoverFailed`, for a login
+`LoginResult::kNoApiConnectivity`), whether nothing could be reached or a server answered with a
+certificate that is not trusted. `LoginResult::kSslError` exists there but is never returned. The app
+could not tell the two apart and offered to ignore certificate errors for both.
+
+- `WSNetRequestError::isCertificateError()`: curl refused the server's certificate
+  (`CURLE_PEER_FAILED_VERIFICATION` and the issuer, status and pinned-key errors). A handshake that
+  was cut off or reset (`CURLE_SSL_CONNECT_ERROR`) is not one: it says nothing about the certificate.
+- `ServerApiRetCode::kCertificateError` replaces `kFailoverFailed` (and `kNoNetworkConnection` at the
+  end of a search) when a server tried in this search was refused for its certificate, the later
+  requests answered from the retained failed state included. It is forgotten together with the failed
+  servers (`resetFailover()`, or a new round after an earlier success).
+- For a login, signup or auth token request it becomes `LoginResult::kSslError`.
+
+Which servers are tried, in which order and how often is unchanged, and so is certificate checking.
+One server refused for its certificate is enough even if the others could not be reached: the result
+then says that not everything was merely out of reach.
+
 ## Tests
+
+`tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
+`ServerAPI`, its search and request classes: against a fake HTTP layer (`session_retry_failover.test.cpp`),
+and with `ApiResourcesManager` and a real libcurl against a TLS server of its own on 127.0.0.1
+(`certificate_failure.test.cpp`: trusted, untrusted, wrong host name, cut-off handshake, closed port).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)

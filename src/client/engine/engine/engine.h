@@ -615,10 +615,12 @@ private:
     // Phase 2.1: a "no API connectivity" result that was not blocked by an invalid proxy. Through a
     // valid proxy given by IP address, the proxy is checked first (a TCP connection, nothing else): one
     // that does not answer is reported as such, and the session login is made again once when it
-    // answers. Otherwise reported as before (SSL prompt, or no API connectivity). isLoginFailedPath:
-    // from onApiResourcesManagerLoginFailed (not the auth token result).
+    // answers. Otherwise a connection error. isLoginFailedPath: from onApiResourcesManagerLoginFailed (not
+    // the auth token result).
     void reportNoApiConnectivity(bool isResultTaken, const login_proxy::LoginAttempt &attempt, bool isUnambiguous,
                                  bool isLoginFailedPath);
+    // A server's certificate was refused: the only result for which ignoring that is offered.
+    void reportCertificateError();
     // The address the proxy check connects to (empty: not checked; see login_proxy::proxyCheckAddress).
     QString proxyCheckAddress() const;
     // One TCP connection attempt to the proxy, bounded; done is called once, on the engine thread.

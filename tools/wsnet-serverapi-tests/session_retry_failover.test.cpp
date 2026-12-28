@@ -13,7 +13,9 @@
 //  - the retry granted by SessionLoginRecovery resets the failover first, and its session request
 //    then really goes out (the fake sees a new Session request) and succeeds;
 //  - a request already waiting for a probe is not lost by the reset: it is answered too;
-//  - a login of the user's own, a login blocked by an invalid proxy and a second retry do not reset.
+//  - a login of the user's own, a login blocked by an invalid proxy and a second retry do not reset;
+//  - patch 0002: a refused certificate is reported as such, never as servers out of reach, for as long
+//    as the search remembers it, and nothing else is reported that way.
 
 #include <atomic>
 #include <chrono>
@@ -54,18 +56,22 @@ int g_failures = 0;
         }                                                                                  \
     } while (0)
 
+enum class Answer { kOk, kRefused, kCertificate, kNoNetwork };
+
 class FakeError : public WSNetRequestError
 {
 public:
-    explicit FakeError(bool ok) : ok_(ok) {}
+    explicit FakeError(Answer answer) : answer_(answer), ok_(answer == Answer::kOk) {}
     bool isSuccess() const override { return ok_; }
     bool isDnsError() const override { return false; }
     bool isCurlError() const override { return !ok_; }
     std::string toString() const override { return ok_ ? "ok" : "connect refused (fake)"; }
-    bool isNoNetworkError() const override { return false; }  // the proxy refused: not "offline"
+    bool isNoNetworkError() const override { return answer_ == Answer::kNoNetwork; }  // a refusing proxy is not "offline"
+    bool isCertificateError() const override { return answer_ == Answer::kCertificate; }
     int httpResponseCode() const override { return ok_ ? 200 : 0; }
 
 private:
+    Answer answer_;
     bool ok_;
 };
 
@@ -102,15 +108,15 @@ public:
             urls_.push_back(url);
         }
         auto cb = std::make_shared<CancelableCallback<WSNetHttpNetworkManagerFinishedCallback>>(finished);
-        const bool up = serverUp_.load();
+        const Answer answer = answers_[url.find("api1.") != std::string::npos ? 1 : 0].load();
         auto timer = std::make_shared<boost::asio::steady_timer>(io_, std::chrono::milliseconds(delayMs_.load()));
-        timer->async_wait([timer, cb, requestId, up, url](const boost::system::error_code &) {
-            if (!up) {
-                cb->call(requestId, 1u, std::make_shared<FakeError>(false), std::string());
+        timer->async_wait([timer, cb, requestId, answer, url](const boost::system::error_code &) {
+            if (answer != Answer::kOk) {
+                cb->call(requestId, 1u, std::make_shared<FakeError>(answer), std::string());
             } else if (url.find("MyIp") != std::string::npos) {
-                cb->call(requestId, 1u, std::make_shared<FakeError>(true), std::string(R"({"data":{"user_ip":"192.0.2.1"}})"));
+                cb->call(requestId, 1u, std::make_shared<FakeError>(Answer::kOk), std::string(R"({"data":{"user_ip":"192.0.2.1"}})"));
             } else {
-                cb->call(requestId, 1u, std::make_shared<FakeError>(true), std::string(R"({"data":{"session_auth_hash":"x"}})"));
+                cb->call(requestId, 1u, std::make_shared<FakeError>(Answer::kOk), std::string(R"({"data":{"session_auth_hash":"x"}})"));
             }
         });
         return cb;
@@ -120,7 +126,13 @@ public:
     std::shared_ptr<WSNetCancelableCallback> setWhitelistIpsCallback(WSNetHttpNetworkManagerWhitelistIpsCallback) override { return nullptr; }
     std::shared_ptr<WSNetCancelableCallback> setWhitelistSocketsCallback(WSNetHttpNetworkManagerWhitelistSocketsCallback) override { return nullptr; }
 
-    void setServerUp(bool up) { serverUp_ = up; }
+    void setServerUp(bool up) { setAnswers(up ? Answer::kOk : Answer::kRefused, up ? Answer::kOk : Answer::kRefused); }
+    // Of the first failover's domain and the second's.
+    void setAnswers(Answer first, Answer second)
+    {
+        answers_[0] = first;
+        answers_[1] = second;
+    }
     void setDelayMs(int ms) { delayMs_ = ms; }
     size_t count()
     {
@@ -141,7 +153,7 @@ private:
     boost::asio::io_context &io_;
     std::mutex m_;
     std::vector<std::string> urls_;
-    std::atomic<bool> serverUp_{false};
+    std::atomic<Answer> answers_[2] = {Answer::kRefused, Answer::kRefused};
     std::atomic<int> delayMs_{20};
 };
 
@@ -397,6 +409,67 @@ void testWhatDoesNotReset()
     std::printf("%s no reset for the user's own logins, a second retry, a blocked proxy or after a logout\n", g_failures == start ? "ok  " : "FAIL");
 }
 
+ServerApiRetCode sessionResult(Rig &rig)
+{
+    std::shared_ptr<WSNetCancelableCallback> keep;
+    auto f = sendSession(*rig.api, &keep);
+    ServerApiRetCode code{};
+    VERIFY(waitFor(f, code));
+    return code;
+}
+
+void testRefusedCertificateIsReported()
+{
+    const int start = g_failures;
+    // Whichever server's certificate was refused, and whatever stopped the other one.
+    for (const auto &[first, second] : {std::pair{Answer::kCertificate, Answer::kCertificate}, std::pair{Answer::kCertificate, Answer::kRefused},
+                                        std::pair{Answer::kRefused, Answer::kCertificate}, std::pair{Answer::kCertificate, Answer::kNoNetwork}}) {
+        Rig rig;
+        rig.http.setAnswers(first, second);
+        VERIFY(sessionResult(rig) == ServerApiRetCode::kCertificateError);
+    }
+    std::printf("%s a refused certificate is reported, not servers out of reach\n", g_failures == start ? "ok  " : "FAIL");
+}
+
+void testOnlyACertificateIsReportedAsOne()
+{
+    const int start = g_failures;
+    {
+        Rig rig;
+        rig.http.setAnswers(Answer::kRefused, Answer::kRefused);
+        VERIFY(sessionResult(rig) == ServerApiRetCode::kFailoverFailed);
+    }
+    {
+        Rig rig;
+        rig.http.setAnswers(Answer::kNoNetwork, Answer::kNoNetwork);
+        VERIFY(sessionResult(rig) == ServerApiRetCode::kNoNetworkConnection);
+    }
+    {
+        Rig rig;  // the next server is reached: the refused one does not matter
+        rig.http.setAnswers(Answer::kCertificate, Answer::kOk);
+        VERIFY(sessionResult(rig) == ServerApiRetCode::kSuccess);
+    }
+    std::printf("%s other failures are not reported as a certificate error\n", g_failures == start ? "ok  " : "FAIL");
+}
+
+void testCertificateErrorLastsAsLongAsTheSearchRemembersIt()
+{
+    const int start = g_failures;
+    Rig rig;
+    rig.http.setAnswers(Answer::kCertificate, Answer::kRefused);
+    VERIFY(sessionResult(rig) == ServerApiRetCode::kCertificateError);
+    // The retained failed state answers without sending; it is still about the certificate.
+    const size_t before = rig.http.count();
+    rig.http.setAnswers(Answer::kRefused, Answer::kRefused);
+    VERIFY(sessionResult(rig) == ServerApiRetCode::kCertificateError);
+    VERIFY(rig.http.count() == before);
+    // A new search starts without it.
+    rig.api->resetFailover();
+    VERIFY(sessionResult(rig) == ServerApiRetCode::kFailoverFailed);
+    VERIFY(rig.http.count() > before);
+    std::printf("%s a certificate error lasts until the search starts afresh\n", g_failures == start ? "ok  " : "FAIL");
+}
+
 } // namespace
 
 int main()
@@ -408,6 +481,9 @@ int main()
     testRetryResetsAndReallySends();
     testQueuedRequestSurvivesReset();
     testWhatDoesNotReset();
+    testRefusedCertificateIsReported();
+    testOnlyACertificateIsReportedAsOne();
+    testCertificateErrorLastsAsLongAsTheSearchRemembersIt();
 
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);

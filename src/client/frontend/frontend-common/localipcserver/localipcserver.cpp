@@ -8,6 +8,7 @@
 #include "locations/model/locationsmodel.h"
 #include "types/firewallrequest.h"
 #include "utils/log/categories.h"
+#include "utils/loginresultpolicy.h"
 #include "utils/networkingvalidation.h"
 #include "utils/utils.h"
 #include "utils/ws_assert.h"
@@ -211,7 +212,7 @@ void LocalIPCServer::onConnectionCommandCallback(IPC::Command *command, IPC::Con
         }
     } else if (command->getStringId() == IPC::CliCommands::SetIgnoreSslErrors::getCommandStringId()) {
         IPC::CliCommands::SetIgnoreSslErrors *cmd = static_cast<IPC::CliCommands::SetIgnoreSslErrors *>(command);
-        if (cmd->isEnable_ && lastLoginError_ != wsnet::LoginResult::kSslError) {
+        if (cmd->isEnable_ && !login_result::isCertificateBypassOffered(lastLoginError_)) {
             IPC::CliCommands::Acknowledge ack;
             ack.code_ = 1;
             ack.message_ = "Ignoring SSL errors is not available.";

@@ -1,0 +1,214 @@
+diff --git a/include/wsnet/WSNetRequestError.h b/include/wsnet/WSNetRequestError.h
+index 05e39db..88cc81d 100644
+--- a/include/wsnet/WSNetRequestError.h
++++ b/include/wsnet/WSNetRequestError.h
+@@ -21,6 +21,10 @@ public:
+     // We need to separate these errors so that we don't have to switch failovers for these types of errors
+     virtual bool isNoNetworkError() const = 0;
+ 
++    // The server answered with a certificate that is not trusted (or not valid for it). Nothing else
++    // counts: a refused, reset or timed-out connection says nothing about the certificate.
++    virtual bool isCertificateError() const { return false; }
++
+     virtual int httpResponseCode() const = 0;
+ };
+ 
+diff --git a/include/wsnet/WSNetServerAPI.h b/include/wsnet/WSNetServerAPI.h
+index 6881163..ae2ec2f 100644
+--- a/include/wsnet/WSNetServerAPI.h
++++ b/include/wsnet/WSNetServerAPI.h
+@@ -11,7 +11,8 @@
+ namespace wsnet {
+ 
+ enum class UpdateChannel { kRelease = 0, kBeta, kGuineaPig, kInternal };
+-enum class ApiRetCode { kSuccess = 0, kNetworkError, kNoNetworkConnection, kIncorrectJson, kFailoverFailed, kNoToken, kBridgeApiError };
++enum class ApiRetCode { kSuccess = 0, kNetworkError, kNoNetworkConnection, kIncorrectJson, kFailoverFailed, kNoToken, kBridgeApiError,
++                        kCertificateError /* like kFailoverFailed, and a server's certificate was refused on the way */ };
+ typedef ApiRetCode ServerApiRetCode; // for backward compatibility
+ typedef std::function<void(ApiRetCode apiRetCode, const std::string &jsonData)> WSNetRequestFinishedCallback;
+ // Fired once when the parallel backup-domain (failover) search starts. It is a plain
+diff --git a/src/api/serverapi/failoverprobeexecutor.cpp b/src/api/serverapi/failoverprobeexecutor.cpp
+index a52b149..5a92d23 100644
+--- a/src/api/serverapi/failoverprobeexecutor.cpp
++++ b/src/api/serverapi/failoverprobeexecutor.cpp
+@@ -329,6 +329,9 @@ void FailoverProbeExecutor::onProbeFinished(std::uint64_t probeId, std::uint32_t
+                         kFoMetricTag, failoverUid, probe->data.domain(), probeMs, elapsedMs,
+                         error->toString(), error->httpResponseCode());
+     }
++    if (error->isCertificateError()) {
++        sawCertificateError_ = true;
++    }
+     if (error->isNoNetworkError()) {
+         // A no-network error is not the failover's fault, so do NOT blacklist this domain
+         // (per WSNetRequestError: we must not switch failovers for connectivity errors).
+diff --git a/src/api/serverapi/failoverprobeexecutor.h b/src/api/serverapi/failoverprobeexecutor.h
+index 42b3401..666c36b 100644
+--- a/src/api/serverapi/failoverprobeexecutor.h
++++ b/src/api/serverapi/failoverprobeexecutor.h
+@@ -66,6 +66,9 @@ public:
+ 
+     void setIsConnectedToVpnState(bool isConnected);
+ 
++    // Whether a probe of this search was refused because of the server's certificate.
++    bool sawCertificateError() const { return sawCertificateError_; }
++
+ private:
+     // Hedge tuning (Tail-at-Scale). Defaults are conservative for production.
+     static constexpr int kMaxParallelProbes = 4;
+@@ -116,6 +119,7 @@ private:
+     // kNoNetwork instead of kAllFailed so the caller returns kNoNetworkConnection (a
+     // retriable condition) rather than kFailoverFailed ("API not ready").
+     bool sawNoNetwork_ = false;
++    bool sawCertificateError_ = false;
+ 
+     std::vector<std::unique_ptr<DiscoveryEntry>> discovery_;
+     int discoveryInFlight_ = 0;
+diff --git a/src/api/serverapi/serverapi_impl.cpp b/src/api/serverapi/serverapi_impl.cpp
+index 83d2a4c..905505b 100644
+--- a/src/api/serverapi/serverapi_impl.cpp
++++ b/src/api/serverapi/serverapi_impl.cpp
+@@ -149,7 +149,7 @@ void ServerAPI_impl::executeRequest(std::unique_ptr<BaseRequest> request)
+ 
+     if (failoverState_ == FailoverState::kFailed) {
+         logAllFailoversFailed(request.get());
+-        request->setRetCode(ServerApiRetCode::kFailoverFailed);
++        request->setRetCode(noFailoverRetCode(ServerApiRetCode::kFailoverFailed));
+         request->callCallback();
+         return;
+     }
+@@ -336,6 +336,9 @@ void ServerAPI_impl::onProbeFinished(FailoverProbeResult result, FailoverProbeWi
+     // are still inside one of its callbacks.
+     auto executorCopy = std::move(probeExecutor_);
+     probeExecutor_.reset();
++    if (executorCopy && executorCopy->sawCertificateError()) {
++        wasCertificateRefused_ = true;
++    }
+ 
+     switch (result) {
+     case FailoverProbeResult::kSuccess: {
+@@ -361,6 +364,7 @@ void ServerAPI_impl::onProbeFinished(FailoverProbeResult result, FailoverProbeWi
+             // Every failover was just tried and failed; start the next attempt from a clean
+             // slate so previously-failed routes can be retried (the backend is reachable).
+             failedFailovers_.clear();
++            wasCertificateRefused_ = false;
+             failAllQueuedRequests(ServerApiRetCode::kNetworkError);
+         } else {
+             failoverState_ = FailoverState::kFailed;
+@@ -368,7 +372,7 @@ void ServerAPI_impl::onProbeFinished(FailoverProbeResult result, FailoverProbeWi
+                 g_logger->info("Probe: all failovers failed, API not ready");
+                 isFailoverFailedLogAlreadyDone_ = true;
+             }
+-            failAllQueuedRequests(ServerApiRetCode::kFailoverFailed);
++            failAllQueuedRequests(noFailoverRetCode(ServerApiRetCode::kFailoverFailed));
+         }
+         break;
+     }
+@@ -383,7 +387,7 @@ void ServerAPI_impl::onProbeFinished(FailoverProbeResult result, FailoverProbeWi
+         // but the network actually dropped). This is a retriable condition, not a failover
+         // failure: keep failoverState_ == kUnknown so the next request re-probes, and report
+         // kNoNetworkConnection rather than kFailoverFailed ("API not ready").
+-        failAllQueuedRequests(ServerApiRetCode::kNoNetworkConnection);
++        failAllQueuedRequests(noFailoverRetCode(ServerApiRetCode::kNoNetworkConnection));
+         break;
+     }
+     }
+@@ -506,6 +510,9 @@ void ServerAPI_impl::onHttpNetworkRequestFinished(std::uint64_t requestId, std::
+             // the recorded failure carries into the upcoming probe and accumulates across
+             // failover generations within this session.
+             failedFailovers_.add(it->second.failoverData_);
++            if (error->isCertificateError()) {
++                wasCertificateRefused_ = true;
++            }
+             resetFailoverImpl(false);
+             g_logger->info("ServerAPI_impl::onHttpNetworkRequestFinished, reset failover");
+ 
+@@ -564,6 +571,7 @@ void ServerAPI_impl::resetFailoverImpl(bool fullReset)
+     // "all failed after prior success" recovery path in onProbeFinished().
+     if (fullReset) {
+         failedFailovers_.clear();
++        wasCertificateRefused_ = false;
+         triedPersistedThisSession_ = false;
+         isFailoverFailedLogAlreadyDone_ = false;
+     }
+diff --git a/src/api/serverapi/serverapi_impl.h b/src/api/serverapi/serverapi_impl.h
+index 7d188c0..561a839 100644
+--- a/src/api/serverapi/serverapi_impl.h
++++ b/src/api/serverapi/serverapi_impl.h
+@@ -131,6 +131,16 @@ private:
+     bool isFailoverFailedLogAlreadyDone_ = false;   // log "failover failed: API not ready" only once to avoid spam
+     bool bWasSuccesfullRequest_ = false;    // was at least one successful request?
+ 
++    // A failover in failedFailovers_ was refused because of its certificate. Kept exactly as long as
++    // that set: while its domains are skipped, a search that finds nothing else has not shown that the
++    // servers are merely out of reach.
++    bool wasCertificateRefused_ = false;
++    // What a request fails with when no failover works.
++    ServerApiRetCode noFailoverRetCode(ServerApiRetCode retCode) const
++    {
++        return wasCertificateRefused_ ? ServerApiRetCode::kCertificateError : retCode;
++    }
++
+     void executeRequest(std::uint64_t requestId);
+     void executeRequestImpl(std::unique_ptr<BaseRequest> request, const FailoverData &failoverData);
+     void executeWaitingInQueueRequests();
+diff --git a/src/apiresourcesmanager/apiresourcesmanager.cpp b/src/apiresourcesmanager/apiresourcesmanager.cpp
+index 57225fd..1b230c2 100644
+--- a/src/apiresourcesmanager/apiresourcesmanager.cpp
++++ b/src/apiresourcesmanager/apiresourcesmanager.cpp
+@@ -467,6 +467,8 @@ void ApiResourcesManager::handleLoginOrSessionAnswer(ServerApiRetCode serverApiR
+         callback_->call(ApiResourcesManagerNotification::kLoginFailed, LoginResult::kIncorrectJson, std::string());
+     } else if (serverApiRetCode == ServerApiRetCode::kFailoverFailed) {
+         callback_->call(ApiResourcesManagerNotification::kLoginFailed, LoginResult::kNoApiConnectivity, std::string());
++    } else if (serverApiRetCode == ServerApiRetCode::kCertificateError) {
++        callback_->call(ApiResourcesManagerNotification::kLoginFailed, LoginResult::kSslError, std::string());
+     } else {
+         assert(false);
+     }
+@@ -812,6 +814,8 @@ void ApiResourcesManager::onAuthTokenAnswer(const std::string &username, bool us
+         callback_->call(ApiResourcesManagerNotification::kAuthTokenFinished, LoginResult::kIncorrectJson, std::string());
+     } else if (serverApiRetCode == ServerApiRetCode::kFailoverFailed) {
+         callback_->call(ApiResourcesManagerNotification::kAuthTokenFinished, LoginResult::kNoApiConnectivity, std::string());
++    } else if (serverApiRetCode == ServerApiRetCode::kCertificateError) {
++        callback_->call(ApiResourcesManagerNotification::kAuthTokenFinished, LoginResult::kSslError, std::string());
+     } else {
+         authTokenResult_ = (serverApiRetCode == ServerApiRetCode::kSuccess) ? jsonData : std::string();
+         callback_->call(ApiResourcesManagerNotification::kAuthTokenFinished, LoginResult::kSuccess, std::string());
+diff --git a/src/utils/requesterror.cpp b/src/utils/requesterror.cpp
+index 52705f1..7328a5c 100644
+--- a/src/utils/requesterror.cpp
++++ b/src/utils/requesterror.cpp
+@@ -73,6 +73,21 @@ bool RequestError::isNoNetworkError() const
+     return false;
+ }
+ 
++bool RequestError::isCertificateError() const
++{
++    if (type_ != RequestErrorType::kCurl)
++        return false;
++    switch (errorCode_) {
++    case CURLE_PEER_FAILED_VERIFICATION:    // untrusted issuer, wrong host name, expired
++    case CURLE_SSL_ISSUER_ERROR:
++    case CURLE_SSL_INVALIDCERTSTATUS:
++    case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ int RequestError::httpResponseCode() const
+ {
+     return httpResponseCode_;
+diff --git a/src/utils/requesterror.h b/src/utils/requesterror.h
+index 2230f6d..038cc65 100644
+--- a/src/utils/requesterror.h
++++ b/src/utils/requesterror.h
+@@ -22,6 +22,8 @@ public:
+     int httpResponseCode() const override;
+     void setHttpResponseCode(int httpResponseCode);
+ 
++    bool isCertificateError() const override;
++
+     static std::shared_ptr<WSNetRequestError> createCaresSuccess();
+     static std::shared_ptr<WSNetRequestError> createCaresTimeout();
+     static std::shared_ptr<WSNetRequestError> createCurlUrlError();

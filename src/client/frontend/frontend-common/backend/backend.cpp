@@ -13,6 +13,7 @@
 #include "types/ipaddress.h"
 #include "utils/dns_utils/dnsutils.h"
 #include "utils/log/categories.h"
+#include "utils/loginresultpolicy.h"
 #include "utils/network_utils/network_utils.h"
 
 #ifdef Q_OS_WIN
@@ -492,7 +493,7 @@ void Backend::onEngineSettingsChangedInPreferences()
 
 bool Backend::setIgnoreSslErrors(bool bIgnore)
 {
-    if (bIgnore && lastLoginError_ != wsnet::LoginResult::kSslError) {
+    if (bIgnore && !login_result::isCertificateBypassOffered(lastLoginError_)) {
         return false;
     }
     engine_->setIgnoreSslErrors(bIgnore);
@@ -567,8 +568,7 @@ void Backend::onEngineLoginFinished(const api_responses::PortMap &portMap)
 void Backend::onEngineLoginError(wsnet::LoginResult retCode, const QString &errorMessage)
 {
     loginState_ = LOGIN_STATE_LOGIN_ERROR;
-    // kSslError is not one of them: it stands for "no API" and for a refused certificate alike.
-    savedSession_.onLoginError(retCode == wsnet::LoginResult::kNoConnectivity || retCode == wsnet::LoginResult::kNoApiConnectivity);
+    savedSession_.onLoginError(login_result::isConnectivityOnly(retCode));
     lastLoginError_ = retCode;
     emit loginError(retCode, errorMessage);
 }

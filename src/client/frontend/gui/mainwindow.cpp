@@ -40,6 +40,7 @@
 #include "utils/hardcodedsettings.h"
 #include "utils/log/categories.h"
 #include "utils/log/multiline_message_logger.h"
+#include "utils/loginresultpolicy.h"
 #include "utils/network_utils/network_utils.h"
 #include "utils/utils.h"
 #include "utils/ws_assert.h"
@@ -1856,7 +1857,7 @@ void MainWindow::onBackendTryingBackupEndpoint()
 void MainWindow::onBackendLoginError(wsnet::LoginResult loginError, const QString &errorMessage)
 {
     // This error is special in that we can show the prompt any time
-    if (loginError == wsnet::LoginResult::kSslError) {
+    if (login_result::isCertificateBypassOffered(loginError)) {
         GeneralMessageController::instance().showMessageWithRedAccept(
             "WARNING_WHITE",
             tr("SSL Error"),
