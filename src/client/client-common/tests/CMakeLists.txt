@@ -112,6 +112,18 @@ if(IS_BUILD_TESTS)
     set_target_properties(proxysettings.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(proxysettings)
 
+    add_executable(extraconfig.test
+        extraconfig.test.cpp
+        extraconfig.test.h
+    )
+    target_link_libraries(extraconfig.test PRIVATE
+        Qt6::Test Qt6::Network engine client-common spdlog::spdlog ${OS_SPECIFIC_LIBRARIES})
+    target_include_directories(extraconfig.test PRIVATE
+        ${PROJECT_DIRECTORY}/client-common
+    )
+    set_target_properties(extraconfig.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(extraconfig)
+
     add_executable(settingsvalidation.test
         settingsvalidation.test.cpp
         settingsvalidation.test.h
