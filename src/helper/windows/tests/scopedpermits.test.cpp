@@ -77,20 +77,68 @@ void testWindscribeOnlyPermitsNeedKnownPrograms()
     VERIFY(scoped_permits::windscribeOnlyPermits({}, 3).empty());
 }
 
-// A ping permit is for every program (Windows does not say who pings), so it must name one address and
-// nothing but the ICMP echo request, and be gone when Windows starts.
-void testPingPermits()
+// The rules an earlier version left behind lose what every program could reach for good, and only that.
+void testObsoletePermits()
 {
-    const auto permits = scoped_permits::pingPermits({ip("185.1.1.1"), ip("5.6.7.8"), ip("185.1.1.1")});
-    VERIFY(permits.size() == 2);  // no duplicates
-    for (const auto &permit : permits) {
-        VERIFY(permit.target.isValid() && permit.target.isV4() && permit.target.prefixLength() == 32);
-        VERIFY(permit.protocol == 1 && permit.icmpType == 8);
-        VERIFY(!permit.isPersistent);
+    using scoped_permits::InstalledPermit;
+    using scoped_permits::isObsoletePermit;
+    InstalledPermit address;
+    address.isPersistent = true;
+    address.weight = 2;
+    VERIFY(isObsoletePermit(address));
+    const auto with = [&address](const std::function<void(InstalledPermit &)> &change) {
+        InstalledPermit permit = address;
+        change(permit);
+        return permit;
+    };
+    VERIFY(isObsoletePermit(with([](InstalledPermit &p) { p.weight = 3; })));
+    VERIFY(!isObsoletePermit(with([](InstalledPermit &p) { p.isPersistent = false; })));  // an excluded address
+    VERIFY(!isObsoletePermit(with([](InstalledPermit &p) { p.isForPrograms = true; })));
+    VERIFY(!isObsoletePermit(with([](InstalledPermit &p) { p.isForInterface = true; })));
+    VERIFY(!isObsoletePermit(with([](InstalledPermit &p) { p.isLoopbackOnly = true; })));
+    // The local network, DHCP, loopback and neighbor discovery.
+    for (const uint8_t weight : {4, 5, 6, 8}) {
+        VERIFY(!isObsoletePermit(with([weight](InstalledPermit &p) { p.weight = weight; })));
     }
-    // An invalid address would leave the filter without an address condition; IPv6 has no filter here.
-    VERIFY(scoped_permits::pingPermits({types::IpAddress(), ip("2606:4700:4700::1111")}).empty());
-    VERIFY(scoped_permits::pingPermits({}).empty());
+    // The local-network rule is not below the limit.
+    for (const auto &rule : lan_rules::mainFirewallRules({true, false, false})) {
+        VERIFY(rule.weight >= scoped_permits::kLowestEssentialWeight);
+    }
+}
+
+// The advanced parameters' remote: one public address, TCP or UDP, never any protocol (a ping would pass).
+void testCustomRemotePermits()
+{
+    lan_rules::Endpoints endpoints;
+    const lan_rules::Request request;
+    VERIFY(lan_rules::customRemotePermits(request, endpoints).empty());
+    endpoints.customRemote = ip("203.0.113.7");
+    endpoints.customRemotePort = 1194;
+    endpoints.customRemoteProtocol = lan_rules::kUdp;
+    auto permits = lan_rules::customRemotePermits(request, endpoints);
+    VERIFY(permits.size() == 1);
+    VERIFY(permits[0].protocol == lan_rules::kUdp && permits[0].remotePort == 1194);
+    VERIFY(permits[0].range.isValid() && permits[0].range.isV4() && permits[0].range.prefixLength() == 32);
+    VERIFY(scoped_permits::rangeContains(permits[0].range, ip("203.0.113.7")));
+    endpoints.customRemoteProtocol = lan_rules::kTcp;
+    permits = lan_rules::customRemotePermits(request, endpoints);
+    VERIFY(permits.size() == 1 && permits[0].protocol == lan_rules::kTcp && permits[0].remotePort == 1194);
+    // Not known: both, still not every protocol.
+    endpoints.customRemoteProtocol = 0;
+    endpoints.customRemotePort = 0;
+    permits = lan_rules::customRemotePermits(request, endpoints);
+    VERIFY(permits.size() == 2);
+    for (const auto &permit : permits) {
+        VERIFY((permit.protocol == lan_rules::kTcp || permit.protocol == lan_rules::kUdp) && permit.remotePort == 0);
+    }
+    // In the local network the LAN setting decides; the reserved range and IPv6 have none.
+    for (const char *address : {"192.168.1.30", "10.255.255.2", "2606:4700:4700::1111"}) {
+        endpoints.customRemote = ip(address);
+        VERIFY(lan_rules::customRemotePermits(request, endpoints).empty());
+    }
+    // It opens nothing in the local network by itself either.
+    endpoints.customRemote = ip("192.168.1.30");
+    VERIFY(lan_rules::localPermits(request, endpoints).empty());
 }
 
 void testRangeContains()
@@ -5985,7 +6033,8 @@ void testLaunchDispatchStopsBeforeWrite()
 int main()
 {
     testWindscribeOnlyPermitsNeedKnownPrograms();
-    testPingPermits();
+    testObsoletePermits();
+    testCustomRemotePermits();
     testRangeContains();
     testNotConnectedRulesCoverWifiRouterAndCloudflare();
     testCustomDnsExclusionOnlyWhileConnected();

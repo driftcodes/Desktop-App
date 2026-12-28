@@ -525,6 +525,16 @@ bool writePendingBootSetting()
 // it is on, it had been lost.
 bool g_wasBootSettingMissing = false;
 
+// Permits an earlier version left behind, until they are known to be gone (rules_migration.h). With
+// g_firewallOnMutex held.
+bool g_isRulesMigrationPending = false;
+void migrateObsoletePermits()
+{
+    if (g_isRulesMigrationPending) {
+        g_isRulesMigrationPending = !FirewallFilter::instance().migrateObsoletePermits();
+    }
+}
+
 // What the start found; PendingFirewallWork acts on it.
 void logBootEnforcement(scoped_permits::FirewallStatus status, scoped_permits::RuleSetCheck blocks)
 {
@@ -586,6 +596,10 @@ void applyFirewallStateAtStart()
         spdlog::error("Service start: the firewall's state could not be read; the saved rules stay, retrying");
     }
     runFirewallAction(g_pendingFirewallWork.atStart(setting, status, presence, now));
+    // After the blocks have been seen to, whatever the setting: rules that stay lose an earlier version's
+    // permits for every program now, not when the app starts.
+    g_isRulesMigrationPending = true;
+    migrateObsoletePermits();
     updateSplitSyncHold();
     if (g_pendingFirewallWork.isKeepingForClient()) {
         startClientKeepWatcher();
@@ -705,6 +719,7 @@ void retryPendingFirewallWork()
     std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
     writePendingBootSetting();
     FirewallOnBootManager::instance().retryMigration();
+    migrateObsoletePermits();
     if (!g_pendingFirewallWork.isPending()) {
         return;
     }
@@ -802,9 +817,11 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     unsigned int serverPort = 0;
     unsigned int serverProtocol = 0;
     std::vector<std::wstring> dnsServers;
-    std::vector<std::wstring> pingTargets;
+    std::wstring customRemote;
+    unsigned int customRemotePort = 0;
+    unsigned int customRemoteProtocol = 0;
     deserializePars(pars, connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig, proxyIp, proxyPort, proxyRelayPort,
-                    serverPort, serverProtocol, dnsServers, pingTargets);
+                    serverPort, serverProtocol, dnsServers, customRemote, customRemotePort, customRemoteProtocol);
 
     // connectingIp may be empty (always-on firewall before any connection); when present it must
     // be a single IP. Rather than reject the whole request on bad input, sanitize it: drop an
@@ -839,11 +856,14 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
             spdlog::error("firewallOn: dropping an invalid DNS server");
         }
     }
-    for (const auto &target : pingTargets) {
-        if (NetworkValidation::isValidIpAddress(target)) {
-            endpoints.pingTargets.push_back(types::IpAddress(target));
+    if (!customRemote.empty()) {
+        if (NetworkValidation::isValidIpAddress(customRemote) && customRemotePort <= 65535 &&
+            (customRemoteProtocol == 0 || customRemoteProtocol == lan_rules::kTcp || customRemoteProtocol == lan_rules::kUdp)) {
+            endpoints.customRemote = types::IpAddress(customRemote);
+            endpoints.customRemotePort = static_cast<uint16_t>(customRemotePort);
+            endpoints.customRemoteProtocol = static_cast<uint8_t>(customRemoteProtocol);
         } else {
-            spdlog::error("firewallOn: dropping an invalid ping target");
+            spdlog::error("firewallOn: dropping an invalid advanced-parameters remote");
         }
     }
 

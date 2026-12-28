@@ -3,6 +3,7 @@
 #include <QTimeZone>
 
 #include "../connectstatecontroller/iconnectstatecontroller.h"
+#include "pingpolicy.h"
 #include "types/pingtime.h"
 #include "utils/extraconfig.h"
 #include "utils/utils.h"
@@ -23,6 +24,11 @@ PingManager::PingManager(QObject *parent, IConnectStateController *stateControll
     }
 
     connect(&pingTimer_, &QTimer::timeout, this, &PingManager::onPingTimer);
+}
+
+void PingManager::setIcmpAllowed(std::function<bool()> isIcmpAllowed)
+{
+    isIcmpAllowed_ = std::move(isIcmpAllowed);
 }
 
 void PingManager::updateIps(const QVector<PingIpInfo> &ips)
@@ -104,17 +110,20 @@ void PingManager::onPingTimer()
             addLog("PingManager::onPingTimer", "Re-ping all nodes by network change");
     }
 
+    const bool isIcmpAllowed = !isIcmpAllowed_ || isIcmpAllowed_();
     for (auto it = ips_.begin(); it != ips_.end(); ++it) {
         PingIpState &pni = it.value();
 
         if (pni.nowPinging)
             continue;
 
-        // Checking the option ws-use-icmp-pings and force ICMP pings if enabled.
-        wsnet::PingType pingType = pni.ipInfo.pingType;
-        if (isUseIcmpPings_) {
-            pingType = wsnet::PingType::kIcmp;
+        // The option ws-use-icmp-pings asks for ICMP pings everywhere.
+        const ping_policy::Method method = ping_policy::method(isUseIcmpPings_ || pni.ipInfo.pingType == wsnet::PingType::kIcmp,
+                                                               !pni.ipInfo.hostname.isEmpty(), isIcmpAllowed);
+        if (method == ping_policy::Method::kNone) {
+            continue;
         }
+        const wsnet::PingType pingType = method == ping_policy::Method::kIcmp ? wsnet::PingType::kIcmp : wsnet::PingType::kHttp;
 
         if (pni.latestPingFailed) {
             if (pni.nextTimeForFailedPing == 0 || QDateTime::currentMSecsSinceEpoch() >= pni.nextTimeForFailedPing) {

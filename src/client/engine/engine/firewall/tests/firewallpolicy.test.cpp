@@ -1,10 +1,12 @@
 #include "firewallpolicy.test.h"
 
 #include <QtTest>
+#include <stdexcept>
 
 #include "engine/firewall/firewallcontroller.h"
 #include "engine/firewall/firewallexceptions.h"
 #include "engine/firewall/firewallpolicy.h"
+#include "engine/ping/pingpolicy.h"
 #include "engine/requestproxysettings.h"
 #include "types/alwaysonconfirmation.h"
 #include "types/proxysettings.h"
@@ -111,7 +113,7 @@ void TestFirewallPolicy::testNotConnectedExceptionsUnderProxy()
     QVERIFY(!ips.contains("5.6.7.8"));
 
     // Always On+ keeps its own (connected-state) list.
-    QCOMPARE(exceptions.getIPAddressesForNotConnectedState(true, false), exceptions.getIPAddressesForFirewallForConnectedState());
+    QCOMPARE(exceptions.getIPAddressesForNotConnectedState(true, false), exceptions.getIPAddressesForFirewallForConnectedState(false));
     QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, false).isEmpty());
 
     // Windows: the DNS servers move to the Windscribe-only list, so other programs cannot reach them.
@@ -147,53 +149,131 @@ void TestFirewallPolicy::testNotConnectedExceptionsWithoutProxy()
     const QSet<QString> windscribeOnly = exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true);
     QCOMPARE(everyProgram, QSet<QString>{"127.0.0.1"});
     QVERIFY(!windscribeOnly.contains("127.0.0.1"));
-    // Nothing Windscribe itself needs is lost.
-    QCOMPARE(everyProgram + windscribeOnly, exceptions.getIPAddressesForFirewall());
+    // Nothing Windscribe itself needs is lost. An imported profile's server is only ever pinged, and with the
+    // firewall on it is not (ping_policy), so it has no permit at all.
+    const QSet<QString> imported{"5.6.7.8"};
+    QVERIFY(!everyProgram.contains("5.6.7.8") && !windscribeOnly.contains("5.6.7.8"));
+    QVERIFY(windscribeOnly.contains("185.1.1.1"));
+    QCOMPARE(everyProgram + windscribeOnly + imported, exceptions.getIPAddressesForFirewall());
     for (const DNS_POLICY_TYPE policy : {DNS_TYPE_OPEN_DNS, DNS_TYPE_CLOUDFLARE, DNS_TYPE_GOOGLE, DNS_TYPE_CONTROLD}) {
         FirewallExceptions other = makeExceptions(false);
         other.setDnsPolicy(policy);
         QCOMPARE(other.getIPAddressesForNotConnectedState(false, true), QSet<QString>{"127.0.0.1"});
-        QCOMPARE(other.getWindscribeOnlyIPAddressesForNotConnectedState(false, true) + QSet<QString>{"127.0.0.1"},
+        QCOMPARE(other.getWindscribeOnlyIPAddressesForNotConnectedState(false, true) + QSet<QString>{"127.0.0.1"} + imported,
                  other.getIPAddressesForFirewall());
     }
     // Always On+ stays as narrow as before.
-    QCOMPARE(exceptions.getIPAddressesForNotConnectedState(true, true), exceptions.getIPAddressesForFirewallForConnectedState());
+    QCOMPARE(exceptions.getIPAddressesForNotConnectedState(true, true), exceptions.getIPAddressesForFirewallForConnectedState(true));
     QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(true, true).isEmpty());
 }
 
-void TestFirewallPolicy::testPingTargetsOnlyForPingsAndOnlyWithoutProxy()
+void TestFirewallPolicy::testNoIcmpPingUnderTheFirewall()
 {
-    const QSet<QString> targets{"185.1.1.1", "5.6.7.8"};
-    // Without a proxy and not connected: exactly the ping targets, no DNS server and no API host.
-    FirewallExceptions exceptions = makeExceptions(false);
-    QCOMPARE(exceptions.getScopedEndpoints(false, false).pingTargets, targets);
-    // Connected, Always On+, and with a proxy (an invalid one too): no pings outside the tunnel.
-    QVERIFY(exceptions.getScopedEndpoints(true, false).pingTargets.isEmpty());
-    QVERIFY(exceptions.getScopedEndpoints(false, true).pingTargets.isEmpty());
-    QVERIFY(exceptions.getScopedEndpoints(true, true).pingTargets.isEmpty());
-    QVERIFY(makeExceptions(true).getScopedEndpoints(false, false).pingTargets.isEmpty());
-    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "not-an-ip", 1080, "", ""));
-    QVERIFY(exceptions.getScopedEndpoints(false, false).pingTargets.isEmpty());
-
-    // They reach the controller when a connection ends, except in Always On+.
-    for (const bool isAlwaysOnPlus : {false, true}) {
-        FirewallExceptions direct = makeExceptions(false);
-        FakeFirewallController controller(true);
-        firewall_policy::applyConnectedState(controller, direct, "203.0.113.7", false, false);
-        QVERIFY(controller.scopedEndpoints().pingTargets.isEmpty());
-        firewall_policy::leaveConnection(controller, direct,
-                                         [&]() { return direct.getIPAddressesForNotConnectedState(isAlwaysOnPlus, true); },
-                                         [&]() { return direct.getWindscribeOnlyIPAddressesForNotConnectedState(isAlwaysOnPlus, true); },
-                                         false, false, isAlwaysOnPlus);
-        QCOMPARE(controller.scopedEndpoints().pingTargets, isAlwaysOnPlus ? QSet<QString>() : targets);
-        QCOMPARE(controller.lastIps, QSet<QString>{"127.0.0.1"});
+    using namespace ping_policy;
+    // Windows cannot permit a ping to one program: with the firewall on none is sent, and none is permitted.
+    // Windscribe's own locations are measured over HTTP by themselves, and also when the advanced parameters
+    // ask for pings.
+    QVERIFY(method(false, true, false) == Method::kHttp);
+    QVERIFY(method(true, true, false) == Method::kHttp);
+    // An imported profile's server has nothing to answer HTTP with: not measured, not counted as failed.
+    QVERIFY(method(true, false, false) == Method::kNone);
+    // Firewall off (and macOS, Linux): as before.
+    QVERIFY(method(false, true, true) == Method::kHttp);
+    QVERIFY(method(true, true, true) == Method::kIcmp);
+    QVERIFY(method(true, false, true) == Method::kIcmp);
+    for (const bool isWanted : {false, true}) {
+        for (const bool hasHost : {false, true}) {
+            QVERIFY(method(isWanted, hasHost, false) != Method::kIcmp);
+        }
     }
+}
 
-    // A new target list alone is a change the helper must hear about.
-    ScopedEndpoints before;
-    ScopedEndpoints after;
-    after.pingTargets = targets;
-    QVERIFY(before != after);
+void TestFirewallPolicy::testCustomRemoteOnlyForOpenVpnDuringASession()
+{
+    const QString remote = QStringLiteral("198.51.100.4");
+    FirewallExceptions exceptions = makeExceptions(false);
+    bool isChanged = false;
+    exceptions.setCustomRemoteIp(remote, isChanged);
+    const auto isForEveryProgram = [&](bool isScoped) {
+        return exceptions.getIPAddressesForNotConnectedState(false, isScoped).contains(remote) ||
+               exceptions.getIPAddressesForNotConnectedState(true, isScoped).contains(remote) ||
+               exceptions.getIPAddressesForFirewallForConnectedState(isScoped).contains(remote);
+    };
+    // macOS and Linux cannot limit it to a program: as upstream. Windows: configured, but no session, so no
+    // permit for anyone (not Windscribe's other programs either).
+    QVERIFY(isForEveryProgram(false));
+    QVERIFY(!isForEveryProgram(true));
+    QVERIFY(!exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).contains(remote));
+    QVERIFY(exceptions.getScopedEndpoints(false, false).customRemoteIp.isEmpty());
+
+    // A session that uses it: connecting, connected and in Always On+, with what it is reached with.
+    exceptions.setCustomRemoteTransport(true, 443, 6, isChanged);
+    QVERIFY(isChanged);
+    exceptions.setCustomRemoteTransport(true, 443, 6, isChanged);
+    QVERIFY(!isChanged);
+    FakeFirewallController controller(true);
+    firewall_policy::applyConnectedState(controller, exceptions, "203.0.113.7", false, false, true);
+    QVERIFY(!controller.lastIps.contains(remote));
+    for (const ScopedEndpoints &endpoints : {controller.scopedEndpoints(), exceptions.getScopedEndpoints(false, false),
+                                             exceptions.getScopedEndpoints(false, true)}) {
+        QCOMPARE(endpoints.customRemoteIp, remote);
+        QCOMPARE(endpoints.customRemotePort, 443u);
+        QCOMPARE(endpoints.customRemoteProtocol, 6u);
+    }
+    QVERIFY(!isForEveryProgram(true));
+
+    // Another port or protocol alone is a change the helper must hear about.
+    ScopedEndpoints other = exceptions.getScopedEndpoints(false, false);
+    other.customRemotePort = 1194;
+    QVERIFY(other != exceptions.getScopedEndpoints(false, false));
+    other = exceptions.getScopedEndpoints(false, false);
+    other.customRemoteProtocol = 17;
+    QVERIFY(other != exceptions.getScopedEndpoints(false, false));
+
+    // A proxy, an unusable one too: only the proxy reaches the server.
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "not-an-ip", 1080, "", ""));
+    QVERIFY(exceptions.getScopedEndpoints(false, false).customRemoteIp.isEmpty());
+    exceptions.setProxyIP(types::ProxySettings());
+
+    // The session ends, and its permit with it.
+    firewall_policy::leaveConnection(controller, exceptions,
+                                     [&]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
+                                     [&]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
+                                     false, false);
+    QVERIFY(controller.scopedEndpoints().customRemoteIp.isEmpty());
+    QCOMPARE(controller.lastIps, QSet<QString>{"127.0.0.1"});
+}
+
+void TestFirewallPolicy::testCustomRemoteTransport()
+{
+    using P = types::Protocol;
+    const auto is = [](P protocol, uint port, bool isImported, const QString &extra, bool isUsed, uint wantedPort, uint wantedProtocol) {
+        const auto t = firewall_policy::customRemoteTransport(protocol, port, isImported, extra);
+        return t.isUsed == isUsed && t.port == wantedPort && t.protocol == wantedProtocol;
+    };
+    const QString remote = QStringLiteral("remote 198.51.100.4\n");
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote, true, 443, 17));
+    QVERIFY(is(P::OPENVPN_TCP, 1194, false, remote, true, 1194, 6));
+    // The wrapped ones: their port is the wrapper's local one, so the remote's is not known.
+    QVERIFY(is(P::STUNNEL, 443, false, remote, true, 0, 6));
+    QVERIFY(is(P::WSTUNNEL, 443, false, remote, true, 0, 6));
+    // The others connect to the session's server, an imported profile to its own.
+    QVERIFY(is(P::WIREGUARD, 443, false, remote, false, 0, 0));
+    QVERIFY(is(P::IKEV2, 500, false, remote, false, 0, 0));
+    QVERIFY(is(P::OPENVPN_UDP, 443, true, remote, false, 0, 0));
+    // The advanced parameters come last in the configuration, so theirs decide; the last of them does.
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote + "port 8080\n", true, 8080, 17));
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, "port 8080\n" + remote + "\t rport  9090 \r\n", true, 9090, 17));
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote + "--port 8080\n", true, 8080, 17));
+    QVERIFY(is(P::STUNNEL, 443, false, remote + "port 8080\n", true, 8080, 6));
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote + "proto tcp-client\n", true, 443, 6));
+    QVERIFY(is(P::OPENVPN_TCP, 443, false, remote + "PROTO udp4\n", true, 443, 17));
+    // Not understood: any port, either protocol, still that address and OpenVPN only.
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote + "port openvpn\n", true, 0, 17));
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote + "port 70000\n", true, 0, 17));
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote + "proto\n", true, 443, 0));
+    // Others of theirs do not matter.
+    QVERIFY(is(P::OPENVPN_UDP, 443, false, remote + "lport 9090\n# port 1\nmssfix 1300\n", true, 443, 17));
 }
 
 void TestFirewallPolicy::testLeaveConnectionForgetsEndpointAndKeepsFirewallOn()
@@ -207,7 +287,7 @@ void TestFirewallPolicy::testLeaveConnectionForgetsEndpointAndKeepsFirewallOn()
     firewall_policy::leaveConnection(controller, exceptions,
                                      [&exceptions]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
                                      [&exceptions]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
-                                     true, true, false);
+                                     true, true);
 
     QVERIFY(exceptions.connectingIp().isEmpty());
     QVERIFY(controller.firewallActualState());
@@ -234,7 +314,7 @@ void TestFirewallPolicy::testLeaveConnectionLeavesFirewallOff()
     firewall_policy::leaveConnection(controller, exceptions,
                                      [&exceptions]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
                                      [&exceptions]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
-                                     true, true, false);
+                                     true, true);
 
     QVERIFY(exceptions.connectingIp().isEmpty());
     QVERIFY(!controller.firewallActualState());
@@ -1247,7 +1327,7 @@ void TestFirewallPolicy::testConnectedRetrySendsConnectedRules()
 {
     using namespace firewall_policy;
     FirewallExceptions exceptions = makeExceptions(true);
-    const QSet<QString> connected = exceptions.getIPAddressesForFirewallForConnectedState();
+    const QSet<QString> connected = exceptions.getIPAddressesForFirewallForConnectedState(true);
     // The not-connected request is told apart by its connected flag and its Windscribe-only DNS list
     // (here the address lists happen to be the same).
     QVERIFY(!exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).isEmpty());
@@ -1255,12 +1335,12 @@ void TestFirewallPolicy::testConnectedRetrySendsConnectedRules()
     FakeFirewallController controller(true);
     // The tunnel is up; the connected-state request is not applied completely the first time.
     controller.failNextApplies = 1;
-    applyConnectedState(controller, exceptions, "203.0.113.5", true, true);
+    applyConnectedState(controller, exceptions, "203.0.113.5", true, true, true);
     QVERIFY(!controller.isFirewallComplete());
     // The check before reporting connected retries with the same connected-state request (the
     // engine's resend for that check), which succeeds.
     const bool isReady = ensureFirewallReady(
-        controller, [&]() { applyConnectedState(controller, exceptions, "203.0.113.5", true, true); });
+        controller, [&]() { applyConnectedState(controller, exceptions, "203.0.113.5", true, true, true); });
     QVERIFY(isReady);
     QCOMPARE(controller.onCalls, 2);
     // What reached the helper last: the connected rules, not the not-connected ones.
@@ -1275,7 +1355,7 @@ void TestFirewallPolicy::testConnectedReportNeedsConnectedRequest()
     using namespace firewall_policy;
     FirewallExceptions exceptions = makeExceptions(true);
     const auto applyConnected = [&](FakeFirewallController &controller) {
-        applyConnectedState(controller, exceptions, "203.0.113.5", true, true);
+        applyConnectedState(controller, exceptions, "203.0.113.5", true, true, true);
     };
 
     // Always On: the connecting-state rules are in and complete.
@@ -1569,7 +1649,7 @@ void TestFirewallPolicy::testInvalidProxyKeepsProxiedExceptions()
         QVERIFY(!ips.contains("104.20.0.1"));
         QVERIFY(!ips.contains("185.1.1.1"));
         QVERIFY(!exceptions.getIPAddressesForFirewall().contains("not-an-ip"));
-        QVERIFY(!exceptions.getIPAddressesForFirewallForConnectedState().contains("not-an-ip"));
+        QVERIFY(!exceptions.getIPAddressesForFirewallForConnectedState(true).contains("not-an-ip"));
         QVERIFY(!exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).isEmpty());
 
         // a valid port but bad credentials: the address is an IP but the proxy is unusable
@@ -1593,7 +1673,7 @@ void TestFirewallPolicy::testSocksProxyExceptions()
     const QSet<QString> ips = exceptions.getIPAddressesForNotConnectedState(false, true);
     QVERIFY(ips.contains("192.168.1.20"));
     QVERIFY(!ips.contains("104.20.0.1"));
-    QVERIFY(exceptions.getIPAddressesForFirewallForConnectedState().contains("192.168.1.20"));
+    QVERIFY(exceptions.getIPAddressesForFirewallForConnectedState(true).contains("192.168.1.20"));
 }
 
 void TestFirewallPolicy::testCustomRemoteExceptionFollowsProxyAndConfig()
@@ -1620,11 +1700,23 @@ void TestFirewallPolicy::testCustomRemoteExceptionFollowsProxyAndConfig()
         exceptions.setCustomRemoteIp(current.ip, isChanged);
         return isChanged;
     };
+    // A session that uses the remote is under way throughout: on Windows only then is there a permit.
+    bool isTransportChanged = false;
+    exceptions.setCustomRemoteTransport(true, 1194, 17, isTransportChanged);
+    QVERIFY(isTransportChanged);
     const auto isPermitted = [&](const QString &ip) {
-        return exceptions.getIPAddressesForFirewall().contains(ip) ||
-               exceptions.getIPAddressesForFirewallForConnectedState().contains(ip) ||
-               exceptions.getIPAddressesForNotConnectedState(false, true).contains(ip) ||
-               exceptions.getIPAddressesForNotConnectedState(true, true).contains(ip);
+        const bool isInLists = exceptions.getIPAddressesForFirewall().contains(ip) ||
+                               exceptions.getIPAddressesForFirewallForConnectedState(false).contains(ip) ||
+                               exceptions.getIPAddressesForNotConnectedState(false, false).contains(ip) ||
+                               exceptions.getIPAddressesForNotConnectedState(true, false).contains(ip);
+        const bool isScoped = exceptions.getScopedEndpoints(false, false).customRemoteIp == ip ||
+                              exceptions.getScopedEndpoints(true, false).customRemoteIp == ip ||
+                              exceptions.getScopedEndpoints(false, true).customRemoteIp == ip;
+        // Never for every program on Windows, and the two platforms agree on when there is a permit at all.
+        return exceptions.getIPAddressesForNotConnectedState(false, true).contains(ip) ||
+               exceptions.getIPAddressesForNotConnectedState(true, true).contains(ip) ||
+               exceptions.getIPAddressesForFirewallForConnectedState(true).contains(ip) || isInLists != isScoped
+            ? throw std::runtime_error("the remote is open to every program, or the platforms differ") : isScoped;
     };
 
     // Direct connection: resolved and permitted (direct-mode behaviour kept).
@@ -1684,18 +1776,23 @@ void TestFirewallPolicy::testProxyChangePublishesNoObsoleteRemote()
     const QString literal = QStringLiteral("198.51.100.4");
     const std::function<QString()> resolve = [&]() { return oldIp; };
     FirewallExceptions exceptions = makeExceptions(false);
+    bool isTransportChanged = false;
+    exceptions.setCustomRemoteTransport(true, 1194, 17, isTransportChanged);
     struct Snapshot
     {
         QSet<QString> all, connected, notConnected, notConnectedPlus;
+        QString scopedRemote;
     };
     QList<Snapshot> refreshes;
     const auto refresh = [&]() {
-        refreshes << Snapshot{exceptions.getIPAddressesForFirewall(), exceptions.getIPAddressesForFirewallForConnectedState(),
+        refreshes << Snapshot{exceptions.getIPAddressesForFirewall(), exceptions.getIPAddressesForFirewallForConnectedState(true),
                               exceptions.getIPAddressesForNotConnectedState(false, true),
-                              exceptions.getIPAddressesForNotConnectedState(true, true)};
+                              exceptions.getIPAddressesForNotConnectedState(true, true),
+                              exceptions.getScopedEndpoints(false, false).customRemoteIp};
     };
     const auto contains = [](const Snapshot &s, const QString &ip) {
-        return s.all.contains(ip) || s.connected.contains(ip) || s.notConnected.contains(ip) || s.notConnectedPlus.contains(ip);
+        return s.all.contains(ip) || s.connected.contains(ip) || s.notConnected.contains(ip) || s.notConnectedPlus.contains(ip) ||
+               s.scopedRemote == ip;
     };
 
     // Direct state: the resolved remote is permitted.
@@ -1755,7 +1852,7 @@ void TestFirewallPolicy::testProxiedSessionHasNoServerException()
     FirewallExceptions exceptions = makeExceptions(true);
     bool isChanged = false;
     exceptions.setConnectingIp(serverExceptionIp(true, server), isChanged);
-    firewall_policy::applyConnectedState(controller, exceptions, serverExceptionIp(true, server), false, true);
+    firewall_policy::applyConnectedState(controller, exceptions, serverExceptionIp(true, server), false, true, true);
     QCOMPARE(controller.lastConnectingIp, QString());
     QVERIFY(!controller.lastIps.contains(server));
 
@@ -1847,16 +1944,14 @@ void TestFirewallPolicy::testScopedEndpointsEndWithTheConnection()
     };
     connect();
     FakeFirewallController controller(true);
-    firewall_policy::applyConnectedState(controller, exceptions, "192.168.1.30", false, true);
+    firewall_policy::applyConnectedState(controller, exceptions, "192.168.1.30", false, true, true);
     QCOMPARE(controller.scopedEndpoints().serverPort, 1194u);
     QCOMPARE(controller.scopedEndpoints().serverProtocol, 17u);
     QCOMPARE(controller.scopedEndpoints().proxyRelayPort, 50123u);
     QVERIFY(controller.scopedEndpoints().dnsServers.isEmpty());
 
-    firewall_policy::leaveConnection(controller, exceptions, []() { return QSet<QString>(); }, []() { return QSet<QString>(); }, false, true, false);
-    ScopedEndpoints left;
-    left.pingTargets = {"185.1.1.1", "5.6.7.8"};  // not the connection's own
-    QVERIFY(controller.scopedEndpoints() == left);
+    firewall_policy::leaveConnection(controller, exceptions, []() { return QSet<QString>(); }, []() { return QSet<QString>(); }, false, true);
+    QVERIFY(controller.scopedEndpoints() == ScopedEndpoints());
     exceptions.setHostnameLookup(true, isChanged);
     QVERIFY(isChanged);  // it had been ended too
 }
@@ -2187,7 +2282,7 @@ void leave(RefusedOffController &controller, FirewallExceptions &exceptions)
     firewall_policy::leaveConnection(controller, exceptions,
                                      [&exceptions]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
                                      [&exceptions]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
-                                     true, false, false);
+                                     true, false);
 }
 } // namespace
 

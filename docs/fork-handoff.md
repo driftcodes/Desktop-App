@@ -101,9 +101,9 @@ during an outage test. They were asked to report whether the returned IP was the
 ## 4. Status at hand-off
 
 **Latest (2026-12-28, live tests of build #38)** (section 11.25). Build #38 (`71729eae`) passed on the second VPS except
-one leak without a proxy, stopped there: Always On let every program reach 1.1.1.1:443. Corrected, not built.
-**Next, only on the user's word: build #39, the fresh installation again on the second VPS, then the main VPS** (it
-stays on build #35 until the user is at its console). The Linux test suite is still required before a merge.
+one leak without a proxy, stopped there: Always On let every program reach 1.1.1.1:443. Corrected, with the
+reviewer's three changes. **Next, approved by the reviewer and the user: build #39, its tests on the second VPS, then
+the main VPS** (it stays on build #35 until the user is at its console). The Linux test suite is still required before a merge.
 
 **Earlier (2026-12-28, live tests of build #37 and the first seconds of Windows)** (section 11.23). Build #37
 (`3b94d90a`) was tested on the second VPS only: Always On survives the update from build #35 and two restarts. Both
@@ -2844,7 +2844,7 @@ delete the sublayer. With both ignored it is noticed.
 
 ---
 
-### 11.25 Build #38 on the second VPS, and the exceptions without a proxy (2026-12-28; the fix is not built)
+### 11.25 Build #38 on the second VPS, and the exceptions without a proxy (2026-12-28)
 
 Build #38 is `71729eae`. Live results on the second VPS (real IPv6): the start of Windows stays closed with a
 SOCKS5 proxy, before and after an update; repair, removal, recovery, reconnect after an outage and the narrow
@@ -2861,35 +2861,50 @@ servers (default Cloudflare), ControlD's, the API hosts and all ping targets int
 Upstream's code does the same; the fork had limited it only with a proxy. It was not compared live with the
 official app.
 
-**Fix (Windows; not connected, no proxy, not Always On+).**
+**Fix (Windows).** The reviewer confirmed the leak in the packet recordings and the limit to programs, and asked for
+three changes to the first version (`c02c9cc3`): no ping permit for every program, no open remote, and rules left by
+an earlier version put right without the app.
 
-| Address | Programs | What |
+| Address | Programs | When and what |
 |---|---|---|
-| DNS servers, ControlD, API hosts, ping targets | Windscribe's | any port, as with a proxy (`windscribeOnlyIps`) |
-| Ping targets | every program | ICMP echo request only, not persistent (`ScopedEndpoints::pingTargets`, `scoped_permits::pingPermits`) |
-| Loopback, the advanced-parameters remote | every program | unchanged |
+| DNS servers, ControlD; without a proxy API hosts and the locations' ping targets | Windscribe's | not connected, not Always On+; any port (`windscribeOnlyIps`) |
+| Advanced-parameters `remote` | `windscribeopenvpn.exe`, System (its driver) | while a session's OpenVPN uses it, Always On+ included; TCP or UDP, the port if known (`firewall_policy::customRemoteTransport`, `lan_rules::customRemotePermits`); not persistent |
+| Loopback, the proxy | every program | unchanged |
 
-The second row is needed: a permit with a program condition does not cover `IcmpSendEcho2`. Measured on Windows
-Server 2025 with rules for one test address: with a permit for the program alone its TCP worked and its pings
-did not; with the echo request permitted as well both worked, and another program could ping but not open TCP.
+- **No ICMP ping with the firewall on** (`ping_policy`, `PingManager::setIcmpAllowed`). A permit with a program
+  condition does not cover `IcmpSendEcho2` (measured on Windows Server 2025), so it could only be for all.
+  Locations are measured over HTTP, also with `ws-use-icmp-pings`; an imported profile's server is not measured and
+  not counted as failed.
+- **The remote.** Only OpenVPN connects to it in the place of the server. WireGuard picks the node with that address
+  and IKEv2 dials it as its server, so both have the ordinary server exception. An imported profile does not get the
+  advanced parameters. Never "any protocol": with System among the programs a ping could be covered.
+- **Rules of an earlier version** (`rules_migration.cpp`). They are persistent and stayed until the app had started.
+  Now the service removes, at its start and after its blocks were seen to, every persistent permit in the firewall's
+  sublayer that weighs less than 4 and has no program, no adapter and more than loopback. One transaction: if a step
+  fails nothing changes, and it is tried again with the service's other retries. Rules of this version carry
+  `rules version 2` in the sublayer's description and are not touched; raise `kRulesVersion` when a persistent
+  permit is narrowed again. Permits that are not persistent stay (an excluded RDP address during an update).
 
-`firewall_policy::leaveConnection` now takes the Always On+ mode, so that leaving a connection opens no pings
-there. macOS and Linux cannot limit a permit to programs and are unchanged.
+macOS and Linux cannot limit a permit to programs and are unchanged.
 
-**Limits.** Any program can ping the ping targets while the app runs without a proxy. The rules of the version
-before stay until the app has started once after the update. If the service cannot identify Windscribe's
-programs, it opens none of these addresses and the request counts as incomplete, as with a proxy.
+**Limits.** The proxy's address stays open to every program, as before (loopback for a local Throne). A `remote` given
+as a hostname is looked up by OpenVPN itself, as before. If the service cannot identify Windscribe's programs, it
+opens none of these addresses and the request counts as incomplete.
 
-**Checked, without a build (Windows, 2026-12-28):** `firewallpolicy` 59/59 (one test new, the one that demanded
-upstream's list without a proxy now demands the opposite on Windows), `scopedpermits` (new `testPingPermits`),
-`connectionmanager` 287/287, `firewallcontrollerwin`, `connectivitydiagnostic`, `proxysettings`, `extraconfig`, the
-attempt strategies, `ikev2connection`, `wireguardconnection`, `startfilters` (its header includes the changed
-`scoped_permit_plan.h`), `openvpnproxyargs` (without `/WX`) and four more of the helper's suites. 16 deliberate
-breaks, all noticed. Not run here: `openvpnconnection` (compiled only), `phantomwireguarddevices` (it removes every
-phantom WireGuard device of the machine; its files are unchanged) and the Linux suite.
+**Checked, without a build (Windows, 2026-12-28):** `firewallpolicy` 61/61 (new: `testNoIcmpPingUnderTheFirewall`,
+`testCustomRemoteOnlyForOpenVpnDuringASession`, `testCustomRemoteTransport`), `connectionmanager` 287/287,
+`firewallcontrollerwin`, `connectivitydiagnostic`, `proxysettings`, `extraconfig`, the attempt strategies,
+`ikev2connection`, `wireguardconnection`, `scopedpermits` (new: `testObsoletePermits`, `testCustomRemotePermits`),
+`rulesmigration` (new: against Windows itself, in a transaction that is always aborted and a sublayer of its own),
+`startfilters`, `openvpnproxyargs` (without `/WX`) and four more of the helper's suites. 42 deliberate breaks, 41
+noticed. The other, a failed listing ignored before the deletion, changes no result: the check afterwards refuses.
+The service's own calls to the migration are compiled, not tested by a suite: the update on the second VPS shows them.
+Not run here: `openvpnconnection` (compiled only), `phantomwireguarddevices` (it removes every phantom WireGuard
+device of the machine; its files are unchanged) and the Linux suite.
 
-**Still to show with a finished installer:** the fresh installation with Always On and two restarts again; that
-login, the location pings and a connection without a proxy work with Always On on.
+**Still to show with a finished installer:** the update from #38 with its rules in place and a restart before the app
+runs; the fresh installation with Always On and two restarts again; that login, location latency and a connection
+without a proxy work with Always On on; the remote; SOCKS5 and Always On+ again.
 
 ## 12. Building locally on Windows (only if the user asks)
 
@@ -2909,8 +2924,8 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 **Current (2026-12-28, after the tests of build #38; supersedes the paragraphs below):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.25. Work on `phase3/throne-udp`; keep `adc34884` in its history.
-Build #39 only on the user's word; the main VPS only with the user at its console. No PR, merge or upstream sync, F2
-stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
+Build #39 and its tests on the second VPS are authorized; the main VPS only with the user at its console. No PR, merge
+or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
 
 **Earlier (2026-12-28, after the corrections of 11.24):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.24. Work on `phase3/throne-udp`; keep `adc34884` in its history.

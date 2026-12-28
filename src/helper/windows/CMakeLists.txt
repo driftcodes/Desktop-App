@@ -20,6 +20,7 @@ set(SOURCES
     dohdata.cpp
     executecmd.cpp
     firewallfilter.cpp
+    rules_migration.cpp
     start_filters.cpp
     firewallonboot.cpp
     fwpm_wrapper.cpp

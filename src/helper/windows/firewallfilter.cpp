@@ -6,6 +6,7 @@
 #include "firewallfilter.h"
 #include "utils.h"
 #include "adapters_info.h"
+#include "rules_migration.h"
 #include "scoped_permit_plan.h"
 #include "start_filters.h"
 
@@ -66,7 +67,8 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
     FWPM_SUBLAYER0 subLayer = {0};
     subLayer.subLayerKey = subLayerGUID_;
     subLayer.displayData.name = (wchar_t *)FIREWALL_SUBLAYER_NAMEW;
-    subLayer.displayData.description = (wchar_t *)FIREWALL_SUBLAYER_NAMEW;
+    std::wstring description = rules_migration::subLayerDescription(FIREWALL_SUBLAYER_NAMEW);
+    subLayer.displayData.description = description.data();
     subLayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
     subLayer.weight = 0xFFFF;
 
@@ -196,6 +198,28 @@ bool FirewallFilter::holdLanPermit()
     }
     fwpmWrapper_.unlock();
     return isHeld;
+}
+
+bool FirewallFilter::migrateObsoletePermits()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
+    using rules_migration::RulesOrigin;
+    const RulesOrigin origin = rules_migration::origin(hEngine, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW);
+    bool isDone = origin == RulesOrigin::kNone || origin == RulesOrigin::kCurrent;
+    if (origin == RulesOrigin::kEarlier) {
+        size_t removedCount = 0;
+        isDone = runTransaction([&]() {
+            return rules_migration::removeObsoletePermits(hEngine, subLayerGUID_, removedCount);
+        });
+        if (isDone) {
+            spdlog::info("FirewallFilter: rules of an earlier version are in place; {} permit(s) for every program removed", removedCount);
+        } else {
+            spdlog::error("FirewallFilter: permits of an earlier version could not be removed; every rule stays, retrying");
+        }
+    }
+    fwpmWrapper_.unlock();
+    return isDone;
 }
 
 bool FirewallFilter::off()
@@ -590,7 +614,8 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     }
 
     // Addresses only Windscribe's own programs may reach (while not connected: the DNS servers and, without
-    // a proxy, the API hosts and ping targets). Any port, like the filter above, but only for these applications: another program's
+    // a proxy, the API hosts and the locations' ping targets, measured over HTTP). Any port, like the filter
+    // above, but only for these applications: another program's
     // ordinary DNS or DNS-over-HTTPS to them is blocked. Throne and other excluded apps keep their own
     // split-tunnel permit. If the programs could not be identified, no permit is added at all (a
     // permit without a program condition would apply to every program); the rest of the firewall
@@ -611,15 +636,8 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
         }
     }
 
-    // The pings themselves (scoped_permits::pingPermits).
-    for (const auto &permit : scoped_permits::pingPermits(endpoints.pingTargets)) {
-        const std::vector<types::IpAddressRange> ipAddr = { permit.target };
-        ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr,
-                                 &ipAddr, permit.icmpType, 0, nullptr, permit.isPersistent, permit.protocol);
-        if (!ret) {
-            spdlog::error("Could not add ping target allow filter");
-            isComplete = false;
-        }
+    if (!addCustomRemotePermits(engineHandle, endpoints, lanRequest)) {
+        isComplete = false;
     }
 
     if (!addEssentialPermits(engineHandle, &filterIdsRequired_)) {
@@ -779,6 +797,32 @@ bool FirewallFilter::addLocalPermits(HANDLE engineHandle, const lan_rules::Endpo
             !Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight, subLayerGUID_,
                                 FIREWALL_SUBLAYER_NAMEW, nullptr, &range, 0, permit.remotePort, &programs, false, permit.protocol)) {
             spdlog::error("Could not add the allow filter for one of the connection's addresses in the local network");
+            isComplete = false;
+        }
+    }
+    return isComplete;
+}
+
+bool FirewallFilter::addCustomRemotePermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest)
+{
+    const std::vector<lan_rules::CustomRemotePermit> permits = lan_rules::customRemotePermits(lanRequest, endpoints);
+    if (permits.empty()) {
+        return true;
+    }
+    // OpenVPN, and the system's own for its driver (DCO). Not the service host.
+    AppsIds programs;
+    programs.setFromList({L"System", Utils::getExePath() + L"\\" WS_PRODUCT_NAME_LOWER_W L"openvpn.exe"});
+    bool isComplete = programs.unresolved().empty();
+    if (programs.count() == 0) {
+        // Without a program condition the permit would apply to every program.
+        spdlog::error("FirewallFilter: OpenVPN is unknown, not permitting the advanced parameters' remote for any program");
+        return false;
+    }
+    for (const auto &permit : permits) {
+        const std::vector<types::IpAddressRange> range = { permit.range };
+        if (!Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW,
+                                nullptr, &range, 0, permit.remotePort, &programs, false, permit.protocol)) {
+            spdlog::error("Could not add the allow filter for the advanced parameters' remote");
             isComplete = false;
         }
     }

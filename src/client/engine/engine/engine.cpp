@@ -841,6 +841,11 @@ void Engine::initPart2()
 #endif
 
     locationsModel_ = new locationsmodel::LocationsModel(this, connectStateController_, networkDetectionManager_);
+#ifdef Q_OS_WIN
+    // With the firewall on no ICMP ping leaves this computer: it could only be permitted for every program
+    // (ping_policy).
+    locationsModel_->setIcmpAllowed([this]() { return !firewallController_->isFirewallWanted(); });
+#endif
     connect(locationsModel_, &locationsmodel::LocationsModel::whitelistLocationsIpsChanged, this, &Engine::onLocationsModelWhitelistIpsChanged);
     connect(locationsModel_, &locationsmodel::LocationsModel::whitelistCustomConfigsIpsChanged, this, &Engine::onLocationsModelWhitelistCustomConfigIpsChanged);
 
@@ -2633,7 +2638,12 @@ void Engine::onConnectionManagerConnectingToHostname(const QString &hostname, co
     const firewall_policy::ServerTransport transport = firewall_policy::serverTransport(
         lastConnectingProtocol_, lastConnectingPort_, requestProfileText_, ExtraConfig::instance().getExtraConfigForOpenVpn());
     firewallExceptions_.setServerTransport(transport.port, transport.protocol, bChanged3);
-    if (bChanged1 || bChanged2 || bChanged3)
+    bool bChanged4 = false;
+    const firewall_policy::CustomRemoteTransport remote = firewall_policy::customRemoteTransport(
+        lastConnectingProtocol_, lastConnectingPort_, locationId_.isCustomConfigsLocation(),
+        ExtraConfig::instance().getExtraConfigForOpenVpn());
+    firewallExceptions_.setCustomRemoteTransport(remote.isUsed, remote.port, remote.protocol, bChanged4);
+    if (bChanged1 || bChanged2 || bChanged3 || bChanged4)
     {
         updateFirewallSettings();
     }
@@ -2733,7 +2743,18 @@ void Engine::emergencyConnectClickImpl()
     req.openVpn.isEmergencyConnect = true;
     // Consider the isAPIAntiCensorship(ExtraTLSPadding) option for openvpn connections
     req.openVpn.isAntiCensorship = engineSettings_.isAPIAntiCensorship();
+    // It has its own servers and ports; the advanced-parameters remote replaces them too (MakeOVPNFile).
+    useCustomRemoteForEmergencyConnect(true);
     emergencyConnectionManager_->clickConnect(req);
+}
+
+void Engine::useCustomRemoteForEmergencyConnect(bool isUsed)
+{
+    bool isChanged = false;
+    firewallExceptions_.setCustomRemoteTransport(isUsed, 0, 0, isChanged);
+    if (isChanged) {
+        updateFirewallSettings();
+    }
 }
 
 void Engine::emergencyDisconnectClickImpl()
@@ -3069,6 +3090,7 @@ void Engine::onEmergencyConnectionConnected()
 void Engine::onEmergencyConnectionDisconnected(DISCONNECT_REASON reason)
 {
     qCDebug(LOG_BASIC) << "Engine::onEmergencyConnectionDisconnected(), reason =" << reason;
+    useCustomRemoteForEmergencyConnect(false);
 
     // enable proxy
     const types::ProxySettings proxySettings = requestProxySettings();
@@ -3108,6 +3130,7 @@ void Engine::onEmergencyConnectionReconnecting()
 void Engine::onEmergencyConnectionError(ConnectError err, const CurrentConnectionDescr & /*descr*/, const QString & /*errorDetail*/)
 {
     qCDebug(LOG_BASIC) << "Engine::onEmergencyConnectionError(), err =" << static_cast<int>(err);
+    useCustomRemoteForEmergencyConnect(false);
     // The frontend keys off the dedicated emergency channel, not the error code, so the real
     // underlying error is forwarded as-is.
     emergencyConnectStateController_->setDisconnectedState(DISCONNECTED_WITH_ERROR, err);
@@ -3740,8 +3763,9 @@ void Engine::restoreWsnetProxySettings()
 
 namespace {
 #ifdef Q_OS_WIN
-// The Windows helper can limit a permit to Windscribe's own programs; the DNS servers and, without a
-// proxy, the API hosts and ping targets are scoped that way while not connected (see FirewallExceptions).
+// The Windows helper can limit a permit to programs. While not connected the DNS servers and, without a proxy,
+// the API hosts and ping targets are for Windscribe's own; the advanced-parameters remote is for OpenVPN,
+// connected or not (see FirewallExceptions).
 constexpr bool kScopeDnsToWindscribe = true;
 #else
 constexpr bool kScopeDnsToWindscribe = false;
@@ -3778,7 +3802,7 @@ void Engine::updateFirewallSettings(bool forceTurnOn)
         } else {
             firewallController_->firewallOn(
                 serverExceptionIp(connectionManager_->getLastConnectedIp()),
-                firewallExceptions_.getIPAddressesForFirewallForConnectedState(),
+                firewallExceptions_.getIPAddressesForFirewallForConnectedState(kScopeDnsToWindscribe),
                 engineSettings_.isAllowLanTraffic(),
                 locationId_.isCustomConfigsLocation(),
                 true);
@@ -3953,8 +3977,7 @@ void Engine::doDisconnectRestoreStuff()
     firewall_policy::leaveConnection(*firewallController_, firewallExceptions_,
                                      [this]() { return firewallIpsWhileNotConnected(); },
                                      [this]() { return firewallWindscribeOnlyIpsWhileNotConnected(); },
-                                     engineSettings_.isAllowLanTraffic(), locationId_.isCustomConfigsLocation(),
-                                     engineSettings_.firewallSettings().mode == FIREWALL_MODE_ALWAYS_ON_PLUS);
+                                     engineSettings_.isAllowLanTraffic(), locationId_.isCustomConfigsLocation());
 
 #ifdef Q_OS_WIN
     helper_->setIPv6EnabledInFirewall(true);
@@ -4093,7 +4116,7 @@ void Engine::applyConnectedFirewall()
 {
     firewall_policy::applyConnectedState(*firewallController_, firewallExceptions_,
                                          serverExceptionIp(connectionManager_->getLastConnectedIp()),
-                                         engineSettings_.isAllowLanTraffic(), locationId_.isCustomConfigsLocation());
+                                         engineSettings_.isAllowLanTraffic(), locationId_.isCustomConfigsLocation(), kScopeDnsToWindscribe);
 #ifdef Q_OS_WIN
     confirmFirewallOnIfApplied();
 #endif

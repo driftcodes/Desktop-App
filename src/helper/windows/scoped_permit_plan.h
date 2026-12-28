@@ -28,32 +28,24 @@ inline std::vector<std::wstring> windscribeOnlyPermits(const std::vector<std::ws
     return ips;
 }
 
-// FirewallFilter: the latency pings of a session without a proxy. Windows does not attribute a ping
-// (IcmpSendEcho2) to the program that sent it, so a permit with a program condition does not cover it.
-// The permit is therefore for every program, but only for an ICMP echo request to exactly these
-// addresses; everything else to them is for Windscribe's own programs (windscribeOnlyPermits). WFP takes
-// the ICMP type in the place of the local port. Not persistent: only the running app pings, and it sends
-// its firewall request again after a restart.
-constexpr uint8_t kIcmpV4 = 1;
-constexpr uint16_t kIcmpV4EchoRequest = 8;
-struct PingPermit
+// A permit in the main firewall's sublayer, as far as it matters for rules an earlier version left behind.
+struct InstalledPermit
 {
-    types::IpAddressRange target;
-    uint8_t protocol = kIcmpV4;
-    uint16_t icmpType = kIcmpV4EchoRequest;
     bool isPersistent = false;
+    uint8_t weight = 0;
+    bool isForPrograms = false;   // has a program condition
+    bool isForInterface = false;  // one adapter only (the tunnel's)
+    bool isLoopbackOnly = false;
 };
-inline std::vector<PingPermit> pingPermits(const std::vector<types::IpAddress> &targets)
+// The local network's rule and everything a computer cannot do without (DHCP, loopback, neighbor discovery)
+// weigh this or more; the addresses opened one by one weigh less.
+constexpr uint8_t kLowestEssentialWeight = 4;
+// rules_migration: an address (or everything) opened to every program, for good. Permits that are not
+// persistent stay: the user's excluded addresses are among them (an RDP client's, during an update), and
+// they are gone with the next start of Windows.
+inline bool isObsoletePermit(const InstalledPermit &p)
 {
-    std::vector<PingPermit> permits;
-    std::set<types::IpAddress> seen;
-    for (const auto &target : targets) {
-        // Without a valid address the permit would have no address condition and match every ping.
-        if (target.isValid() && target.isV4() && seen.insert(target).second) {
-            permits.push_back(PingPermit{types::IpAddressRange(target, 32)});
-        }
-    }
-    return permits;
+    return p.isPersistent && !p.isForPrograms && !p.isForInterface && !p.isLoopbackOnly && p.weight < kLowestEssentialWeight;
 }
 
 // Where a resolver of a local network (a router) can live: private IPv4, link-local, IPv6 ULA and

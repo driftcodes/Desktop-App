@@ -19,6 +19,9 @@ public:
     void setConnectingIp(const QString &connectingIp, bool &bChanged);
     // What that server is reached with (firewall_policy::serverTransport).
     void setServerTransport(uint port, uint protocol, bool &bChanged);
+    // Whether the current session's OpenVPN connects to the advanced parameters' remote (setCustomRemoteIp)
+    // in the place of its server, and with what (firewall_policy::customRemoteTransport).
+    void setCustomRemoteTransport(bool isUsed, uint port, uint protocol, bool &bChanged);
     // The UDP relay the selected SOCKS5 proxy opened for the current attempt (0: none), and whether an
     // imported profile's hostname is being looked up.
     void setSocksRelayPort(uint port, bool &bChanged);
@@ -31,7 +34,9 @@ public:
     void setCustomConfigPingIps(const QStringList &listIps);
 
     QSet<QString> getIPAddressesForFirewall() const;
-    QSet<QString> getIPAddressesForFirewallForConnectedState() const;
+    // Loopback, the proxy and, unless scopeRemoteToOpenVpn, the advanced-parameters remote. With it (Windows)
+    // the remote is only ever in ScopedEndpoints: for OpenVPN, while a session uses it.
+    QSet<QString> getIPAddressesForFirewallForConnectedState(bool scopeRemoteToOpenVpn) const;
 
     // Whether a proxy (HTTP or SOCKS) carries the app's traffic and its OpenVPN TCP connections.
     // An HTTP/SOCKS proxy is selected, valid or not (an invalid one has no proxy IP but keeps the
@@ -47,16 +52,17 @@ public:
     //   starts before the tunnel is up (API requests no longer resolve locally through a proxy: see
     //   cmake/wsnet-patches). With scopeDnsToWindscribe (Windows) the DNS servers are
     //   returned by getWindscribeOnlyIPAddressesForNotConnectedState() instead, so that only
-    //   Windscribe's own programs may reach them, not every program;
-    // - no proxy, scopeDnsToWindscribe (Windows): only loopback and the advanced-parameters remote. The DNS
-    //   servers, the API hosts and the ping targets are for Windscribe's own programs (below): with the
-    //   default DNS servers any program could otherwise reach 1.1.1.1:443 outside the tunnel in Always On.
-    //   The pings themselves: ScopedEndpoints::pingTargets;
+    //   Windscribe's own programs may reach them, not every program, and the advanced-parameters remote is
+    //   in ScopedEndpoints, for OpenVPN only;
+    // - no proxy, scopeDnsToWindscribe (Windows): only loopback. The DNS servers, the API hosts and the
+    //   locations' ping targets are for Windscribe's own programs (below): with the default DNS servers any
+    //   program could otherwise reach 1.1.1.1:443 outside the tunnel in Always On;
     // - otherwise: the full list (getIPAddressesForFirewall).
     QSet<QString> getIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const;
     // The addresses only Windscribe's own programs may reach while not connected, with
     // scopeDnsToWindscribe (otherwise none): the DNS servers and, without a proxy, the API hosts and the
-    // ping targets.
+    // locations' ping targets. This covers measuring them over HTTP. Not an ICMP ping: Windows does not say
+    // which program sends one, so it could only be permitted for all (ping_policy).
     QSet<QString> getWindscribeOnlyIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const;
 
     // Forgets the finished connection's own exceptions: the server it dialed, its DNS servers, the proxy's
@@ -67,12 +73,11 @@ public:
 
     // What the connection itself uses (see ScopedEndpoints). DNS servers only while a hostname is looked up,
     // not connected and not in Always On+: the DNS policy's own, those in the local network (the others
-    // have ordinary exceptions). Ping targets only without a proxy, not connected and not in Always On+.
+    // have ordinary exceptions).
     ScopedEndpoints getScopedEndpoints(bool isVpnConnected, bool isAlwaysOnPlus) const;
 
 private:
     void addDnsServers(UniqueIpList &ipList) const;
-    void addPingTargets(UniqueIpList &ipList) const;
     void addDnsPolicyServers(UniqueIpList &ipList) const;
 
     QSet<QString> hostIPs_;
@@ -81,6 +86,9 @@ private:
     uint socksRelayPort_ = 0;
     uint serverPort_ = 0;
     uint serverProtocol_ = 0;
+    bool isCustomRemoteUsed_ = false;
+    uint customRemotePort_ = 0;
+    uint customRemoteProtocol_ = 0;
     bool isHostnameLookup_ = false;
     bool isProxySelected_ = false;
     QString remoteIP_;

@@ -220,15 +220,17 @@ Emergency Connect is unchanged and never uses the proxy.
   servers Windscribe uses (Cloudflare unless you chose others), ControlD's, Windscribe's API addresses and the
   ping targets are open only to Windscribe's own programs. Before, every program could reach them: on a
   fresh installation of build #38 a test program reached 1.1.1.1 on port 443 with the real address.
-  - One opening for every program is left: the ping itself (an ICMP echo request) to the ping targets.
-    Windows does not say which program sends a ping, so it cannot be limited to Windscribe. It is not
-    there from the start of Windows, only once the app runs, and not in Always On+, while connected or with a proxy.
-  - A remote address set in the advanced parameters stays open to every program, as before.
-  - The rules of an earlier build stay in place until the app has started. **After an update, start the app
-    once before you restart the computer.**
+  - No pings while the firewall is on: Windows does not say which program sends one, so it could only be
+    permitted for all. Windscribe's locations are measured over HTTP, also with `ws-use-icmp-pings`. An imported
+    profile then keeps the latency it had, or shows none; it connects as before.
+  - A `remote` address in the advanced parameters is open to OpenVPN only, while a connection uses it, with
+    that connection's protocol and port (or the `proto`, `port` and `rport` set there). WireGuard and IKEv2
+    reach the server through the exception every connection has.
+  - After an update the service takes the wide openings of the earlier build away as it starts, before the app
+    runs. If that fails, every rule stays as it is, and it tries again.
   - macOS and Linux are unchanged.
-- **Updating from build #35.** It may have lost its saved Always On without a sign. Here too: start the app once
-  after the update, before you restart the computer. Until then a restart may be open.
+- **Updating from build #35.** It may have lost its saved Always On without a sign. Start the app once after the
+  update, before you restart the computer. Until then a restart may be open.
 - **Always On at boot (before the app starts).** The Windows controller does not use the list it is
   given for the boot-time firewall: the helper simply keeps the rules it last applied, which persist
   across a restart, and the DNS baseline's persistent part with them (see above). When the service

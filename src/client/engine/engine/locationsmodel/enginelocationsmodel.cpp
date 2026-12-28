@@ -40,6 +40,12 @@ void LocationsModel::setCustomConfigDirectProbesAllowed(bool allowed)
     customConfigLocationsModel_->setDirectProbesAllowed(allowed);
 }
 
+void LocationsModel::setIcmpAllowed(const std::function<bool()> &isIcmpAllowed)
+{
+    apiLocationsModel_->setIcmpAllowed(isIcmpAllowed);
+    customConfigLocationsModel_->setIcmpAllowed(isIcmpAllowed);
+}
+
 void LocationsModel::clear()
 {
     apiLocationsModel_->clear();

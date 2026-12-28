@@ -20,10 +20,10 @@ AutomaticAction afterConnected(FIREWALL_MODE mode, FIREWALL_WHEN when, bool isFi
 }
 
 void applyConnectedState(FirewallController &controller, FirewallExceptions &exceptions, const QString &connectedIp,
-                         bool allowLanTraffic, bool isCustomConfig)
+                         bool allowLanTraffic, bool isCustomConfig, bool scopeRemoteToOpenVpn)
 {
     controller.setScopedEndpoints(exceptions.getScopedEndpoints(true, false));
-    controller.firewallOn(connectedIp, exceptions.getIPAddressesForFirewallForConnectedState(), allowLanTraffic,
+    controller.firewallOn(connectedIp, exceptions.getIPAddressesForFirewallForConnectedState(scopeRemoteToOpenVpn), allowLanTraffic,
                           isCustomConfig, true);
 }
 
@@ -69,11 +69,10 @@ bool isOnApplied(const FirewallController &controller)
 
 void leaveConnection(FirewallController &controller, FirewallExceptions &exceptions,
                      const std::function<QSet<QString>()> &notConnectedIps,
-                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig,
-                     bool isAlwaysOnPlus)
+                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig)
 {
     exceptions.clearConnectionExceptions();
-    controller.setScopedEndpoints(exceptions.getScopedEndpoints(false, isAlwaysOnPlus));
+    controller.setScopedEndpoints(exceptions.getScopedEndpoints(false, false));
     if (controller.isOnForRefresh()) {  // a pending firewall off stays off (review round 4, A2)
         controller.firewallOn(exceptions.connectingIp(), notConnectedIps(), allowLanTraffic, isCustomConfig, false,
                               windscribeOnlyIps());

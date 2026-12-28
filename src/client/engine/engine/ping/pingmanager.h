@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QObject>
 #include <QTimer>
 #include <QDateTime>
@@ -28,6 +30,9 @@ class PingManager : public QObject
 public:
     explicit PingManager(QObject *parent, IConnectStateController *stateController, INetworkDetectionManager *networkDetectionManager,
                          const QString &storageSettingName);
+
+    // Asked before every round of measurements: whether ICMP may be used now (ping_policy). Not set: always.
+    void setIcmpAllowed(std::function<bool()> isIcmpAllowed);
 
     void updateIps(const QVector<PingIpInfo> &ips);
     void clearIps();
@@ -94,6 +99,7 @@ private:
     QTimer pingTimer_;
     bool isLogPings_;
     bool isUseIcmpPings_;
+    std::function<bool()> isIcmpAllowed_;
 
     // IPs to update when in disconnected state. hasPendingIps_ tells an update to an empty list
     // (e.g. clearIps() while connected) apart from no update at all.

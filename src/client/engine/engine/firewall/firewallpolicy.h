@@ -31,8 +31,7 @@ AutomaticAction afterConnected(FIREWALL_MODE mode, FIREWALL_WHEN when, bool isFi
 // It never turns the firewall on or off.
 void leaveConnection(FirewallController &controller, FirewallExceptions &exceptions,
                      const std::function<QSet<QString>()> &notConnectedIps,
-                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig,
-                     bool isAlwaysOnPlus);
+                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig);
 
 // 10.255.255.0/24: addresses inside Windscribe's tunnel, never a VPN server's. A profile naming one is
 // refused, and the firewall (which blocks the range outside the tunnel) gets no exception for it.
@@ -109,6 +108,40 @@ inline ServerTransport serverTransport(types::Protocol protocol, uint port, cons
         return {};
     }
     return {hasDirective(profile, {"rport"}) ? 0 : port, protocol == types::Protocol::OPENVPN_UDP ? 17u : 6u};
+}
+
+// What OpenVPN reaches the advanced parameters' "remote" with, when it connects to it in the place of the
+// session's server: MakeOVPNFile adds the parameters to every configuration it builds, so to those of
+// Windscribe's own locations, not to an imported profile. WireGuard and IKEv2 take the remote as the session's
+// server itself, which has its own exception.
+struct CustomRemoteTransport
+{
+    bool isUsed = false;
+    uint port = 0;      // 0: not known, any
+    uint protocol = 0;  // IPPROTO_TCP (6), IPPROTO_UDP (17); 0: not known, either
+};
+inline CustomRemoteTransport customRemoteTransport(types::Protocol protocol, uint port, bool isImportedProfile,
+                                                   const QString &extraOpenVpnConfig)
+{
+    const bool isWrapped = protocol.isStunnelOrWStunnelProtocol();
+    if (isImportedProfile || (protocol != types::Protocol::OPENVPN_UDP && protocol != types::Protocol::OPENVPN_TCP && !isWrapped)) {
+        return {};
+    }
+    // The wrapped protocols' configuration names the wrapper's local port, not one of the remote's.
+    CustomRemoteTransport transport{true, isWrapped ? 0 : port, protocol == types::Protocol::OPENVPN_UDP ? 17u : 6u};
+    const QStringList lines = extraOpenVpnConfig.split('\n');
+    for (const QString &line : lines) {
+        const QStringList words = line.simplified().split(' ');
+        const QString directive = words[0].startsWith("--") ? words[0].mid(2) : words[0];
+        const QString value = words.value(1);
+        if (directive.compare("port", Qt::CaseInsensitive) == 0 || directive.compare("rport", Qt::CaseInsensitive) == 0) {
+            const uint number = value.toUInt();
+            transport.port = number <= 65535 ? number : 0;
+        } else if (directive.compare("proto", Qt::CaseInsensitive) == 0) {
+            transport.protocol = value.startsWith("udp", Qt::CaseInsensitive) ? 17 : value.startsWith("tcp", Qt::CaseInsensitive) ? 6 : 0;
+        }
+    }
+    return transport;
 }
 
 // The port to permit at the SOCKS5 proxy for the UDP relay it opened for OpenVPN; 0: none. Only a relay at
@@ -191,8 +224,9 @@ inline bool isFirewallReady(bool isWanted, bool isComplete, bool isActuallyOn)
 // The engine applies it once the tunnel is up and, if the helper did not apply it completely, sends
 // exactly this again before reporting connected (not the not-connected rules, which the generic
 // update would pick while the connect state still says CONNECTING).
+// scopeRemoteToOpenVpn: see FirewallExceptions::getIPAddressesForFirewallForConnectedState.
 void applyConnectedState(FirewallController &controller, FirewallExceptions &exceptions, const QString &connectedIp,
-                         bool allowLanTraffic, bool isCustomConfig);
+                         bool allowLanTraffic, bool isCustomConfig, bool scopeRemoteToOpenVpn);
 
 // Whether the engine applies the connected-state firewall once the tunnel is up: when the firewall is
 // meant to be on, also if a status query fails then (the query alone decided before).

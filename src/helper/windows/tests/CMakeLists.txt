@@ -125,6 +125,26 @@ if(IS_BUILD_TESTS)
     # Needs elevation; without it the test skips itself.
     set_tests_properties(startfilters PROPERTIES SKIP_RETURN_CODE 77)
 
+    # The permits an earlier version left for every program, taken away at the start of the service: like the
+    # test above, against Windows itself in a transaction that is always aborted, in a sublayer of its own.
+    add_executable(rulesmigration.test
+        rulesmigration.test.cpp
+        ../../../client/client-common/types/ipaddress.cpp
+    )
+    target_link_libraries(rulesmigration.test PRIVATE
+        Fwpuclnt
+        Rpcrt4
+        Ws2_32
+        spdlog::spdlog
+    )
+    target_include_directories(rulesmigration.test PRIVATE
+        ..
+        ../../../client/client-common
+    )
+    set_target_properties(rulesmigration.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(rulesmigration)
+    set_tests_properties(rulesmigration PROPERTIES SKIP_RETURN_CODE 77)
+
     # OpenVPN proxy arguments shared by the helpers: a proxy is refused, never dropped; SOCKS "stdin"
     # only with a username. Header-only and portable.
     add_executable(openvpnproxyargs.test

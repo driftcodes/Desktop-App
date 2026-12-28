@@ -408,6 +408,7 @@ private:
     QString requestProfileText_;           // the imported profile it was made with ("" none)
     QString serverExceptionIp(const QString &serverIp) const;  // for this request (none through a proxy)
     void updateScopedEndpoints();  // before every firewallOn the engine sends itself
+    void useCustomRemoteForEmergencyConnect(bool isUsed);
     void applyConnectedFirewall();
     // Points the engine's own traffic (API, firewall proxy exception, imported-server probes) at
     // requestProxySettings() when that changed.

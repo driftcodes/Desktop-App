@@ -47,6 +47,10 @@ public:
     // blocks DNS to IPv6 link-local: while no DNS baseline is in place they would let any program
     // query a router's DNS.
     bool holdLanPermit();
+    // Rules kept from an earlier version (persistent): its permits for every program go, everything else
+    // stays (rules_migration.h). All or nothing: if it fails, nothing has changed. Whether it is done (also
+    // when there is nothing to do).
+    bool migrateObsoletePermits();
     // Retries bringing the split-tunnel filters (app and IP exclusions) in line with the latest
     // settings, after an update that failed or could not read the firewall's state; called periodically.
     void retryPendingSplitTunnelUpdate();
@@ -113,6 +117,8 @@ private:
     bool addPermitFilterForVpnAndSystemServices(HANDLE engineHandle, const wchar_t *ip, const lan_rules::Request &lanRequest);
     // The connection's own addresses in the local network (lan_rules::localPermits).
     bool addLocalPermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest);
+    // The advanced parameters' remote, for OpenVPN (lan_rules::customRemotePermits).
+    bool addCustomRemotePermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest);
     bool addLanRule(HANDLE engineHandle, const lan_rules::Rule &rule, NET_LUID *luid);
     bool addLinkLocalDnsBlock(HANDLE engineHandle, std::vector<UINT64> *filterIds);
     // What stays permitted whatever the settings: DHCP, loopback, IPv6 link-local and neighbor discovery.

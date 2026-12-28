@@ -28,6 +28,7 @@ public:
     // model does not resolve their hostnames, ping them or add them to the firewall exceptions: each
     // of those would contact the endpoint (or a resolver) directly over the physical connection.
     void setDirectProbesAllowed(bool allowed);
+    void setIcmpAllowed(std::function<bool()> isIcmpAllowed) { pingManager_.setIcmpAllowed(std::move(isIcmpAllowed)); }
 
     QSharedPointer<BaseLocationInfo> getMutableLocationInfoById(const LocationID &locationId);
 

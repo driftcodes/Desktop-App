@@ -142,7 +142,11 @@ struct Endpoints
     uint16_t proxyPort = 0;         // TCP
     uint16_t proxyRelayPort = 0;    // the UDP relay the SOCKS5 proxy opened for this attempt; 0: none
     std::vector<types::IpAddress> dnsServers;  // see localDnsServers
-    std::vector<types::IpAddress> pingTargets;  // not a permit in the local network: scoped_permits::pingPermits
+    // The advanced parameters' "remote", which OpenVPN connects to in the place of the server; set while a
+    // session does. See customRemotePermits.
+    types::IpAddress customRemote;
+    uint16_t customRemotePort = 0;     // 0: not known, any
+    uint8_t customRemoteProtocol = 0;  // kTcp, kUdp; 0: not known, either
 };
 
 // A permit above the local-network block: one address, the programs that use it, and what they use it for.
@@ -176,6 +180,30 @@ inline std::vector<LocalPermit> localPermits(const Request &r, const Endpoints &
     for (const auto &server : localDnsServers(r, e.dnsServers)) {
         permits.push_back({Programs::kWindscribe, server, kUdp, kDnsPort});
         permits.push_back({Programs::kWindscribe, server, kTcp, kDnsPort});
+    }
+    return permits;
+}
+
+// The permits for the advanced parameters' remote, for OpenVPN only (WireGuard and IKEv2 connect to the
+// session's server, which has its own). It was open to every program, at all times. Always TCP or UDP, never
+// "any protocol": the programs include the system's own (OpenVPN's driver), and with it a ping would be
+// covered whoever sends it. In the local network the "Allow LAN traffic" setting decides, as before.
+struct CustomRemotePermit
+{
+    types::IpAddressRange range;
+    uint8_t protocol;
+    uint16_t remotePort;  // 0: any
+};
+inline std::vector<CustomRemotePermit> customRemotePermits(const Request &r, const Endpoints &e)
+{
+    std::vector<CustomRemotePermit> permits;
+    if (!e.customRemote.isV4() || endpointPermit(r, e.customRemote) != EndpointPermit::kOrdinary) {
+        return permits;
+    }
+    for (const uint8_t protocol : {kTcp, kUdp}) {
+        if (e.customRemoteProtocol == 0 || e.customRemoteProtocol == protocol) {
+            permits.push_back({types::IpAddressRange(e.customRemote, 32), protocol, e.customRemotePort});
+        }
     }
     return permits;
 }

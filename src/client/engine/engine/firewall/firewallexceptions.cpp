@@ -66,6 +66,14 @@ void FirewallExceptions::setServerTransport(uint port, uint protocol, bool &bCha
     serverProtocol_ = protocol;
 }
 
+void FirewallExceptions::setCustomRemoteTransport(bool isUsed, uint port, uint protocol, bool &bChanged)
+{
+    bChanged = isCustomRemoteUsed_ != isUsed || customRemotePort_ != port || customRemoteProtocol_ != protocol;
+    isCustomRemoteUsed_ = isUsed;
+    customRemotePort_ = port;
+    customRemoteProtocol_ = protocol;
+}
+
 void FirewallExceptions::setSocksRelayPort(uint port, bool &bChanged)
 {
     bChanged = socksRelayPort_ != port;
@@ -130,17 +138,6 @@ void FirewallExceptions::addDnsPolicyServers(UniqueIpList &ipList) const
 
 }
 
-void FirewallExceptions::addPingTargets(UniqueIpList &ipList) const
-{
-    for (const QStringList *targets : {&locationsPingIPs_, &customConfigsPingIPs_}) {
-        for (const QString &s : *targets) {
-            if (!s.isEmpty()) {
-                ipList.add(s);
-            }
-        }
-    }
-}
-
 void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
 {
     addDnsPolicyServers(ipList);
@@ -177,7 +174,17 @@ QSet<QString> FirewallExceptions::getIPAddressesForFirewall() const
         ipList.add(remoteIP_);
     }
 
-    addPingTargets(ipList);
+    for (const QString &sl : locationsPingIPs_) {
+        if (!sl.isEmpty()) {
+            ipList.add(sl);
+        }
+    }
+
+    for (const QString &sl : customConfigsPingIPs_) {
+        if (!sl.isEmpty()) {
+            ipList.add(sl);
+        }
+    }
 
     return ipList.get();
 }
@@ -185,7 +192,7 @@ QSet<QString> FirewallExceptions::getIPAddressesForFirewall() const
 QSet<QString> FirewallExceptions::getIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const
 {
     if (isAlwaysOnPlus) {
-        return getIPAddressesForFirewallForConnectedState();
+        return getIPAddressesForFirewallForConnectedState(scopeDnsToWindscribe);
     }
     if (!isProxySet() && !scopeDnsToWindscribe) {
         return getIPAddressesForFirewall();
@@ -196,7 +203,7 @@ QSet<QString> FirewallExceptions::getIPAddressesForNotConnectedState(bool isAlwa
     if (!proxyIP_.isEmpty()) {
         ipList.add(proxyIP_);
     }
-    if (!remoteIP_.isEmpty()) {
+    if (!remoteIP_.isEmpty() && !scopeDnsToWindscribe) {
         ipList.add(remoteIP_);
     }
     if (!scopeDnsToWindscribe) {
@@ -213,13 +220,18 @@ QSet<QString> FirewallExceptions::getWindscribeOnlyIPAddressesForNotConnectedSta
     UniqueIpList ipList;
     addDnsServers(ipList);
     if (!isProxySet()) {
-        // Reached directly without a proxy: the API, and the ping targets (some are measured over HTTP).
+        // Reached directly without a proxy: the API, and the locations' ping targets, measured over HTTP.
+        // Not the imported profiles': those are only ever pinged (ping_policy).
         for (const QString &s : hostIPs_) {
             if (!s.isEmpty()) {
                 ipList.add(s);
             }
         }
-        addPingTargets(ipList);
+        for (const QString &s : locationsPingIPs_) {
+            if (!s.isEmpty()) {
+                ipList.add(s);
+            }
+        }
     }
     return ipList.get();
 }
@@ -230,6 +242,9 @@ void FirewallExceptions::clearConnectionExceptions()
     dnsIps_.clear();
     serverPort_ = 0;
     serverProtocol_ = 0;
+    isCustomRemoteUsed_ = false;
+    customRemotePort_ = 0;
+    customRemoteProtocol_ = 0;
     socksRelayPort_ = 0;
     isHostnameLookup_ = false;
 }
@@ -247,15 +262,15 @@ ScopedEndpoints FirewallExceptions::getScopedEndpoints(bool isVpnConnected, bool
         addDnsPolicyServers(servers);
         endpoints.dnsServers = firewall_policy::lookupDnsServers(servers.get(), isHostnameLookup_, isVpnConnected, isAlwaysOnPlus);
     }
-    if (!isVpnConnected && !isAlwaysOnPlus && !isProxySet()) {
-        UniqueIpList targets;
-        addPingTargets(targets);
-        endpoints.pingTargets = targets.get();
+    if (isCustomRemoteUsed_ && !remoteIP_.isEmpty() && !isProxySet()) {
+        endpoints.customRemoteIp = remoteIP_;
+        endpoints.customRemotePort = customRemotePort_;
+        endpoints.customRemoteProtocol = customRemoteProtocol_;
     }
     return endpoints;
 }
 
-QSet<QString> FirewallExceptions::getIPAddressesForFirewallForConnectedState() const
+QSet<QString> FirewallExceptions::getIPAddressesForFirewallForConnectedState(bool scopeRemoteToOpenVpn) const
 {
     UniqueIpList ipList;
     ipList.add("127.0.0.1");
@@ -264,7 +279,7 @@ QSet<QString> FirewallExceptions::getIPAddressesForFirewallForConnectedState() c
         ipList.add(proxyIP_);
     }
 
-    if (!remoteIP_.isEmpty()) {
+    if (!remoteIP_.isEmpty() && !scopeRemoteToOpenVpn) {
         ipList.add(remoteIP_);
     }
 

@@ -30,6 +30,7 @@ public:
 
     void setLocations(const QVector<api_responses::Location> &locations, const api_responses::StaticIps &staticIps);
     void clear();
+    void setIcmpAllowed(std::function<bool()> isIcmpAllowed) { pingManager_.setIcmpAllowed(std::move(isIcmpAllowed)); }
 
     QSharedPointer<BaseLocationInfo> getMutableLocationInfoById(const LocationID &locationId);
 
