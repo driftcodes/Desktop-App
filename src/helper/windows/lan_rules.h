@@ -142,6 +142,7 @@ struct Endpoints
     uint16_t proxyPort = 0;         // TCP
     uint16_t proxyRelayPort = 0;    // the UDP relay the SOCKS5 proxy opened for this attempt; 0: none
     std::vector<types::IpAddress> dnsServers;  // see localDnsServers
+    std::vector<types::IpAddress> pingTargets;  // not a permit in the local network: scoped_permits::pingPermits
 };
 
 // A permit above the local-network block: one address, the programs that use it, and what they use it for.

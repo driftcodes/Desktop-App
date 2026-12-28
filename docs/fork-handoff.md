@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-28, live tests of build #37 and the first seconds of Windows)** (section 11.23). Build #37
+**Latest (2026-12-28, live tests of build #38)** (section 11.25). Build #38 (`71729eae`) passed on the second VPS except
+one leak without a proxy, stopped there: Always On let every program reach 1.1.1.1:443. Corrected, not built.
+**Next, only on the user's word: build #39, the fresh installation again on the second VPS, then the main VPS** (it
+stays on build #35 until the user is at its console). The Linux test suite is still required before a merge.
+
+**Earlier (2026-12-28, live tests of build #37 and the first seconds of Windows)** (section 11.23). Build #37
 (`3b94d90a`) was tested on the second VPS only: Always On survives the update from build #35 and two restarts. Both
 restarts still let a few packets out at 3.4 to 4.3 s, before Windows applied the firewall's rules; build #35 did the
 same. The tests were stopped there (B5 to B10 not run). Corrected with boot-time rules; the review of that correction
@@ -2839,6 +2844,52 @@ delete the sublayer. With both ignored it is noticed.
 
 ---
 
+### 11.25 Build #38 on the second VPS, and the exceptions without a proxy (2026-12-28; the fix is not built)
+
+Build #38 is `71729eae`. Live results on the second VPS (real IPv6): the start of Windows stays closed with a
+SOCKS5 proxy, before and after an update; repair, removal, recovery, reconnect after an outage and the narrow
+openings in the local network behaved as designed; the uninstaller, with Always On on, leaves nothing that
+closes the computer.
+
+**Known limit of the update from build #35.** #35 may have lost its saved Always On before the update. Then
+nothing says it was on, and a restart before the app has started once is open. One start of the app repairs it.
+
+**Found on a fresh installation (no proxy, default settings): a leak.** Always On, two restarts, nobody signed in:
+a program that is not Windscribe's completed TCP to 1.1.1.1:443 with the real address in every round. The rules
+for the first seconds were not the cause. `FirewallExceptions::getIPAddressesForFirewall()` puts the DNS policy's
+servers (default Cloudflare), ControlD's, the API hosts and all ping targets into the list for every program.
+Upstream's code does the same; the fork had limited it only with a proxy. It was not compared live with the
+official app.
+
+**Fix (Windows; not connected, no proxy, not Always On+).**
+
+| Address | Programs | What |
+|---|---|---|
+| DNS servers, ControlD, API hosts, ping targets | Windscribe's | any port, as with a proxy (`windscribeOnlyIps`) |
+| Ping targets | every program | ICMP echo request only, not persistent (`ScopedEndpoints::pingTargets`, `scoped_permits::pingPermits`) |
+| Loopback, the advanced-parameters remote | every program | unchanged |
+
+The second row is needed: a permit with a program condition does not cover `IcmpSendEcho2`. Measured on Windows
+Server 2025 with rules for one test address: with a permit for the program alone its TCP worked and its pings
+did not; with the echo request permitted as well both worked, and another program could ping but not open TCP.
+
+`firewall_policy::leaveConnection` now takes the Always On+ mode, so that leaving a connection opens no pings
+there. macOS and Linux cannot limit a permit to programs and are unchanged.
+
+**Limits.** Any program can ping the ping targets while the app runs without a proxy. The rules of the version
+before stay until the app has started once after the update. If the service cannot identify Windscribe's
+programs, it opens none of these addresses and the request counts as incomplete, as with a proxy.
+
+**Checked, without a build (Windows, 2026-12-28):** `firewallpolicy` 59/59 (one test new, the one that demanded
+upstream's list without a proxy now demands the opposite on Windows), `scopedpermits` (new `testPingPermits`),
+`connectionmanager` 287/287, `firewallcontrollerwin`, `connectivitydiagnostic`, `proxysettings`, `extraconfig`, the
+attempt strategies, `ikev2connection`, `wireguardconnection` and four of the helper's suites. 16 deliberate breaks,
+all noticed. Not run here: `openvpnconnection` (compiled only), `openvpnproxyargs` (did not compile with the local
+flags; unchanged), `startfilters` (unchanged) and the Linux suite.
+
+**Still to show with a finished installer:** the fresh installation with Always On and two restarts again; that
+login, the location pings and a connection without a proxy work with Always On on.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -2855,7 +2906,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-28, after the corrections of 11.24; supersedes the paragraphs below):** read section 1, section 4's
+**Current (2026-12-28, after the tests of build #38; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.25. Work on `phase3/throne-udp`; keep `adc34884` in its history.
+Build #39 only on the user's word; the main VPS only with the user at its console. No PR, merge or upstream sync, F2
+stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
+
+**Earlier (2026-12-28, after the corrections of 11.24):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.24. Work on `phase3/throne-udp`; keep `adc34884` in its history.
 Build #38 and its tests on the second VPS are authorized; the main VPS only with the user at its console. No PR, merge
 or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.

@@ -589,15 +589,15 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
         }
     }
 
-    // Addresses only Windscribe's own programs may reach (the DNS servers while not connected through a
-    // proxy). Any port, like the filter above, but only for these applications: another program's
+    // Addresses only Windscribe's own programs may reach (while not connected: the DNS servers and, without
+    // a proxy, the API hosts and ping targets). Any port, like the filter above, but only for these applications: another program's
     // ordinary DNS or DNS-over-HTTPS to them is blocked. Throne and other excluded apps keep their own
     // split-tunnel permit. If the programs could not be identified, no permit is added at all (a
     // permit without a program condition would apply to every program); the rest of the firewall
     // stays on and on() reports the failure.
     const std::vector<std::wstring> scopedIps = scoped_permits::windscribeOnlyPermits(windscribeOnlyIps, windscribeAppsIds_.count());
     if (!windscribeOnlyIps.empty() && scopedIps.empty()) {
-        spdlog::error("FirewallFilter: Windscribe programs unknown, not permitting {} DNS server(s) for any program",
+        spdlog::error("FirewallFilter: Windscribe programs unknown, not permitting {} address(es) for any program",
                       windscribeOnlyIps.size());
         isComplete = false;
     }
@@ -607,6 +607,17 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
                                  &ipAddr, 0, 0, &windscribeAppsIds_);
         if (!ret) {
             spdlog::error("Could not add " WS_PRODUCT_NAME "-only IPs allow filter");
+            isComplete = false;
+        }
+    }
+
+    // The pings themselves (scoped_permits::pingPermits).
+    for (const auto &permit : scoped_permits::pingPermits(endpoints.pingTargets)) {
+        const std::vector<types::IpAddressRange> ipAddr = { permit.target };
+        ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr,
+                                 &ipAddr, permit.icmpType, 0, nullptr, permit.isPersistent, permit.protocol);
+        if (!ret) {
+            spdlog::error("Could not add ping target allow filter");
             isComplete = false;
         }
     }

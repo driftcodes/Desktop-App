@@ -334,7 +334,8 @@ bool Helper_win::firewallOn(const QString &connectingIp, const QStringList &ips,
                                                   toStdVector(windscribeOnlyIps), bAllowLanTraffic, bIsCustomConfig,
                                                   endpoints.proxyIp.toStdWString(), endpoints.proxyPort, endpoints.proxyRelayPort,
                                                   endpoints.serverPort, endpoints.serverProtocol,
-                                                  toStdVector(QStringList(endpoints.dnsServers.begin(), endpoints.dnsServers.end())));
+                                                  toStdVector(QStringList(endpoints.dnsServers.begin(), endpoints.dnsServers.end())),
+                                                  toStdVector(QStringList(endpoints.pingTargets.begin(), endpoints.pingTargets.end())));
     recordSent(kStepFirewall, HelperCommand::firewallOn, pars);
     {
         std::lock_guard<std::mutex> lock(sentStateMutex_);

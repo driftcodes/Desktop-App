@@ -136,11 +136,64 @@ void TestFirewallPolicy::testNotConnectedExceptionsWithoutProxy()
 {
     const FirewallExceptions exceptions = makeExceptions(false);
     QVERIFY(!exceptions.isProxySet());
+    // macOS and Linux cannot limit a permit to programs: upstream's list, nothing scoped.
     QCOMPARE(exceptions.getIPAddressesForNotConnectedState(false, false), exceptions.getIPAddressesForFirewall());
-    // Without a proxy nothing is scoped, even on Windows: upstream behaviour.
-    QCOMPARE(exceptions.getIPAddressesForNotConnectedState(false, true), exceptions.getIPAddressesForFirewall());
-    QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).isEmpty());
+    QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, false).isEmpty());
     QVERIFY(exceptions.getIPAddressesForFirewall().contains("104.20.0.1"));
+
+    // Windows, build #38 on a fresh installation: Always On let every program reach 1.1.1.1:443 with the
+    // real address. Every address of the full list is now for Windscribe's programs only, except loopback.
+    const QSet<QString> everyProgram = exceptions.getIPAddressesForNotConnectedState(false, true);
+    const QSet<QString> windscribeOnly = exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true);
+    QCOMPARE(everyProgram, QSet<QString>{"127.0.0.1"});
+    QVERIFY(!windscribeOnly.contains("127.0.0.1"));
+    // Nothing Windscribe itself needs is lost.
+    QCOMPARE(everyProgram + windscribeOnly, exceptions.getIPAddressesForFirewall());
+    for (const DNS_POLICY_TYPE policy : {DNS_TYPE_OPEN_DNS, DNS_TYPE_CLOUDFLARE, DNS_TYPE_GOOGLE, DNS_TYPE_CONTROLD}) {
+        FirewallExceptions other = makeExceptions(false);
+        other.setDnsPolicy(policy);
+        QCOMPARE(other.getIPAddressesForNotConnectedState(false, true), QSet<QString>{"127.0.0.1"});
+        QCOMPARE(other.getWindscribeOnlyIPAddressesForNotConnectedState(false, true) + QSet<QString>{"127.0.0.1"},
+                 other.getIPAddressesForFirewall());
+    }
+    // Always On+ stays as narrow as before.
+    QCOMPARE(exceptions.getIPAddressesForNotConnectedState(true, true), exceptions.getIPAddressesForFirewallForConnectedState());
+    QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(true, true).isEmpty());
+}
+
+void TestFirewallPolicy::testPingTargetsOnlyForPingsAndOnlyWithoutProxy()
+{
+    const QSet<QString> targets{"185.1.1.1", "5.6.7.8"};
+    // Without a proxy and not connected: exactly the ping targets, no DNS server and no API host.
+    FirewallExceptions exceptions = makeExceptions(false);
+    QCOMPARE(exceptions.getScopedEndpoints(false, false).pingTargets, targets);
+    // Connected, Always On+, and with a proxy (an invalid one too): no pings outside the tunnel.
+    QVERIFY(exceptions.getScopedEndpoints(true, false).pingTargets.isEmpty());
+    QVERIFY(exceptions.getScopedEndpoints(false, true).pingTargets.isEmpty());
+    QVERIFY(exceptions.getScopedEndpoints(true, true).pingTargets.isEmpty());
+    QVERIFY(makeExceptions(true).getScopedEndpoints(false, false).pingTargets.isEmpty());
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "not-an-ip", 1080, "", ""));
+    QVERIFY(exceptions.getScopedEndpoints(false, false).pingTargets.isEmpty());
+
+    // They reach the controller when a connection ends, except in Always On+.
+    for (const bool isAlwaysOnPlus : {false, true}) {
+        FirewallExceptions direct = makeExceptions(false);
+        FakeFirewallController controller(true);
+        firewall_policy::applyConnectedState(controller, direct, "203.0.113.7", false, false);
+        QVERIFY(controller.scopedEndpoints().pingTargets.isEmpty());
+        firewall_policy::leaveConnection(controller, direct,
+                                         [&]() { return direct.getIPAddressesForNotConnectedState(isAlwaysOnPlus, true); },
+                                         [&]() { return direct.getWindscribeOnlyIPAddressesForNotConnectedState(isAlwaysOnPlus, true); },
+                                         false, false, isAlwaysOnPlus);
+        QCOMPARE(controller.scopedEndpoints().pingTargets, isAlwaysOnPlus ? QSet<QString>() : targets);
+        QCOMPARE(controller.lastIps, QSet<QString>{"127.0.0.1"});
+    }
+
+    // A new target list alone is a change the helper must hear about.
+    ScopedEndpoints before;
+    ScopedEndpoints after;
+    after.pingTargets = targets;
+    QVERIFY(before != after);
 }
 
 void TestFirewallPolicy::testLeaveConnectionForgetsEndpointAndKeepsFirewallOn()
@@ -154,7 +207,7 @@ void TestFirewallPolicy::testLeaveConnectionForgetsEndpointAndKeepsFirewallOn()
     firewall_policy::leaveConnection(controller, exceptions,
                                      [&exceptions]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
                                      [&exceptions]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
-                                     true, true);
+                                     true, true, false);
 
     QVERIFY(exceptions.connectingIp().isEmpty());
     QVERIFY(controller.firewallActualState());
@@ -181,7 +234,7 @@ void TestFirewallPolicy::testLeaveConnectionLeavesFirewallOff()
     firewall_policy::leaveConnection(controller, exceptions,
                                      [&exceptions]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
                                      [&exceptions]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
-                                     true, true);
+                                     true, true, false);
 
     QVERIFY(exceptions.connectingIp().isEmpty());
     QVERIFY(!controller.firewallActualState());
@@ -1524,10 +1577,11 @@ void TestFirewallPolicy::testInvalidProxyKeepsProxiedExceptions()
         QVERIFY(exceptions.isProxySet());
         QVERIFY(!exceptions.getIPAddressesForNotConnectedState(false, true).contains("127.0.0.2"));
 
-        // turning the proxy off returns to the upstream list
+        // turning the proxy off returns to the list without a proxy: more addresses, for Windscribe's programs only
         exceptions.setProxyIP(types::ProxySettings());
         QVERIFY(!exceptions.isProxySet());
-        QCOMPARE(exceptions.getIPAddressesForNotConnectedState(false, true), exceptions.getIPAddressesForFirewall());
+        QCOMPARE(exceptions.getIPAddressesForNotConnectedState(false, true), QSet<QString>{"127.0.0.1"});
+        QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).contains("104.20.0.1"));
     }
 }
 
@@ -1799,8 +1853,10 @@ void TestFirewallPolicy::testScopedEndpointsEndWithTheConnection()
     QCOMPARE(controller.scopedEndpoints().proxyRelayPort, 50123u);
     QVERIFY(controller.scopedEndpoints().dnsServers.isEmpty());
 
-    firewall_policy::leaveConnection(controller, exceptions, []() { return QSet<QString>(); }, []() { return QSet<QString>(); }, false, true);
-    QVERIFY(controller.scopedEndpoints() == ScopedEndpoints());
+    firewall_policy::leaveConnection(controller, exceptions, []() { return QSet<QString>(); }, []() { return QSet<QString>(); }, false, true, false);
+    ScopedEndpoints left;
+    left.pingTargets = {"185.1.1.1", "5.6.7.8"};  // not the connection's own
+    QVERIFY(controller.scopedEndpoints() == left);
     exceptions.setHostnameLookup(true, isChanged);
     QVERIFY(isChanged);  // it had been ended too
 }
@@ -2131,7 +2187,7 @@ void leave(RefusedOffController &controller, FirewallExceptions &exceptions)
     firewall_policy::leaveConnection(controller, exceptions,
                                      [&exceptions]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
                                      [&exceptions]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
-                                     true, false);
+                                     true, false, false);
 }
 } // namespace
 

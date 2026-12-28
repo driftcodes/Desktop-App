@@ -48,10 +48,15 @@ public:
     //   cmake/wsnet-patches). With scopeDnsToWindscribe (Windows) the DNS servers are
     //   returned by getWindscribeOnlyIPAddressesForNotConnectedState() instead, so that only
     //   Windscribe's own programs may reach them, not every program;
+    // - no proxy, scopeDnsToWindscribe (Windows): only loopback and the advanced-parameters remote. The DNS
+    //   servers, the API hosts and the ping targets are for Windscribe's own programs (below): with the
+    //   default DNS servers any program could otherwise reach 1.1.1.1:443 outside the tunnel in Always On.
+    //   The pings themselves: ScopedEndpoints::pingTargets;
     // - otherwise: the full list (getIPAddressesForFirewall).
     QSet<QString> getIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const;
-    // The addresses only Windscribe's own programs may reach while not connected: the DNS servers when
-    // a proxy is set and scopeDnsToWindscribe; otherwise none.
+    // The addresses only Windscribe's own programs may reach while not connected, with
+    // scopeDnsToWindscribe (otherwise none): the DNS servers and, without a proxy, the API hosts and the
+    // ping targets.
     QSet<QString> getWindscribeOnlyIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const;
 
     // Forgets the finished connection's own exceptions: the server it dialed, its DNS servers, the proxy's
@@ -62,11 +67,12 @@ public:
 
     // What the connection itself uses (see ScopedEndpoints). DNS servers only while a hostname is looked up,
     // not connected and not in Always On+: the DNS policy's own, those in the local network (the others
-    // have ordinary exceptions).
+    // have ordinary exceptions). Ping targets only without a proxy, not connected and not in Always On+.
     ScopedEndpoints getScopedEndpoints(bool isVpnConnected, bool isAlwaysOnPlus) const;
 
 private:
     void addDnsServers(UniqueIpList &ipList) const;
+    void addPingTargets(UniqueIpList &ipList) const;
     void addDnsPolicyServers(UniqueIpList &ipList) const;
 
     QSet<QString> hostIPs_;

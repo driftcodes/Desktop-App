@@ -69,10 +69,11 @@ bool isOnApplied(const FirewallController &controller)
 
 void leaveConnection(FirewallController &controller, FirewallExceptions &exceptions,
                      const std::function<QSet<QString>()> &notConnectedIps,
-                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig)
+                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig,
+                     bool isAlwaysOnPlus)
 {
     exceptions.clearConnectionExceptions();
-    controller.setScopedEndpoints(exceptions.getScopedEndpoints(false, false));
+    controller.setScopedEndpoints(exceptions.getScopedEndpoints(false, isAlwaysOnPlus));
     if (controller.isOnForRefresh()) {  // a pending firewall off stays off (review round 4, A2)
         controller.firewallOn(exceptions.connectingIp(), notConnectedIps(), allowLanTraffic, isCustomConfig, false,
                               windscribeOnlyIps());

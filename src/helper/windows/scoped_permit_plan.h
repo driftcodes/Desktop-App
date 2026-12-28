@@ -28,6 +28,34 @@ inline std::vector<std::wstring> windscribeOnlyPermits(const std::vector<std::ws
     return ips;
 }
 
+// FirewallFilter: the latency pings of a session without a proxy. Windows does not attribute a ping
+// (IcmpSendEcho2) to the program that sent it, so a permit with a program condition does not cover it.
+// The permit is therefore for every program, but only for an ICMP echo request to exactly these
+// addresses; everything else to them is for Windscribe's own programs (windscribeOnlyPermits). WFP takes
+// the ICMP type in the place of the local port. Not persistent: only the running app pings, and it sends
+// its firewall request again after a restart.
+constexpr uint8_t kIcmpV4 = 1;
+constexpr uint16_t kIcmpV4EchoRequest = 8;
+struct PingPermit
+{
+    types::IpAddressRange target;
+    uint8_t protocol = kIcmpV4;
+    uint16_t icmpType = kIcmpV4EchoRequest;
+    bool isPersistent = false;
+};
+inline std::vector<PingPermit> pingPermits(const std::vector<types::IpAddress> &targets)
+{
+    std::vector<PingPermit> permits;
+    std::set<types::IpAddress> seen;
+    for (const auto &target : targets) {
+        // Without a valid address the permit would have no address condition and match every ping.
+        if (target.isValid() && target.isV4() && seen.insert(target).second) {
+            permits.push_back(PingPermit{types::IpAddressRange(target, 32)});
+        }
+    }
+    return permits;
+}
+
 // Where a resolver of a local network (a router) can live: private IPv4, link-local, IPv6 ULA and
 // link-local.
 inline std::vector<types::IpAddressRange> localNetworkRanges()

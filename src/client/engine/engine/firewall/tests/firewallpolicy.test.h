@@ -11,6 +11,7 @@ class TestFirewallPolicy : public QObject
 private slots:
     void testNotConnectedExceptionsUnderProxy();
     void testNotConnectedExceptionsWithoutProxy();
+    void testPingTargetsOnlyForPingsAndOnlyWithoutProxy();
     void testLeaveConnectionForgetsEndpointAndKeepsFirewallOn();
     void testLeaveConnectionLeavesFirewallOff();
     void testAfterConnectedDecision();

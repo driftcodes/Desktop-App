@@ -14,11 +14,16 @@ struct ScopedEndpoints
     uint serverPort = 0;      // of the VPN server a session without a proxy connects to; 0 not known (any)
     uint serverProtocol = 0;  // IPPROTO_TCP, IPPROTO_UDP; 0 not known (any, and any port)
     QSet<QString> dnsServers; // for an imported profile's hostname, while it is looked up
+    // Latency ping targets, without a proxy and while not connected: only the ping itself (an ICMP echo
+    // request), for every program, because Windows does not attribute a ping to the program that sent it.
+    // Their other ports are for Windscribe's programs only (getWindscribeOnlyIPAddressesForNotConnectedState).
+    QSet<QString> pingTargets;
 
     bool operator==(const ScopedEndpoints &o) const
     {
         return proxyIp == o.proxyIp && proxyPort == o.proxyPort && proxyRelayPort == o.proxyRelayPort &&
-               serverPort == o.serverPort && serverProtocol == o.serverProtocol && dnsServers == o.dnsServers;
+               serverPort == o.serverPort && serverProtocol == o.serverProtocol && dnsServers == o.dnsServers &&
+               pingTargets == o.pingTargets;
     }
     bool operator!=(const ScopedEndpoints &o) const { return !(*this == o); }
 };

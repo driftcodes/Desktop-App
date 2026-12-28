@@ -77,6 +77,22 @@ void testWindscribeOnlyPermitsNeedKnownPrograms()
     VERIFY(scoped_permits::windscribeOnlyPermits({}, 3).empty());
 }
 
+// A ping permit is for every program (Windows does not say who pings), so it must name one address and
+// nothing but the ICMP echo request, and be gone when Windows starts.
+void testPingPermits()
+{
+    const auto permits = scoped_permits::pingPermits({ip("185.1.1.1"), ip("5.6.7.8"), ip("185.1.1.1")});
+    VERIFY(permits.size() == 2);  // no duplicates
+    for (const auto &permit : permits) {
+        VERIFY(permit.target.isValid() && permit.target.isV4() && permit.target.prefixLength() == 32);
+        VERIFY(permit.protocol == 1 && permit.icmpType == 8);
+        VERIFY(!permit.isPersistent);
+    }
+    // An invalid address would leave the filter without an address condition; IPv6 has no filter here.
+    VERIFY(scoped_permits::pingPermits({types::IpAddress(), ip("2606:4700:4700::1111")}).empty());
+    VERIFY(scoped_permits::pingPermits({}).empty());
+}
+
 void testRangeContains()
 {
     VERIFY(scoped_permits::rangeContains(IpAddressRange(std::string("172.16.0.0/12")), ip("172.31.255.1")));
@@ -5969,6 +5985,7 @@ void testLaunchDispatchStopsBeforeWrite()
 int main()
 {
     testWindscribeOnlyPermitsNeedKnownPrograms();
+    testPingPermits();
     testRangeContains();
     testNotConnectedRulesCoverWifiRouterAndCloudflare();
     testCustomDnsExclusionOnlyWhileConnected();

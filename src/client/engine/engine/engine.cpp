@@ -3740,8 +3740,8 @@ void Engine::restoreWsnetProxySettings()
 
 namespace {
 #ifdef Q_OS_WIN
-// The Windows helper can limit a permit to Windscribe's own programs; with a proxy set, the DNS
-// servers are scoped that way while not connected (see FirewallExceptions).
+// The Windows helper can limit a permit to Windscribe's own programs; the DNS servers and, without a
+// proxy, the API hosts and ping targets are scoped that way while not connected (see FirewallExceptions).
 constexpr bool kScopeDnsToWindscribe = true;
 #else
 constexpr bool kScopeDnsToWindscribe = false;
@@ -3953,7 +3953,8 @@ void Engine::doDisconnectRestoreStuff()
     firewall_policy::leaveConnection(*firewallController_, firewallExceptions_,
                                      [this]() { return firewallIpsWhileNotConnected(); },
                                      [this]() { return firewallWindscribeOnlyIpsWhileNotConnected(); },
-                                     engineSettings_.isAllowLanTraffic(), locationId_.isCustomConfigsLocation());
+                                     engineSettings_.isAllowLanTraffic(), locationId_.isCustomConfigsLocation(),
+                                     engineSettings_.firewallSettings().mode == FIREWALL_MODE_ALWAYS_ON_PLUS);
 
 #ifdef Q_OS_WIN
     helper_->setIPv6EnabledInFirewall(true);

@@ -130,6 +130,17 @@ void FirewallExceptions::addDnsPolicyServers(UniqueIpList &ipList) const
 
 }
 
+void FirewallExceptions::addPingTargets(UniqueIpList &ipList) const
+{
+    for (const QStringList *targets : {&locationsPingIPs_, &customConfigsPingIPs_}) {
+        for (const QString &s : *targets) {
+            if (!s.isEmpty()) {
+                ipList.add(s);
+            }
+        }
+    }
+}
+
 void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
 {
     addDnsPolicyServers(ipList);
@@ -166,17 +177,7 @@ QSet<QString> FirewallExceptions::getIPAddressesForFirewall() const
         ipList.add(remoteIP_);
     }
 
-    for (const QString &sl : locationsPingIPs_) {
-        if (!sl.isEmpty()) {
-            ipList.add(sl);
-        }
-    }
-
-    for (const QString &sl : customConfigsPingIPs_) {
-        if (!sl.isEmpty()) {
-            ipList.add(sl);
-        }
-    }
+    addPingTargets(ipList);
 
     return ipList.get();
 }
@@ -186,7 +187,7 @@ QSet<QString> FirewallExceptions::getIPAddressesForNotConnectedState(bool isAlwa
     if (isAlwaysOnPlus) {
         return getIPAddressesForFirewallForConnectedState();
     }
-    if (!isProxySet()) {
+    if (!isProxySet() && !scopeDnsToWindscribe) {
         return getIPAddressesForFirewall();
     }
 
@@ -206,11 +207,20 @@ QSet<QString> FirewallExceptions::getIPAddressesForNotConnectedState(bool isAlwa
 
 QSet<QString> FirewallExceptions::getWindscribeOnlyIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const
 {
-    if (isAlwaysOnPlus || !isProxySet() || !scopeDnsToWindscribe) {
+    if (isAlwaysOnPlus || !scopeDnsToWindscribe) {
         return QSet<QString>();
     }
     UniqueIpList ipList;
     addDnsServers(ipList);
+    if (!isProxySet()) {
+        // Reached directly without a proxy: the API, and the ping targets (some are measured over HTTP).
+        for (const QString &s : hostIPs_) {
+            if (!s.isEmpty()) {
+                ipList.add(s);
+            }
+        }
+        addPingTargets(ipList);
+    }
     return ipList.get();
 }
 
@@ -236,6 +246,11 @@ ScopedEndpoints FirewallExceptions::getScopedEndpoints(bool isVpnConnected, bool
         UniqueIpList servers;
         addDnsPolicyServers(servers);
         endpoints.dnsServers = firewall_policy::lookupDnsServers(servers.get(), isHostnameLookup_, isVpnConnected, isAlwaysOnPlus);
+    }
+    if (!isVpnConnected && !isAlwaysOnPlus && !isProxySet()) {
+        UniqueIpList targets;
+        addPingTargets(targets);
+        endpoints.pingTargets = targets.get();
     }
     return endpoints;
 }

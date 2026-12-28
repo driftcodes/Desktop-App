@@ -31,7 +31,8 @@ AutomaticAction afterConnected(FIREWALL_MODE mode, FIREWALL_WHEN when, bool isFi
 // It never turns the firewall on or off.
 void leaveConnection(FirewallController &controller, FirewallExceptions &exceptions,
                      const std::function<QSet<QString>()> &notConnectedIps,
-                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig);
+                     const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig,
+                     bool isAlwaysOnPlus);
 
 // 10.255.255.0/24: addresses inside Windscribe's tunnel, never a VPN server's. A profile naming one is
 // refused, and the firewall (which blocks the range outside the tunnel) gets no exception for it.

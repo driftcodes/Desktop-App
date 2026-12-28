@@ -216,7 +216,19 @@ Emergency Connect is unchanged and never uses the proxy.
   - Throne has to resolve its own server's name itself, or use an IP address: lookups it hands to the
     Windows DNS Client service are blocked while a proxied session is not connected.
   - macOS and Linux keep upstream's behaviour (DNS servers allowed for every program).
-  - Without a proxy nothing changes from the official app.
+- **Always On without a proxy (Windows; narrower than the official code).** While not connected, the DNS
+  servers Windscribe uses (Cloudflare unless you chose others), ControlD's, Windscribe's API addresses and the
+  ping targets are open only to Windscribe's own programs. Before, every program could reach them: on a
+  fresh installation of build #38 a test program reached 1.1.1.1 on port 443 with the real address.
+  - One opening for every program is left: the ping itself (an ICMP echo request) to the ping targets.
+    Windows does not say which program sends a ping, so it cannot be limited to Windscribe. It is not
+    there from the start of Windows, only once the app runs, and not in Always On+, while connected or with a proxy.
+  - A remote address set in the advanced parameters stays open to every program, as before.
+  - The rules of an earlier build stay in place until the app has started. **After an update, start the app
+    once before you restart the computer.**
+  - macOS and Linux are unchanged.
+- **Updating from build #35.** It may have lost its saved Always On without a sign. Here too: start the app once
+  after the update, before you restart the computer. Until then a restart may be open.
 - **Always On at boot (before the app starts).** The Windows controller does not use the list it is
   given for the boot-time firewall: the helper simply keeps the rules it last applied, which persist
   across a restart, and the DNS baseline's persistent part with them (see above). When the service
@@ -231,7 +243,7 @@ Emergency Connect is unchanged and never uses the proxy.
   a known Always On setting first. Confirmed on real restarts with build #37, except for the first seconds:
   Windows has its network up shortly before it applies the firewall's rules, and a few packets (DNS questions to
   the local resolver) got out at each start. The firewall now also has rules for that moment, which Windows
-  itself ends; the rules were checked on restarts, not yet as part of a build. While the firewall is on, a
+  itself ends; confirmed on restarts with build #38. While the firewall is on, a
   connection from outside to a port nothing listens on gets no answer instead of a refusal.
   **Going back to an older version:** the rules for the start of Windows are removed by the uninstaller of the
   version you leave, which the older installer runs by itself. To check, or to remove them by hand (as administrator):

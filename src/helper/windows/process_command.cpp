@@ -802,8 +802,9 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     unsigned int serverPort = 0;
     unsigned int serverProtocol = 0;
     std::vector<std::wstring> dnsServers;
+    std::vector<std::wstring> pingTargets;
     deserializePars(pars, connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig, proxyIp, proxyPort, proxyRelayPort,
-                    serverPort, serverProtocol, dnsServers);
+                    serverPort, serverProtocol, dnsServers, pingTargets);
 
     // connectingIp may be empty (always-on firewall before any connection); when present it must
     // be a single IP. Rather than reject the whole request on bad input, sanitize it: drop an
@@ -836,6 +837,13 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
             endpoints.dnsServers.push_back(types::IpAddress(server));
         } else {
             spdlog::error("firewallOn: dropping an invalid DNS server");
+        }
+    }
+    for (const auto &target : pingTargets) {
+        if (NetworkValidation::isValidIpAddress(target)) {
+            endpoints.pingTargets.push_back(types::IpAddress(target));
+        } else {
+            spdlog::error("firewallOn: dropping an invalid ping target");
         }
     }
 
