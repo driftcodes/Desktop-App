@@ -228,7 +228,11 @@ Emergency Connect is unchanged and never uses the proxy.
   smallest form: nothing but DHCP and this PC is reachable, not the local network either, until the app
   starts. **On a remote computer that also stops Remote Desktop until the app has started:** keep the
   provider's console at hand. An update stops before it touches the installed version if it cannot save
-  a known Always On setting first. This has not been confirmed on a real Windows restart yet.
+  a known Always On setting first. Confirmed on real restarts with build #37, except for the first seconds:
+  Windows has its network up shortly before it applies the firewall's rules, and a few packets (DNS questions to
+  the local resolver) got out at each start. The firewall now also has rules for that moment, which Windows
+  itself ends; the rules were checked on two restarts, not yet as part of a build. While the firewall is on, a
+  connection from outside to a port nothing listens on gets no answer instead of a refusal.
 - **Changing split tunneling exclusions.** The firewall's split-tunnel permits follow the latest
   settings as a whole (mode, apps and IPs). If Windows refuses an update, the permits in place stay
   and the helper retries every few seconds with whatever the settings are by then. A later change

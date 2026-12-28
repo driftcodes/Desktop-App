@@ -100,7 +100,14 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-27, the review of `c1c32a43`): its four findings are corrected on `phase3/throne-udp`** (section
+**Latest (2026-12-28, live tests of build #37 and the first seconds of Windows)** (section 11.23). Build #37
+(`3b94d90a`) was tested on the second VPS only: Always On survives the update from build #35 and two restarts. Both
+restarts still let a few packets out at 3.4 to 4.3 s, before Windows applied the firewall's rules; build #35 did the
+same. The tests were stopped there (B5 to B10 not run). Corrected with boot-time rules; not built. **Next: the
+review of this correction, then the user's word for build #38.** The main VPS stays on build #35 until the user is
+at its console. The Linux test suite is still required before a merge.
+
+**Earlier (2026-12-27, the review of `c1c32a43`): its four findings are corrected on `phase3/throne-udp`** (section
 11.22): a saved Always On is enforced when its blocks are missing, a known "on" is never lost in an update, only a
 refused certificate leads to the certificate prompt, and addresses in the local network are opened for their own
 purpose only. UDP through SOCKS5 on by default was approved. The follow-up review of `8643cf94` found one more P1, a
@@ -2746,6 +2753,44 @@ VPN, see the user guide):
 Not run there: reboot / Always On at boot and helper restart (lockout risk), router-DNS outage, Allow
 LAN, network pull. They still need the user's home PC.
 
+### 11.23 The first seconds of Windows (2026-12-28; not built)
+
+**Found** with build #37 on the second VPS, in packet recordings that run from the start of Windows. With Always On
+in force and no app, each of two restarts let out at 3.4 to 3.5 s four DNS questions to the local resolver and two
+NetBIOS broadcasts, and one TCP reset to a connection attempt from outside (4.3 and 3.6 s). Afterwards nothing until the end, about
+five minutes. The probes started at 12 s and saw nothing: only a recording shows this.
+
+**Cause.** The firewall's rules are persistent filters. Windows applies them when its filtering engine (BFE) runs;
+the network is up shortly before. The helper starts later still and cannot close this. Upstream has no boot-time
+filters either (read, not tested).
+
+**Correction.** `start_rules.h` (portable table) and `start_filters.cpp` add boot-time copies of the default
+blocks and the essential permits (DHCP, DHCPv6, neighbor discovery, loopback, link-local without DNS). Windows ends
+them itself when the persistent rules apply, without a gap. The reset does not come from a program, so those blocks
+do not see it; Windows's own "silent drop" callout at the inbound transport discard layers does, at boot time and
+persistent, never for loopback. While the firewall is on, a connection attempt to a closed port is therefore not
+answered instead of refused, as with Windows's own firewall.
+
+- Written and removed in the main firewall's transactions, whatever turned it on. With Always On off the helper
+  removes them with the firewall at its start, as before.
+- **Own sublayer, on purpose.** Windows leaves boot-time filters out of an ordinary listing, and refuses to delete a
+  sublayer that holds one (both checked on Windows Server 2025). In the firewall's sublayer, an earlier version could
+  not turn its own firewall off after a downgrade. What an earlier version leaves behind closes only the first seconds
+  and keeps the silent drop; the next on or off of a version that knows them replaces or removes it.
+- `checkBootBlocks()` counts them: after an update without an app start the helper adds them by itself.
+- They do not stop the firewall from going on; without them the request is reported incomplete. `off()` and
+  `-firewall_off` succeed only with them gone.
+
+**Checked, without a build:** `scopedpermits.test` (the rule table as Windows arbitrates it, the packets of the
+recordings among them); new `startfilters.test` (writes, reads and removes the filters in a transaction that is
+always aborted; needs elevation); 16 deliberate breaks, all noticed. The helper's own sources linked to a small driver on
+the second VPS: on, on again, rules lost, restored, off, and off by the previous version's way. Then two restarts
+with these rules and Always On saved: nothing out but DHCP, DHCPv6, neighbor discovery and multicast listener
+reports, with 115 connection attempts arriving between 3 and 6 s each time. Not covered: the app, an update, other
+versions of Windows, a network card other than that VPS's.
+
+The recovery tools outside this repository look for the new rules by name (`WindscribeFirewallStart`).
+
 ---
 
 ## 12. Building locally on Windows (only if the user asks)
@@ -2764,7 +2809,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-27, after the corrections of 11.22 and its follow-up review; supersedes the paragraphs below):** read section 1,
+**Current (2026-12-28, after the correction of 11.23; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.23. Work on `phase3/throne-udp`; keep `adc34884` in its history.
+Wait for the review and the user's word: no build #38, installation, live test, PR, merge or upstream sync, F2 stays
+deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
+
+**Earlier (2026-12-27, after the corrections of 11.22 and its follow-up review; supersedes the paragraphs below):** read section 1,
 section 4's first "Latest" paragraph and sections 11.21 and 11.22. Work on `phase3/throne-udp`; keep `adc34884` in
 its history. Wait for the final review and the user's word: no build #37, installation, deployment, live test, PR, merge or upstream sync, F2 stays
 deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
