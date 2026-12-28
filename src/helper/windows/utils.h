@@ -56,21 +56,24 @@ namespace Utils
     // Both addFilterV4/addFilterV6 accept dual-stack types::IpAddressRange ranges; entries that
     // don't match the filter's family are skipped with a debug log. Callers may pass mixed
     // containers without pre-splitting (the common case being already-typed input).
+    // protocol: an IPPROTO_ value, 0 any.
     bool addFilterV4(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_TYPE type, UINT8 weight,
                      GUID subLayerKey, wchar_t *subLayerName, PNET_LUID pluid = nullptr,
                      const std::vector<types::IpAddressRange> *range = nullptr,
-                     uint16_t localPort = 0, uint16_t remotePort = 0, AppsIds *appsIds = nullptr, bool persistent = true);
+                     uint16_t localPort = 0, uint16_t remotePort = 0, AppsIds *appsIds = nullptr, bool persistent = true,
+                     uint8_t protocol = 0);
     bool addFilterV6(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_TYPE type, UINT8 weight,
                      GUID subLayerKey, wchar_t *subLayerName, PNET_LUID pluid = nullptr,
                      const std::vector<types::IpAddressRange> *range = nullptr,
-                     uint16_t localPort = 0, uint16_t remotePort = 0, AppsIds *appsIds = nullptr, bool persistent = true);
+                     uint16_t localPort = 0, uint16_t remotePort = 0, AppsIds *appsIds = nullptr, bool persistent = true,
+                     uint8_t protocol = 0);
 
     // Permit ICMPv6 messages whose type is in [typeLow, typeHigh] (inclusive) at both ALE v6 layers.
     // Used for NDP/MLD (types 130-137 and 143), which must be allowed regardless of the Allow LAN
     // setting. FWPM_CONDITION_ICMP_TYPE aliases IP_LOCAL_PORT at the ALE layers, so it is paired with
     // an IP_PROTOCOL == IPPROTO_ICMPV6 condition to avoid matching non-ICMP traffic on the same field.
-    // DHCPv6 for the DHCP client service: lan_rules::kDhcpV6ClientPort to kDhcpV6ServerPort, UDP, with
-    // dhcpV6Peers(), and the replies. Persistent.
+    // DHCPv6 for svchost.exe (every service it hosts, the DHCP client among them): UDP from
+    // lan_rules::kDhcpV6ClientPort to kDhcpV6ServerPort, with dhcpV6Peers(), and the replies. Persistent.
     bool addPermitFilterDhcpV6(HANDLE engineHandle, UINT8 weight, GUID subLayerKey, wchar_t *subLayerName, std::vector<UINT64> *filterIds);
     bool addPermitFilterV6IcmpTypeRange(HANDLE engineHandle, uint16_t typeLow, uint16_t typeHigh, UINT8 weight,
                      GUID subLayerKey, wchar_t *subLayerName, bool persistent = true,

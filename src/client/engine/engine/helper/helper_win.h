@@ -9,6 +9,7 @@
 
 #include "helper_base.h"
 #include "../firewall/firewallpolicy.h"
+#include "../firewall/scopedendpoints.h"
 #include "../../../../helper/common/protection_report.h"
 #include "../../../../helper/common/udp_redirect_exemption.h"
 #include "types/protocol.h"
@@ -70,7 +71,7 @@ public:
     // false: the helper turned the firewall on without some requested permits (e.g. Windscribe's
     // programs unknown, so windscribeOnlyIps are not permitted at all), or did not answer.
     bool firewallOn(const QString &connectingIp, const QStringList &ips, const QStringList &windscribeOnlyIps, bool bAllowLanTraffic, bool bIsCustomConfig,
-                    const QString &proxyIp, uint proxyPort);
+                    const ScopedEndpoints &endpoints);
     // Removed, pending (the helper retries) or not sent (no answer: refused before a restore, or lost).
     protection_report::FirewallOffResult firewallOff();
     bool firewallActualState();

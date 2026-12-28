@@ -58,6 +58,7 @@ public:
         return !failStateQuery && isOn_;
     }
     bool isFirewallComplete() const override { return isComplete_; }
+    const ScopedEndpoints &scopedEndpoints() const { return latestScopedEndpoints_; }
 
     bool failApply = false;       // the helper reports the firewall incomplete (e.g. no DNS baseline)
     int failNextApplies = 0;      // only the next ones
@@ -1725,18 +1726,132 @@ void TestFirewallPolicy::testProxiedSessionHasNoServerException()
 void TestFirewallPolicy::testProxyEndpointForTheFirewall()
 {
     FirewallExceptions exceptions;
-    QCOMPARE(exceptions.proxyIp(), QString());
+    bool isChanged = false;
+    const auto now = [&exceptions]() { return exceptions.getScopedEndpoints(false, false); };
+    QVERIFY(now() == ScopedEndpoints());
     exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_HTTP, "192.168.1.20", 8080, "", ""));
-    QCOMPARE(exceptions.proxyIp(), QStringLiteral("192.168.1.20"));
-    QCOMPARE(exceptions.proxyEndpointPort(), 8080u);
-    // The UDP relay of a SOCKS5 proxy has a port of its own.
+    QCOMPARE(now().proxyIp, QStringLiteral("192.168.1.20"));
+    QCOMPARE(now().proxyPort, 8080u);
+    // The UDP relay of a SOCKS5 proxy has a port of its own, known only once the proxy has opened it.
     exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "192.168.1.20", 1080, "", ""));
-    QCOMPARE(exceptions.proxyIp(), QStringLiteral("192.168.1.20"));
-    QCOMPARE(exceptions.proxyEndpointPort(), 0u);
-    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_HTTP, "192.168.1.20", 8080, "", ""));
+    QCOMPARE(now().proxyPort, 1080u);
+    QCOMPARE(now().proxyRelayPort, 0u);
+    exceptions.setSocksRelayPort(50123, isChanged);
+    QVERIFY(isChanged);
+    QCOMPARE(now().proxyRelayPort, 50123u);
+    exceptions.setSocksRelayPort(50123, isChanged);
+    QVERIFY(!isChanged);
+    // The same proxy set again keeps it; another one, or none, does not inherit it.
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "192.168.1.20", 1080, "", ""));
+    QCOMPARE(now().proxyRelayPort, 50123u);
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "192.168.1.21", 1080, "", ""));
+    QCOMPARE(now().proxyRelayPort, 0u);
+    exceptions.setSocksRelayPort(50123, isChanged);
     exceptions.setProxyIP(types::ProxySettings());
-    QCOMPARE(exceptions.proxyIp(), QString());
-    QCOMPARE(exceptions.proxyEndpointPort(), 0u);
+    QVERIFY(now() == ScopedEndpoints());
+}
+
+void TestFirewallPolicy::testScopedEndpointsNameNoDnsServerButTheLookups()
+{
+    // Review of c1c32a43, finding 4: everything that can be a general exception, all private.
+    FirewallExceptions exceptions;
+    bool isChanged = false;
+    exceptions.setDnsPolicy(DNS_TYPE_OS_DEFAULT);
+    exceptions.setProxyIP(types::ProxySettings(PROXY_OPTION_SOCKS, "192.168.77.20", 1080, "", ""));
+    exceptions.setCustomRemoteIp("192.168.77.30", isChanged);
+    exceptions.setConnectingIp("192.168.77.31", isChanged);
+    exceptions.setHostIPs({"192.168.77.32"});
+    exceptions.setLocationsPingIps({"192.168.77.33"});
+    exceptions.setCustomConfigPingIps({"192.168.77.34"});
+    exceptions.setDNSServers({"192.168.77.35"}, isChanged);  // the tunnel's own
+    QVERIFY(exceptions.getScopedEndpoints(false, false).dnsServers.isEmpty());  // no lookup
+
+    exceptions.setHostnameLookup(true, isChanged);
+    QVERIFY(isChanged);
+    for (const bool isProxied : {true, false}) {
+        if (!isProxied) {
+            exceptions.setProxyIP(types::ProxySettings());
+        }
+        for (const QString &server : exceptions.getScopedEndpoints(false, false).dnsServers) {
+            QVERIFY2(!server.startsWith("192.168.77."), qPrintable(server));
+        }
+    }
+    // The DNS policy's servers are public ones: ordinary exceptions, not named here.
+    exceptions.setDnsPolicy(DNS_TYPE_CLOUDFLARE);
+    QVERIFY(exceptions.getScopedEndpoints(false, false).dnsServers.isEmpty());
+}
+
+void TestFirewallPolicy::testScopedEndpointsEndWithTheConnection()
+{
+    FirewallExceptions exceptions = makeExceptions(false);
+    bool isChanged = false;
+    const auto connect = [&]() {
+        exceptions.setConnectingIp("192.168.1.30", isChanged);
+        exceptions.setServerTransport(1194, 17, isChanged);
+        exceptions.setSocksRelayPort(50123, isChanged);
+        exceptions.setHostnameLookup(true, isChanged);
+    };
+    connect();
+    FakeFirewallController controller(true);
+    firewall_policy::applyConnectedState(controller, exceptions, "192.168.1.30", false, true);
+    QCOMPARE(controller.scopedEndpoints().serverPort, 1194u);
+    QCOMPARE(controller.scopedEndpoints().serverProtocol, 17u);
+    QCOMPARE(controller.scopedEndpoints().proxyRelayPort, 50123u);
+    QVERIFY(controller.scopedEndpoints().dnsServers.isEmpty());
+
+    firewall_policy::leaveConnection(controller, exceptions, []() { return QSet<QString>(); }, []() { return QSet<QString>(); }, false, true);
+    QVERIFY(controller.scopedEndpoints() == ScopedEndpoints());
+    exceptions.setHostnameLookup(true, isChanged);
+    QVERIFY(isChanged);  // it had been ended too
+}
+
+void TestFirewallPolicy::testLookupDnsServers()
+{
+    using firewall_policy::lookupDnsServers;
+    const QSet<QString> policy = {"192.168.1.1", "8.8.8.8", "fd00::1", "10.255.255.2", "127.0.0.1", "172.32.0.1", "::ffff:10.0.0.1", ""};
+    QCOMPARE(lookupDnsServers(policy, true, false, false), QSet<QString>({"192.168.1.1", "fd00::1", "::ffff:10.0.0.1"}));
+    QVERIFY(lookupDnsServers(policy, false, false, false).isEmpty());  // before and after the lookup
+    QVERIFY(lookupDnsServers(policy, true, true, false).isEmpty());    // connected
+    QVERIFY(lookupDnsServers(policy, true, false, true).isEmpty());    // Always On+
+}
+
+void TestFirewallPolicy::testServerTransport()
+{
+    using P = types::Protocol;
+    const auto is = [](P protocol, uint port, const QString &profile, const QString &extra, uint wantedPort, uint wantedProtocol) {
+        const auto t = firewall_policy::serverTransport(protocol, port, profile, extra);
+        return t.port == wantedPort && t.protocol == wantedProtocol;
+    };
+    const QString profile = "client\ndev tun\nremote 192.168.1.30 1194 udp\nport 1194\n";
+    QVERIFY(is(P::OPENVPN_UDP, 1194, profile, "", 1194, 17));
+    QVERIFY(is(P::OPENVPN_TCP, 443, profile, "", 443, 6));
+    QVERIFY(is(P::WIREGUARD, 51820, "", "remote 192.168.1.40\n", 51820, 17));  // that is OpenVPN's
+    QVERIFY(is(P::OPENVPN_UDP, 0, "", "", 0, 17));
+    // The port the profile sets apart from its remote line.
+    QVERIFY(is(P::OPENVPN_UDP, 1194, profile + "\t rport 1200\n", "", 0, 17));
+    QVERIFY(is(P::OPENVPN_UDP, 1194, profile + "# rport 1200\n", "", 1194, 17));
+    // The advanced parameters replace what the profile says; others of theirs do not matter.
+    for (const char *line : {"remote 192.168.1.40 80", "port 80", "rport 80", "PROTO tcp"}) {
+        QVERIFY2(is(P::OPENVPN_UDP, 1194, profile, QString("mssfix 1300\n%1\n").arg(line), 0, 0), line);
+    }
+    QVERIFY(is(P::OPENVPN_UDP, 1194, profile, "mssfix 1300\n", 1194, 17));
+    // Not certain what they use, or more than one port.
+    QVERIFY(is(P::IKEV2, 500, "", "", 0, 0));
+    QVERIFY(is(P::UNINITIALIZED, 1194, "", "", 0, 0));
+}
+
+void TestFirewallPolicy::testRelayPortToPermit()
+{
+    using firewall_policy::relayPortToPermit;
+    QCOMPARE(relayPortToPermit("192.168.1.20", "192.168.1.20", 50123), 50123u);  // not the proxy's own port
+    QCOMPARE(relayPortToPermit("192.168.1.20", "192.168.1.21", 50123), 0u);      // another machine
+    QCOMPARE(relayPortToPermit("192.168.1.20", "", 0), 0u);                      // a new attempt
+    // Loopback and public addresses have their permits already.
+    QCOMPARE(relayPortToPermit("127.0.0.1", "127.0.0.1", 50123), 0u);
+    QCOMPARE(relayPortToPermit("127.0.0.1", "192.168.1.20", 50123), 0u);
+    QCOMPARE(relayPortToPermit("203.0.113.5", "203.0.113.5", 50123), 0u);
+    QCOMPARE(relayPortToPermit("10.255.255.4", "10.255.255.4", 50123), 0u);
+    QCOMPARE(relayPortToPermit("", "192.168.1.20", 50123), 0u);
 }
 
 void TestFirewallPolicy::testCliDisconnectIgnoresLoginState()

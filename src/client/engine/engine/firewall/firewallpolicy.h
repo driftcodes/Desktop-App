@@ -7,6 +7,7 @@
 #include <QString>
 #include <QStringList>
 #include "types/enums.h"
+#include "types/protocol.h"
 
 class FirewallController;
 class FirewallExceptions;
@@ -39,6 +40,84 @@ inline bool isReservedEndpoint(const QString &address)
     bool isV4 = false;  // also an IPv4 address written as an IPv6 one
     const quint32 v4 = QHostAddress(address).toIPv4Address(&isV4);
     return isV4 && (v4 & 0xFFFFFF00u) == 0x0AFFFF00u;
+}
+
+// A private address on the network this computer is in (or could be): lan_rules::privateRanges(). Not
+// this computer itself, and not the reserved range.
+inline bool isInLocalNetwork(const QString &address)
+{
+    QHostAddress ip(address);
+    bool isV4 = false;
+    const quint32 v4 = ip.toIPv4Address(&isV4);
+    if (isV4) {
+        ip = QHostAddress(v4);
+    }
+    if (ip.isNull() || isReservedEndpoint(address)) {
+        return false;
+    }
+    for (const char *range : {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7"}) {
+        if (ip.isInSubnet(QHostAddress::parseSubnet(QString::fromLatin1(range)))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The DNS servers in the local network that are opened while an imported profile's hostname is looked up:
+// the DNS policy's own (policyServers), and only for that time. Not in Always On+, which opens nothing but
+// the server, nor once connected.
+inline QSet<QString> lookupDnsServers(const QSet<QString> &policyServers, bool isLookupActive, bool isVpnConnected, bool isAlwaysOnPlus)
+{
+    QSet<QString> servers;
+    if (isLookupActive && !isVpnConnected && !isAlwaysOnPlus) {
+        for (const QString &ip : policyServers) {
+            if (isInLocalNetwork(ip)) {
+                servers.insert(ip);
+            }
+        }
+    }
+    return servers;
+}
+
+// What the VPN server is reached with, as far as it is certain; port 0: any, protocol 0: any. An OpenVPN
+// profile can move the port apart from its remote line (rport), and the advanced parameters can replace
+// all of it.
+struct ServerTransport
+{
+    uint port = 0;
+    uint protocol = 0;  // IPPROTO_TCP (6), IPPROTO_UDP (17)
+};
+inline ServerTransport serverTransport(types::Protocol protocol, uint port, const QString &profile, const QString &extraOpenVpnConfig)
+{
+    const auto hasDirective = [](const QString &config, const QStringList &directives) {
+        const QStringList lines = config.split('\n');
+        for (const QString &line : lines) {
+            if (directives.contains(line.simplified().section(' ', 0, 0), Qt::CaseInsensitive)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (protocol.isWireGuardProtocol()) {
+        return {port, 17};
+    }
+    if (protocol != types::Protocol::OPENVPN_UDP && protocol != types::Protocol::OPENVPN_TCP) {
+        return {};
+    }
+    if (hasDirective(extraOpenVpnConfig, {"remote", "port", "rport", "proto"})) {
+        return {};
+    }
+    return {hasDirective(profile, {"rport"}) ? 0 : port, protocol == types::Protocol::OPENVPN_UDP ? 17u : 6u};
+}
+
+// The port to permit at the SOCKS5 proxy for the UDP relay it opened for OpenVPN; 0: none. Only a relay at
+// the proxy's own address in the local network needs one (elsewhere: loopback and public addresses have
+// theirs). A relay at another local address gets none: the attempt then has no answer over UDP and goes
+// on to OpenVPN TCP through the same proxy where the walk or profile has it (kSocksUdpNoResponse).
+inline uint relayPortToPermit(const QString &proxyAddress, const QString &relayAddress, uint relayPort)
+{
+    const QHostAddress proxy(proxyAddress);
+    return isInLocalNetwork(proxyAddress) && proxy == QHostAddress(relayAddress) && relayPort <= 65535 ? relayPort : 0;
 }
 
 // The firewall exception for the VPN server a session uses ("" none). A proxied session has none: only

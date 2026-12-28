@@ -12,5 +12,5 @@ private slots:
     void testSecondOffNotConfirmedStaysPending();
     void testRedundantConfirmedOffSkipsHelper();
     void testPortsDoNotRevalidateTheFirewall();
-    void testProxyEndpointIsSentWhenItChanges();
+    void testScopedEndpointsAreSentWhenTheyChange();
 };

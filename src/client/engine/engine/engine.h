@@ -320,6 +320,8 @@ private slots:
     void onConnectionManagerReconnecting();
     void onConnectionManagerError(ConnectError err, const CurrentConnectionDescr &descr, const QString &errorDetail);
     void onAttemptStarting(bool isSocksUdp);
+    void onSocksUdpRelayNegotiated(const QString &ip, uint port);
+    void onHostnameLookupChanged(bool isActive);
     void onConnectionManagerInternetConnectivityChanged(bool connectivity);
     void onConnectionManagerStatisticsUpdated(quint64 bytesIn, quint64 bytesOut, bool isTotalBytes);
     void onConnectionManagerInterfaceUpdated(const QString &interfaceName);
@@ -405,6 +407,7 @@ private:
     bool isAppStartRequest_ = false;       // the current request, until the next one
     QString requestProfileText_;           // the imported profile it was made with ("" none)
     QString serverExceptionIp(const QString &serverIp) const;  // for this request (none through a proxy)
+    void updateScopedEndpoints();  // before every firewallOn the engine sends itself
     void applyConnectedFirewall();
     // Points the engine's own traffic (API, firewall proxy exception, imported-server probes) at
     // requestProxySettings() when that changed.
@@ -564,6 +567,7 @@ private:
     QString locationName_;
 
     types::Protocol lastConnectingProtocol_;
+    uint lastConnectingPort_ = 0;
     QString lastConnectingHostname_;
     int lastConnectingNodeId_ = 0;
     // Nodes the last server list marked force-disconnect, kept so an attempt that names its node

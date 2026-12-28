@@ -3413,6 +3413,84 @@ void TestConnectionManager::testAttemptSignalForTheTcpFallback()
     QCOMPARE(attemptSpy.at(1).at(0).toBool(), false);
 }
 
+void TestConnectionManager::testSocksUdpRelayIsReportedForTheAttemptOnly()
+{
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    attemptStrategyFactory_->setHasTcpAttemptAfterUdp(true);
+    attemptStrategyFactory_->setDropMovesToTcp(true);
+    QSignalSpy relaySpy(cm_, &ConnectionManager::socksUdpRelayNegotiated);
+    cm_->clickConnect(makeSocksUdpRequest(PROXY_OPTION_SOCKS, true));
+    QPointer<FakeConnection> conn = connectionFactory_->lastCreated();
+    QVERIFY(conn != nullptr);
+    QTRY_VERIFY(conn->startConnectCount() > 0);
+    conn->setAutoEmitDisconnected(false);
+    emit conn->socksUdpRelayNegotiated("192.168.1.20", 50123);
+    QTRY_COMPARE(relaySpy.count(), 1);
+    QCOMPARE(relaySpy.at(0).at(0).toString(), QString("192.168.1.20"));
+    QCOMPARE(relaySpy.at(0).at(1).toUInt(), 50123u);
+
+    // The relay does not answer: on to TCP, for which none is reported, a late one of the first included.
+    conn->driveError(ConnectError::kSocksUdpNoResponse);
+    conn->driveDisconnected();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != nullptr && connectionFactory_->lastCreated() != conn &&
+                connectionFactory_->lastCreated()->startConnectCount() > 0);
+    if (conn) {
+        emit conn->socksUdpRelayNegotiated("192.168.1.20", 50124);
+    }
+    emit connectionFactory_->lastCreated()->socksUdpRelayNegotiated("192.168.1.20", 50125);
+    QTest::qWait(20);
+    QCOMPARE(relaySpy.count(), 1);
+}
+
+void TestConnectionManager::testHostnameLookupIsReportedWhileItRuns()
+{
+    // The firewall opens the local DNS server in the first signal and closes it in the second, before
+    // anything else of the attempt.
+    attemptStrategyFactory_->setAutoResolveHostnames(false);
+    attemptStrategyFactory_->setNeedsHostnameLookup(true);
+    QStringList order;
+    connect(cm_, &ConnectionManager::hostnameLookupChanged, this, [&](bool isActive) { order << (isActive ? "lookup" : "done"); });
+    connect(cm_, &ConnectionManager::attemptStarting, this, [&]() { order << "attempt"; });
+    startConnecting();
+    QCOMPARE(order, QStringList({"lookup"}));
+    cm_->onHostnamesResolved();
+    QCOMPARE(order, QStringList({"lookup", "done", "attempt"}));
+    disconnect(cm_, &ConnectionManager::hostnameLookupChanged, this, nullptr);
+    disconnect(cm_, &ConnectionManager::attemptStarting, this, nullptr);
+}
+
+void TestConnectionManager::testHostnameLookupIsReportedBeforeItStarts()
+{
+    // The answer comes from within resolveHostnames(), so the first signal has to precede that call.
+    attemptStrategyFactory_->setNeedsHostnameLookup(true);
+    QSignalSpy lookupSpy(cm_, &ConnectionManager::hostnameLookupChanged);
+    startConnecting();
+    QCOMPARE(lookupSpy.count(), 2);
+    QCOMPARE(lookupSpy.at(0).at(0).toBool(), true);
+    QCOMPARE(lookupSpy.at(1).at(0).toBool(), false);
+}
+
+void TestConnectionManager::testHostnameLookupEndsWithTheAttempt()
+{
+    attemptStrategyFactory_->setAutoResolveHostnames(false);
+    attemptStrategyFactory_->setNeedsHostnameLookup(true);
+    QSignalSpy lookupSpy(cm_, &ConnectionManager::hostnameLookupChanged);
+    startConnecting();
+    QCOMPARE(lookupSpy.count(), 1);
+    cm_->clickDisconnect();  // no answer yet
+    QCOMPARE(lookupSpy.count(), 2);
+    QCOMPARE(lookupSpy.at(1).at(0).toBool(), false);
+    cm_->onHostnamesResolved();  // it comes after all
+    QCOMPARE(lookupSpy.count(), 2);
+}
+
+void TestConnectionManager::testNoHostnameLookupIsReportedWithoutOne()
+{
+    QSignalSpy lookupSpy(cm_, &ConnectionManager::hostnameLookupChanged);
+    startConnecting();
+    QCOMPARE(lookupSpy.count(), 0);
+}
+
 void TestConnectionManager::testSocksUdpUnavailableMovesOnToTcp_data()
 {
     QTest::addColumn<bool>("automatic");

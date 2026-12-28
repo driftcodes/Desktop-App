@@ -123,6 +123,10 @@ signals:
     // Every attempt, before its connector is prepared: before anything of it reaches the proxy or the
     // server. isSocksUdp: OpenVPN UDP through the SOCKS5 proxy.
     void attemptStarting(bool isSocksUdp);
+    // The attempt's OpenVPN is about to send to this UDP relay of the SOCKS5 proxy.
+    void socksUdpRelayNegotiated(const QString &ip, uint port);
+    // An imported profile's hostname is looked up: true right before, false once it is over or the attempt is.
+    void hostnameLookupChanged(bool isActive);
     void reconnecting();
     void statisticsUpdated(quint64 bytesIn, quint64 bytesOut, bool isTotalBytes);
     void interfaceUpdated(const QString &interfaceName);  // WireGuard-specific.
@@ -308,6 +312,8 @@ private:
     // error. Returns false for any other error.
     bool handleSocksUdpFailure(ConnectError err, bool isRuntime);
     bool isSocksUdpAttempt() const;
+    void setHostnameLookup(bool isActive);
+    bool isHostnameLookup_ = false;
 
     void disconnect();
 };

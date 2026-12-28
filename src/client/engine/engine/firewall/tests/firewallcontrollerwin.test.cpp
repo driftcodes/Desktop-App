@@ -1,5 +1,7 @@
 #include "firewallcontrollerwin.test.h"
 
+#include <functional>
+#include <vector>
 #include <QtTest>
 
 #include "firewall/firewallcontroller_win.h"
@@ -128,27 +130,28 @@ void TestFirewallControllerWin::testRedundantConfirmedOffSkipsHelper()
     QVERIFY(firewall_policy::isOnApplied(c));
 }
 
-void TestFirewallControllerWin::testProxyEndpointIsSentWhenItChanges()
+void TestFirewallControllerWin::testScopedEndpointsAreSentWhenTheyChange()
 {
     Helper helper;
     FirewallController_win c(nullptr, &helper);
     turnOn(c);
     QCOMPARE(helper.onCalls, 1);
-    QVERIFY(helper.lastProxyIp.isEmpty());
-    // Another proxy with everything else the same: sent again, once.
-    c.setProxyEndpoint("192.168.1.20", 8080);
-    turnOn(c);
-    turnOn(c);
-    QCOMPARE(helper.onCalls, 2);
-    QCOMPARE(helper.lastProxyIp, QString("192.168.1.20"));
-    QCOMPARE(helper.lastProxyPort, 8080u);
-    c.setProxyEndpoint("192.168.1.20", 0);
-    turnOn(c);
-    QCOMPARE(helper.onCalls, 3);
-    c.setProxyEndpoint(QString(), 0);
-    turnOn(c);
-    QCOMPARE(helper.onCalls, 4);
-    QVERIFY(helper.lastProxyIp.isEmpty());
+    QVERIFY(helper.lastEndpoints == ScopedEndpoints());
+    // Each of them, with everything else the same: sent again, once.
+    ScopedEndpoints e;
+    int calls = 1;
+    const std::vector<std::function<void()>> changes = {
+        [&e]() { e.proxyIp = "192.168.1.20"; }, [&e]() { e.proxyPort = 1080; }, [&e]() { e.proxyRelayPort = 50123; },
+        [&e]() { e.serverPort = 1194; }, [&e]() { e.serverProtocol = 17; }, [&e]() { e.dnsServers = {"192.168.1.1"}; },
+        [&e]() { e.dnsServers.clear(); }, [&e]() { e.proxyRelayPort = 0; }, [&e]() { e = ScopedEndpoints(); }};
+    for (const auto &change : changes) {
+        change();
+        c.setScopedEndpoints(e);
+        turnOn(c);
+        turnOn(c);
+        QCOMPARE(helper.onCalls, ++calls);
+        QVERIFY(helper.lastEndpoints == e);
+    }
 }
 
 void TestFirewallControllerWin::testPortsDoNotRevalidateTheFirewall()

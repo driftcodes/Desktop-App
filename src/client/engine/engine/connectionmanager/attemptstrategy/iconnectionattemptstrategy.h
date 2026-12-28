@@ -74,6 +74,8 @@ public:
     // Nothing to resolve for API-location strategies; custom-config and emergency strategies
     // override with their async resolve/fetch.
     virtual void resolveHostnames() { emit hostnamesResolved(); }
+    // Whether resolveHostnames() asks a DNS server for the VPN server's name (an imported profile's).
+    virtual bool needsHostnameLookup() const { return false; }
     // Only the automatic walk changes protocol between attempts.
     virtual bool hasProtocolChanged() { return false; }
 

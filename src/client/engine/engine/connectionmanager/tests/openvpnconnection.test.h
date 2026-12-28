@@ -69,6 +69,8 @@ private slots:
     void testPrepareUdpWithSocksUdpTimeout();
     void testPrepareUdpWithSocksLoginSilenceIsHandshakeFailure();
     void testSocksUdpNoResponseLine();
+    void testSocksUdpRelayLine();
+    void testSocksUdpRelayIsReported();
     void testSocksUdpIsOffByDefault();
     void testSocksUdpLaunchHasItsOwnCommand();
     void testSocksUdpOneReleasePerProcess();

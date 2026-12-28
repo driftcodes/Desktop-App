@@ -27,6 +27,9 @@ public:
 
     // onlyProtocol (e.g. "tcp"): keep and resolve only the OpenVPN remotes using that protocol.
     void resolveHostnames(const QString &onlyProtocol = QString());
+    // Whether that asks a DNS server (or already has, and waits): a remote it keeps is a hostname without
+    // an address yet.
+    bool needsHostnameLookup(const QString &onlyProtocol = QString()) const;
     // Whether the OpenVPN config has a remote using this protocol (always false for WireGuard).
     bool hasRemoteWithProtocol(const QString &protocol) const;
 

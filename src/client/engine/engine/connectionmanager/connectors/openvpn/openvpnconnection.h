@@ -133,6 +133,8 @@ private:
     bool isSocksUdpForwarded() const;
     // The OpenVPN log line that means "no answer from the server" (TLS negotiation timeout).
     static bool isSocksUdpNoResponseLine(const QString &logLine);
+    // OpenVPN's own report of the relay the SOCKS5 proxy gave it; false for any other line.
+    static bool parseSocksUdpRelayLine(const QString &logLine, QString &outIp, uint &outPort);
     bool isLoopbackProxy() const;
     // Final prepare step: when the proxy will be used, confirm it accepts a TCP connection before
     // OpenVPN is launched, so an unavailable proxy is reported instead of hanging in reconnect. A

@@ -328,11 +328,13 @@ bool Helper_win::getWireGuardStatus(types::WireGuardStatus *status)
 }
 
 bool Helper_win::firewallOn(const QString &connectingIp, const QStringList &ips, const QStringList &windscribeOnlyIps, bool bAllowLanTraffic, bool bIsCustomConfig,
-                            const QString &proxyIp, uint proxyPort)
+                            const ScopedEndpoints &endpoints)
 {
     const std::string pars = serializeCommandPars(connectingIp.toStdWString(), toStdVector(ips),
                                                   toStdVector(windscribeOnlyIps), bAllowLanTraffic, bIsCustomConfig,
-                                                  proxyIp.toStdWString(), proxyPort);
+                                                  endpoints.proxyIp.toStdWString(), endpoints.proxyPort, endpoints.proxyRelayPort,
+                                                  endpoints.serverPort, endpoints.serverProtocol,
+                                                  toStdVector(QStringList(endpoints.dnsServers.begin(), endpoints.dnsServers.end())));
     recordSent(kStepFirewall, HelperCommand::firewallOn, pars);
     {
         std::lock_guard<std::mutex> lock(sentStateMutex_);

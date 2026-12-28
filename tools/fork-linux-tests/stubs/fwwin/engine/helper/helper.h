@@ -11,8 +11,7 @@
 class Helper
 {
 public:
-    QString lastProxyIp;
-    uint lastProxyPort = 0;
+    ScopedEndpoints lastEndpoints;
     // The firewall's answer to firewallOn: applied completely (true), or not (false: absent, partly
     // installed, or applied with the reply lost, depending on installsOnFailure).
     bool onAnswer = true;
@@ -24,10 +23,9 @@ public:
     int onCalls = 0;
     int offCalls = 0;
 
-    bool firewallOn(const QString &, const QStringList &, const QStringList &, bool, bool, const QString &proxyIp, uint proxyPort)
+    bool firewallOn(const QString &, const QStringList &, const QStringList &, bool, bool, const ScopedEndpoints &endpoints)
     {
-        lastProxyIp = proxyIp;
-        lastProxyPort = proxyPort;
+        lastEndpoints = endpoints;
         wantsOn = true;  // recorded before it is sent
         ++onCalls;
         if (onAnswer || installsOnFailure) {

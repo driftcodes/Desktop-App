@@ -26,7 +26,7 @@ bool FirewallFilter::areSplitTunnelPermitsInSync()
 }
 
 bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstring> &ips, const std::vector<std::wstring> &windscribeOnlyIps,
-                        bool bAllowLocalTraffic, bool bIsCustomConfig, const std::wstring &proxyIp, uint16_t proxyPort,
+                        bool bAllowLocalTraffic, bool bIsCustomConfig, const lan_rules::Endpoints &endpoints,
                         bool bHoldLanPermit, bool requireComplete)
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
@@ -71,7 +71,7 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
     bool isSplitTunnelComplete = false;
     DWORD dwRet = FwpmSubLayerAdd0(hEngine, &subLayer, NULL );
     if (dwRet == ERROR_SUCCESS) {
-        areOtherRulesComplete = addFilters(hEngine, connectingIp, ips, windscribeOnlyIps, bAllowLocalTraffic, bIsCustomConfig, proxyIp, proxyPort,
+        areOtherRulesComplete = addFilters(hEngine, connectingIp, ips, windscribeOnlyIps, bAllowLocalTraffic, bIsCustomConfig, endpoints,
                                            bHoldLanPermit, areDefaultBlocksAdded, &isSplitTunnelComplete);
     } else {
         spdlog::error("FirewallFilter::on(), FwpmSubLayerAdd0 failed: {}", dwRet);
@@ -305,7 +305,7 @@ bool FirewallFilter::restoreBootProtection(bool bHoldLanPermit)
     const scoped_permits::FirewallStatus status = firewallStatusImpl(hEngine);
     if (status == scoped_permits::FirewallStatus::kOff) {
         fwpmWrapper_.unlock();  // on() takes it (not recursive)
-        if (!on(L"", {}, {}, false, false, std::wstring(), 0, bHoldLanPermit)) {
+        if (!on(L"", {}, {}, false, false, {}, bHoldLanPermit)) {
             spdlog::error("FirewallFilter::restoreBootProtection(), the smallest firewall was not applied completely");
         }
         return checkBootBlocks() == scoped_permits::RuleSetCheck::kVerified;
@@ -444,7 +444,7 @@ void FirewallFilter::setSplitTunnelingWhitelistIps(const std::vector<types::IpAd
 
 bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp, const std::vector<std::wstring> &ips,
                                 const std::vector<std::wstring> &windscribeOnlyIps, bool bAllowLocalTraffic, bool bIsCustomConfig,
-                                const std::wstring &proxyIp, uint16_t proxyPort, bool bHoldLanPermit, bool areDefaultBlocksAdded[2], bool *isSplitTunnelComplete)
+                                const lan_rules::Endpoints &endpoints, bool bHoldLanPermit, bool areDefaultBlocksAdded[2], bool *isSplitTunnelComplete)
 {
     // false when a permit the caller asked for is missing (the firewall is still on, blocking more).
     bool isComplete = true;
@@ -545,7 +545,9 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
         isComplete = false;
     }
 
-    if (!addPermitFilterForLocalProxy(engineHandle, proxyIp, proxyPort, lanRequest)) {
+    lan_rules::Endpoints localEndpoints = endpoints;
+    localEndpoints.server = types::IpAddress(connectingIp != nullptr ? connectingIp : L"");
+    if (!addLocalPermits(engineHandle, localEndpoints, lanRequest)) {
         isComplete = false;
     }
 
@@ -577,26 +579,6 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
                                  &ipAddr, 0, 0, &windscribeAppsIds_);
         if (!ret) {
             spdlog::error("Could not add " WS_PRODUCT_NAME "-only IPs allow filter");
-            isComplete = false;
-        }
-    }
-
-    std::vector<types::IpAddress> exceptions;
-    for (const auto *list : {&ips, &windscribeOnlyIps}) {
-        for (const auto &ip : *list) {
-            exceptions.push_back(types::IpAddress(ip));
-        }
-    }
-    const std::vector<types::IpAddressRange> localDns = lan_rules::localDnsServers(lanRequest, exceptions);
-    if (!localDns.empty()) {
-        if (windscribeAppsIds_.count() == 0) {
-            spdlog::error("FirewallFilter: Windscribe programs unknown, not permitting the local DNS servers for any program");
-            isComplete = false;
-        } else if (!Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight, subLayerGUID_,
-                                       FIREWALL_SUBLAYER_NAMEW, nullptr, &localDns, 0, 53, &windscribeAppsIds_, false) ||
-                   !Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight, subLayerGUID_,
-                                       FIREWALL_SUBLAYER_NAMEW, nullptr, &localDns, 0, 53, &windscribeAppsIds_, false)) {
-            spdlog::error("Could not add the allow filter for the local DNS servers");
             isComplete = false;
         }
     }
@@ -641,8 +623,8 @@ bool FirewallFilter::addEssentialPermits(HANDLE engineHandle, std::vector<UINT64
         isComplete = false;
     }
 
-    // DHCPv6: the DHCP client's own exchange with the link's servers only (lan_rules.h). Above the
-    // local-network block, which covers the multicast address it is sent to.
+    // DHCPv6: the exchange with the link's servers, for the program that hosts the DHCP client
+    // (lan_rules.h). Above the local-network block, which covers the multicast address it is sent to.
     ret = Utils::addPermitFilterDhcpV6(engineHandle, 5, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, filterIds);
     if (!ret) {
         spdlog::error("Could not add DHCPv6 allow filter");
@@ -712,49 +694,55 @@ bool FirewallFilter::addPermitFilterForVpnAndSystemServices(HANDLE engineHandle,
         return lanRequest.isHeld;  // held: reported incomplete by the caller already
     }
 
-    int ret = 0;
+    if (permit == lan_rules::EndpointPermit::kLocal) {
+        return true;  // addLocalPermits()
+    }
 
     AppsIds allowedIds;
-    if (permit == lan_rules::EndpointPermit::kLocal) {
-        // In the local network: the VPN programs and the system's own (WireGuard's driver), no service host.
-        allowedIds.setFromList({L"System"});
-    } else {
-        std::wstring svchost = Utils::getSystemDir() + L"\\svchost.exe";
-        allowedIds.setFromList({svchost, L"System"});
-    }
+    std::wstring svchost = Utils::getSystemDir() + L"\\svchost.exe";
+    allowedIds.setFromList({svchost, L"System"});
     allowedIds.addFrom(vpnAppsIds_);
 
     // add allow filter for connecting IP (IPv4-only — connectingIp is always IPv4)
     const std::vector<types::IpAddressRange> connectingIpAddr = { types::IpAddressRange(connectingIp) };
-    const UINT8 weight = permit == lan_rules::EndpointPermit::kLocal ? lan_rules::kLocalEndpointWeight : 2;
-    ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, weight, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &connectingIpAddr, 0, 0, &allowedIds, false);
+    const bool ret = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &connectingIpAddr, 0, 0, &allowedIds, false);
     if (!ret) {
         spdlog::error("Could not add connecting IP allow filter");
     }
-    return ret != 0;
+    return ret;
 }
 
-bool FirewallFilter::addPermitFilterForLocalProxy(HANDLE engineHandle, const std::wstring &proxyIp, uint16_t proxyPort,
-                                                  const lan_rules::Request &lanRequest)
+bool FirewallFilter::addLocalPermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest)
 {
-    // A proxy with a public address is among the ordinary exceptions, one on this computer is loopback.
-    const types::IpAddress address(proxyIp);
-    if (proxyIp.empty() || lan_rules::endpointPermit(lanRequest, address) != lan_rules::EndpointPermit::kLocal) {
-        return true;
+    const std::vector<lan_rules::LocalPermit> permits = lan_rules::localPermits(lanRequest, endpoints);
+    if (permits.empty()) {
+        return true;  // public addresses have ordinary exceptions, one on this computer is loopback
     }
-    if (windscribeAppsIds_.count() == 0) {
-        spdlog::error("FirewallFilter: Windscribe programs unknown, not permitting the proxy in the local network for any program");
-        return false;
+    // No service host.
+    AppsIds vpnIds;
+    vpnIds.setFromList({L"System"});
+    vpnIds.addFrom(vpnAppsIds_);
+
+    bool isComplete = true;
+    for (const auto &permit : permits) {
+        AppsIds &programs = permit.programs == lan_rules::Programs::kVpn ? vpnIds : windscribeAppsIds_;
+        if (programs.count() == 0) {
+            // Without a program condition the permit would apply to every program.
+            spdlog::error("FirewallFilter: the programs are unknown, not permitting an address in the local network for any program");
+            isComplete = false;
+            continue;
+        }
+        const std::vector<types::IpAddressRange> range = { permit.range };
+        // Each adds the range of its own family (and nothing if there is none).
+        if (!Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight, subLayerGUID_,
+                                FIREWALL_SUBLAYER_NAMEW, nullptr, &range, 0, permit.remotePort, &programs, false, permit.protocol) ||
+            !Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight, subLayerGUID_,
+                                FIREWALL_SUBLAYER_NAMEW, nullptr, &range, 0, permit.remotePort, &programs, false, permit.protocol)) {
+            spdlog::error("Could not add the allow filter for one of the connection's addresses in the local network");
+            isComplete = false;
+        }
     }
-    const std::vector<types::IpAddressRange> range = { types::IpAddressRange(address, address.isV4() ? 32 : 128) };
-    const bool isAdded = Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight,
-                                            subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &range, 0, proxyPort, &windscribeAppsIds_, false) &&
-                         Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight,
-                                            subLayerGUID_, FIREWALL_SUBLAYER_NAMEW, nullptr, &range, 0, proxyPort, &windscribeAppsIds_, false);
-    if (!isAdded) {
-        spdlog::error("Could not add the allow filter for the proxy in the local network");
-    }
-    return isAdded;
+    return isComplete;
 }
 
 bool FirewallFilter::addSplitTunnelingFilters(HANDLE engineHandle)

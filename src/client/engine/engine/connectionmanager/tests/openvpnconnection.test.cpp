@@ -1090,6 +1090,28 @@ void TestOpenVPNConnection::testSocksUdpNoResponseLine()
     QVERIFY(!OpenVPNConnection::isSocksUdpNoResponseLine(">LOG:1792769252,,TLS Error: TLS object -> incoming plaintext read error"));
 }
 
+void TestOpenVPNConnection::testSocksUdpRelayLine()
+{
+    QString ip;
+    uint port = 0;
+    QVERIFY(OpenVPNConnection::parseSocksUdpRelayLine(
+        ">LOG:1797084236,I,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:50123", ip, port));
+    QCOMPARE(ip, QString("192.168.1.20"));
+    QCOMPARE(port, 50123u);
+    QVERIFY(OpenVPNConnection::parseSocksUdpRelayLine(
+        ">LOG:1797084236,,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:1", ip, port));
+    // Anything else opens nothing: another message that carries the text, or no usable address.
+    for (const char *line : {
+             ">LOG:1797084236,,PUSH: Received control message: 'SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:53'",
+             ">LOG:1797084236,I,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:53 x",
+             ">LOG:1797084236,I,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:0",
+             ">LOG:1797084236,I,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:65536",
+             ">LOG:1797084236,I,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.256:53",
+             ">STATE:1797084236,I,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:53", ""}) {
+        QVERIFY2(!OpenVPNConnection::parseSocksUdpRelayLine(line, ip, port), line);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // OpenVPN UDP over SOCKS never restarts within one process (OpenVPN issue 379). These run the real connector
 // (its thread, timers and launch path) against a scripted helper and a scripted OpenVPN management interface.
@@ -1539,6 +1561,18 @@ void TestOpenVPNConnection::testSocksUdpOneReleasePerProcess()
     rig.openVpn.say(kBytecountAnswer);
     QVERIFY(rig.openVpn.sync());
     QCOMPARE(rig.openVpn.count(kRelease), 1);
+}
+
+void TestOpenVPNConnection::testSocksUdpRelayIsReported()
+{
+    RestartRig rig;
+    QSignalSpy relaySpy(rig.conn.get(), &IConnection::socksUdpRelayNegotiated);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.say(">LOG:1797084236,I,SOCKS proxy wants us to send UDP to [AF_INET]192.168.1.20:50123");
+    QTRY_COMPARE(relaySpy.count(), 1);
+    QCOMPARE(relaySpy.at(0).at(0).toString(), QString("192.168.1.20"));
+    QCOMPARE(relaySpy.at(0).at(1).toUInt(), 50123u);
 }
 
 void TestOpenVPNConnection::testSocksUdpSecondPauseEndsProcess()

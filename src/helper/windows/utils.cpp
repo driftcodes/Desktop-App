@@ -623,7 +623,7 @@ GUID guidFromString(const std::wstring &str)
 bool addFilterV4(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_TYPE type, UINT8 weight,
                  GUID subLayerKey, wchar_t *subLayerName, PNET_LUID pluid,
                  const std::vector<types::IpAddressRange> *ranges,
-                 uint16_t localPort, uint16_t remotePort, AppsIds *appsIds, bool persistent)
+                 uint16_t localPort, uint16_t remotePort, AppsIds *appsIds, bool persistent, uint8_t protocol)
 {
     UINT64 id = 0;
     bool success = true;
@@ -708,6 +708,15 @@ bool addFilterV4(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_
             conditions.push_back(condition);
         }
 
+        if (protocol != 0) {
+            FWPM_FILTER_CONDITION0 condition;
+            condition.fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+            condition.matchType = FWP_MATCH_EQUAL;
+            condition.conditionValue.type = FWP_UINT8;
+            condition.conditionValue.uint8 = protocol;
+            conditions.push_back(condition);
+        }
+
         if (remotePort != 0) {
             FWPM_FILTER_CONDITION0 condition;
             condition.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
@@ -747,7 +756,7 @@ bool addFilterV4(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_
 bool addFilterV6(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_TYPE type, UINT8 weight,
                  GUID subLayerKey, wchar_t *subLayerName, PNET_LUID pluid,
                  const std::vector<types::IpAddressRange> *ranges,
-                 uint16_t localPort, uint16_t remotePort, AppsIds *appsIds, bool persistent)
+                 uint16_t localPort, uint16_t remotePort, AppsIds *appsIds, bool persistent, uint8_t protocol)
 {
     UINT64 id = 0;
     bool success = true;
@@ -823,6 +832,15 @@ bool addFilterV6(HANDLE engineHandle, std::vector<UINT64> *filterId, FWP_ACTION_
             condition.matchType = FWP_MATCH_EQUAL;
             condition.conditionValue.type = FWP_UINT16;
             condition.conditionValue.uint16 = localPort;
+            conditions.push_back(condition);
+        }
+
+        if (protocol != 0) {
+            FWPM_FILTER_CONDITION0 condition;
+            condition.fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+            condition.matchType = FWP_MATCH_EQUAL;
+            condition.conditionValue.type = FWP_UINT8;
+            condition.conditionValue.uint8 = protocol;
             conditions.push_back(condition);
         }
 

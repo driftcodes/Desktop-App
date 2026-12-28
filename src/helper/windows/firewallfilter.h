@@ -30,14 +30,15 @@ public:
     // setWindscribeAppsIds) - not svchost, so the Windows DNS client cannot relay other programs'
     // lookups through them. Returns false when a requested permit could not be added (e.g. Windscribe's
     // programs are unknown, so windscribeOnlyIps get no permit); the firewall is on either way.
-    // proxyIp, proxyPort: the selected proxy (empty: none; port 0: any): in the local network it is
-    // permitted for Windscribe's own programs whatever the LAN setting.
+    // endpoints: what the connection itself uses (proxy, its UDP relay, DNS servers for a hostname lookup;
+    // server is taken from connectingIp): permitted in the local network whatever the LAN setting, each
+    // for its own purpose only (lan_rules::localPermits).
     // bHoldLanPermit: turn the firewall on without its LAN permit (Allow LAN / custom config), e.g.
     // while the DNS baseline that keeps DNS off the LAN is not in place yet.
     // requireComplete (a client's restore after a helper restart): committed only with every requested
     // permit in; otherwise aborted, so the rules in place (kept from the previous instance) stay.
     bool on(const wchar_t *connectingIp, const std::vector<std::wstring> &ips, const std::vector<std::wstring> &windscribeOnlyIps,
-            bool bAllowLocalTraffic, bool bIsCustomConfig, const std::wstring &proxyIp, uint16_t proxyPort,
+            bool bAllowLocalTraffic, bool bIsCustomConfig, const lan_rules::Endpoints &endpoints,
             bool bHoldLanPermit = false, bool requireComplete = false);
     // false if the firewall could not be removed completely: nothing changed then (aborted), it stays
     // whole.
@@ -105,10 +106,10 @@ private:
 
     bool addFilters(HANDLE engineHandle, const wchar_t *connectingIp, const std::vector<std::wstring> &ips,
                     const std::vector<std::wstring> &windscribeOnlyIps, bool bAllowLocalTraffic, bool bIsCustomConfig,
-                    const std::wstring &proxyIp, uint16_t proxyPort, bool bHoldLanPermit, bool areDefaultBlocksAdded[2], bool *isSplitTunnelComplete);
+                    const lan_rules::Endpoints &endpoints, bool bHoldLanPermit, bool areDefaultBlocksAdded[2], bool *isSplitTunnelComplete);
     bool addPermitFilterForVpnAndSystemServices(HANDLE engineHandle, const wchar_t *ip, const lan_rules::Request &lanRequest);
-    bool addPermitFilterForLocalProxy(HANDLE engineHandle, const std::wstring &proxyIp, uint16_t proxyPort,
-                                      const lan_rules::Request &lanRequest);
+    // The connection's own addresses in the local network (lan_rules::localPermits).
+    bool addLocalPermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest);
     bool addLanRule(HANDLE engineHandle, const lan_rules::Rule &rule, NET_LUID *luid);
     bool addLinkLocalDnsBlock(HANDLE engineHandle, std::vector<UINT64> *filterIds);
     // What stays permitted whatever the settings: DHCP, loopback, IPv6 link-local and neighbor discovery.

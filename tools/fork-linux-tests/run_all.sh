@@ -163,7 +163,7 @@ record proxyprotocols $? "$out"
 # 3. Firewall policy (Qt Test)
 d="$work/firewallpolicy"
 qt_suite "$d" "$E/firewall/firewallcontroller.h $E/firewall/tests/firewallpolicy.test.h" \
-    "$E/firewall/tests/firewallpolicy.test.cpp $here/stubs/fw_stubs.cpp $E/firewall/firewallcontroller.cpp $E/firewall/firewallexceptions.cpp $E/firewall/firewallpolicy.cpp $E/firewall/uniqueiplist.cpp $C/utils/hardcodedsettings.cpp $C/types/proxysettings.cpp $C/utils/networkingvalidation.cpp" \
+    "$E/firewall/tests/firewallpolicy.test.cpp $here/stubs/fw_stubs.cpp $C/types/protocol.cpp $E/firewall/firewallcontroller.cpp $E/firewall/firewallexceptions.cpp $E/firewall/firewallpolicy.cpp $E/firewall/uniqueiplist.cpp $C/utils/hardcodedsettings.cpp $C/types/proxysettings.cpp $C/utils/networkingvalidation.cpp" \
     "-I$here/stubs/fw -I$E -Isrc/client/engine -I$C $QTI" ""
 run_suite firewallpolicy "$d" $?
 

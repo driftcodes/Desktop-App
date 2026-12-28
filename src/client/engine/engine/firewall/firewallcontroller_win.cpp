@@ -25,7 +25,7 @@ void FirewallController_win::firewallOn(const QString &connectingIp, const QSet<
                                         << "Windscribe-only ips count:" << windscribeOnlyIps.count();
         isApplied = helper_->firewallOn(connectingIp, QStringList(ips.begin(), ips.end()),
                                         QStringList(windscribeOnlyIps.begin(), windscribeOnlyIps.end()), bAllowLanTraffic, bIsCustomConfig,
-                                        proxyIp_, proxyPort_);
+                                        scopedEndpoints_);
         isLastApplyComplete_ = isApplied;
         if (!isApplied) {
             // Review round 6: not known what is installed now (an absent, partial or applied firewall

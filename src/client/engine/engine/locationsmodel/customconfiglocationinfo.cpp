@@ -64,6 +64,28 @@ bool CustomConfigLocationInfo::hasRemoteWithProtocol(const QString &protocol) co
     return false;
 }
 
+bool CustomConfigLocationInfo::needsHostnameLookup(const QString &onlyProtocol) const
+{
+    if (bAllResolved_) {
+        return false;
+    }
+    if (auto *config = dynamic_cast<customconfigs::OvpnCustomConfig const *>(config_.data())) {
+        for (const auto &remote : config->remotes()) {
+            if ((onlyProtocol.isEmpty() || remote.protocol.compare(onlyProtocol, Qt::CaseInsensitive) == 0) &&
+                !NetworkingValidation::isIp(remote.hostname) && !NetworkingValidation::isIpv6(remote.hostname)) {
+                return true;
+            }
+        }
+    } else if (auto *config = dynamic_cast<customconfigs::WireguardCustomConfig const *>(config_.data())) {
+        for (const auto &remote : config->hostnames()) {
+            if (!NetworkingValidation::isIp(remote) && !NetworkingValidation::isIpv6(remote)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void CustomConfigLocationInfo::resolveHostnames(const QString &onlyProtocol)
 {
     if (bAllResolved_)

@@ -868,11 +868,21 @@ void ConnectionManager::startAttempt()
         connectingTimer_.start();
     }
 
+    setHostnameLookup(attemptStrategy_->needsHostnameLookup());
     attemptStrategy_->resolveHostnames();
+}
+
+void ConnectionManager::setHostnameLookup(bool isActive)
+{
+    if (isHostnameLookup_ != isActive) {
+        isHostnameLookup_ = isActive;
+        emit hostnameLookupChanged(isActive);
+    }
 }
 
 void ConnectionManager::onHostnamesResolved()
 {
+    setHostnameLookup(false);
     // A late hostnamesResolved from an already-abandoned attempt (e.g. user disconnected during a
     // custom-config DNS resolve) arrives after the connector was retired; drop it.
     if (connector_ == nullptr) {
@@ -1182,6 +1192,11 @@ void ConnectionManager::recreateConnector(types::Protocol protocol)
     connect(connector_, &IConnection::error, this, &ConnectionManager::onConnectionError, Qt::QueuedConnection);
     connect(connector_, &IConnection::statisticsUpdated, this, &ConnectionManager::onConnectionStatisticsUpdated, Qt::QueuedConnection);
     connect(connector_, &IConnection::interfaceUpdated, this, &ConnectionManager::onConnectionInterfaceUpdated, Qt::QueuedConnection);
+    connect(connector_, &IConnection::socksUdpRelayNegotiated, this, [this, connector = connector_](const QString &ip, uint port) {
+        if (connector == connector_ && isAttemptActive() && isSocksUdpAttempt()) {
+            emit socksUdpRelayNegotiated(ip, port);
+        }
+    }, Qt::QueuedConnection);
 
     currentProtocol_ = protocol;
 }
@@ -1464,6 +1479,7 @@ void ConnectionManager::setState(State state, ReconnectCause cause)
     // regular one.
     state_ = state;
     reconnectCause_ = cause;
+    setHostnameLookup(false);  // whatever the attempt was waiting for
 }
 
 void ConnectionManager::enterStopping()

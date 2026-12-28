@@ -48,6 +48,7 @@ private slots:
     void testCustomConfigNoUsableRemoteReportsErrorNode();
     void testCustomConfigUnderProxyKeepsOnlyTcpRemotes();
     void testCustomConfigUnderProxyWithoutTcpRemoteResolvesNothing();
+    void testCustomConfigNeedsHostnameLookup();
     void testFactoryAutoAlwaysOnPlusKeepsWireguardWithCachedConfig();
     void testFactoryManualWireguardSubstitutionEmptyPortsGuard();
     void testAutoWalkSkipsEmptyPortsItem();

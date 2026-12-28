@@ -182,6 +182,26 @@ bool OpenVPNConnection::isSocksUdpNoResponseLine(const QString &logLine)
     return logLine.contains("TLS key negotiation failed to occur", Qt::CaseInsensitive);
 }
 
+bool OpenVPNConnection::parseSocksUdpRelayLine(const QString &logLine, QString &outIp, uint &outPort)
+{
+    // socks.c: ">LOG:<time>,<flags>,SOCKS proxy wants us to send UDP to [AF_INET]<ip>:<port>". The whole line:
+    // text a server sends is logged too, but never as a message of its own in this form.
+    static const QRegularExpression re(QStringLiteral(
+        "^>LOG:\\d+,[A-Za-z]*,SOCKS proxy wants us to send UDP to \\[AF_INET\\](\\d{1,3}(?:\\.\\d{1,3}){3}):(\\d{1,5})$"));
+    const QRegularExpressionMatch match = re.match(logLine);
+    if (!match.hasMatch()) {
+        return false;
+    }
+    const QHostAddress ip(match.captured(1));
+    const uint port = match.captured(2).toUInt();
+    if (ip.isNull() || port == 0 || port > 65535) {
+        return false;
+    }
+    outIp = ip.toString();
+    outPort = port;
+    return true;
+}
+
 bool OpenVPNConnection::isSocksUdpForwarded() const
 {
     return isProxyForwarded() && descr_.protocol == types::Protocol::OPENVPN_UDP;
@@ -1243,6 +1263,13 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
         }
         else if (serverReply.startsWith(">LOG:", Qt::CaseInsensitive))
         {
+            QString relayIp;
+            uint relayPort = 0;
+            if (isSocksUdpForwarded() && getCurrentState() != STATUS_CONNECTED && parseSocksUdpRelayLine(serverReply, relayIp, relayPort))
+            {
+                // Its own association, not the probe's: only now is the relay's port known.
+                emit socksUdpRelayNegotiated(relayIp, relayPort);
+            }
             bool bContainsUDPWord = serverReply.contains("UDP", Qt::CaseInsensitive);
             if (bContainsUDPWord && serverReply.contains("No buffer space available (WSAENOBUFS) (code=10055)", Qt::CaseInsensitive))
             {

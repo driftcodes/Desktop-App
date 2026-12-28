@@ -5,6 +5,7 @@ target_sources(engine PRIVATE
     firewallexceptions.h
     firewallpolicy.cpp
     firewallpolicy.h
+    scopedendpoints.h
     uniqueiplist.cpp
     uniqueiplist.h
 )

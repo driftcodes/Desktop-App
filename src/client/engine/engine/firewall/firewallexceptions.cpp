@@ -1,4 +1,5 @@
 #include "firewallexceptions.h"
+#include "firewallpolicy.h"
 #include "uniqueiplist.h"
 #include <QThread>
 #include "utils/ws_assert.h"
@@ -13,24 +14,28 @@ void FirewallExceptions::setHostIPs(const QSet<QString> &hostIPs)
 
 void FirewallExceptions::setProxyIP(const types::ProxySettings &proxySettings)
 {
+    const QString previousIp = proxyIP_;
+    const uint previousPort = proxyPort_;
     if (proxySettings.option() == PROXY_OPTION_NONE) {
         isProxySelected_ = false;
         proxyIP_.clear();
-        proxyEndpointPort_ = 0;
+        proxyPort_ = 0;
     } else if (proxySettings.option() == PROXY_OPTION_HTTP || proxySettings.option() == PROXY_OPTION_SOCKS) {
         // A selected proxy keeps the proxied (narrower) exceptions even when its settings are invalid;
         // only an invalid address is not permitted (it is no IP, and the proxy is unusable anyway).
         isProxySelected_ = true;
         if (proxySettings.isValid()) {
             proxyIP_ = proxySettings.address();
-            // A SOCKS5 proxy also relays UDP, on a port it chooses itself.
-            proxyEndpointPort_ = proxySettings.option() == PROXY_OPTION_HTTP ? proxySettings.getPort() : 0;
+            proxyPort_ = proxySettings.getPort();
         } else {
             proxyIP_.clear();
-            proxyEndpointPort_ = 0;
+            proxyPort_ = 0;
         }
     } else {
         WS_ASSERT(false);
+    }
+    if (proxyIP_ != previousIp || proxyPort_ != previousPort) {
+        socksRelayPort_ = 0;  // the previous proxy's
     }
 }
 
@@ -52,6 +57,25 @@ void FirewallExceptions::setConnectingIp(const QString &connectingIp, bool &bCha
     } else {
         bChanged = false;
     }
+}
+
+void FirewallExceptions::setServerTransport(uint port, uint protocol, bool &bChanged)
+{
+    bChanged = serverPort_ != port || serverProtocol_ != protocol;
+    serverPort_ = port;
+    serverProtocol_ = protocol;
+}
+
+void FirewallExceptions::setSocksRelayPort(uint port, bool &bChanged)
+{
+    bChanged = socksRelayPort_ != port;
+    socksRelayPort_ = port;
+}
+
+void FirewallExceptions::setHostnameLookup(bool isActive, bool &bChanged)
+{
+    bChanged = isHostnameLookup_ != isActive;
+    isHostnameLookup_ = isActive;
 }
 
 void FirewallExceptions::setDNSServers(const QStringList &ips, bool &bChanged)
@@ -79,7 +103,7 @@ void FirewallExceptions::setCustomConfigPingIps(const QStringList &listIps)
     customConfigsPingIPs_ = listIps;
 }
 
-void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
+void FirewallExceptions::addDnsPolicyServers(UniqueIpList &ipList) const
 {
     if (dnsPolicyType_ == DNS_TYPE_OS_DEFAULT) {
         std::vector<std::wstring> listDns = DnsUtils::getOSDefaultDnsServers();
@@ -103,6 +127,12 @@ void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
             ipList.add(s);
         }
     }
+
+}
+
+void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
+{
+    addDnsPolicyServers(ipList);
 
     // we should always add ControlD DNS servers because the ctrld-utility uses them
     for (const QString &s : HardcodedSettings::instance().controldDns()) {
@@ -188,6 +218,26 @@ void FirewallExceptions::clearConnectionExceptions()
 {
     connectingIp_.clear();
     dnsIps_.clear();
+    serverPort_ = 0;
+    serverProtocol_ = 0;
+    socksRelayPort_ = 0;
+    isHostnameLookup_ = false;
+}
+
+ScopedEndpoints FirewallExceptions::getScopedEndpoints(bool isVpnConnected, bool isAlwaysOnPlus) const
+{
+    ScopedEndpoints endpoints;
+    endpoints.proxyIp = proxyIP_;
+    endpoints.proxyPort = proxyPort_;
+    endpoints.proxyRelayPort = socksRelayPort_;
+    endpoints.serverPort = serverPort_;
+    endpoints.serverProtocol = serverProtocol_;
+    if (isHostnameLookup_) {
+        UniqueIpList servers;
+        addDnsPolicyServers(servers);
+        endpoints.dnsServers = firewall_policy::lookupDnsServers(servers.get(), isHostnameLookup_, isVpnConnected, isAlwaysOnPlus);
+    }
+    return endpoints;
 }
 
 QSet<QString> FirewallExceptions::getIPAddressesForFirewallForConnectedState() const

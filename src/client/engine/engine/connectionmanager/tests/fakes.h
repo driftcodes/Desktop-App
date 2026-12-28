@@ -377,6 +377,8 @@ public:
             emit hostnamesResolved();
         }
     }
+    bool needsHostnameLookup() const override { return needsHostnameLookup_; }
+    void setNeedsHostnameLookup(bool value) { needsHostnameLookup_ = value; }
     bool hasProtocolChanged() override { return hasProtocolChanged_; }
     bool shouldWaitForNetwork() const override { return waitForNetwork_; }
     bool shouldRetryOnAttemptFailure() const override { return retryOnAttemptFailure_; }
@@ -423,6 +425,7 @@ private:
     bool isCustomConfig_ = false;
     bool hasProtocolChanged_ = false;
     bool autoResolveHostnames_ = true;
+    bool needsHostnameLookup_ = false;
     bool waitForNetwork_ = true;
     bool retryOnAttemptFailure_ = false;
     bool hasTcpAttemptAfterUdp_ = false;
@@ -456,6 +459,7 @@ public:
         lastCreated_->setFailed(isFailed_);
         lastCreated_->setProtocolChanged(hasProtocolChanged_);
         lastCreated_->setAutoResolveHostnames(autoResolveHostnames_);
+        lastCreated_->setNeedsHostnameLookup(needsHostnameLookup_);
         lastCreated_->setWaitForNetwork(waitForNetwork_);
         lastCreated_->setRetryOnAttemptFailure(retryOnAttemptFailure_);
         lastCreated_->setHasTcpAttemptAfterUdp(hasTcpAttemptAfterUdp_);
@@ -476,6 +480,7 @@ public:
     void setFailed(bool failed) { isFailed_ = failed; }
     void setProtocolChanged(bool changed) { hasProtocolChanged_ = changed; }
     void setAutoResolveHostnames(bool value) { autoResolveHostnames_ = value; }
+    void setNeedsHostnameLookup(bool value) { needsHostnameLookup_ = value; }
     void setWaitForNetwork(bool value) { waitForNetwork_ = value; }
     void setRetryOnAttemptFailure(bool value) { retryOnAttemptFailure_ = value; }
     void setHasTcpAttemptAfterUdp(bool value) { hasTcpAttemptAfterUdp_ = value; }
@@ -496,6 +501,7 @@ private:
     bool isFailed_ = false;
     bool hasProtocolChanged_ = false;
     bool autoResolveHostnames_ = true;
+    bool needsHostnameLookup_ = false;
     bool waitForNetwork_ = true;
     bool retryOnAttemptFailure_ = false;
 };

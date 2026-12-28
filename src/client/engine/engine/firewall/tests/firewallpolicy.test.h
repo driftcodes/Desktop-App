@@ -52,6 +52,11 @@ private slots:
     // Phase 2.1
     void testProxiedSessionHasNoServerException();
     void testProxyEndpointForTheFirewall();
+    void testScopedEndpointsNameNoDnsServerButTheLookups();
+    void testScopedEndpointsEndWithTheConnection();
+    void testLookupDnsServers();
+    void testServerTransport();
+    void testRelayPortToPermit();
     void testCliDisconnectIgnoresLoginState();
     void testCliAlreadyDisconnectedExplainsFirewall();
     void testAlwaysOnAsksBeforeTurningOn();

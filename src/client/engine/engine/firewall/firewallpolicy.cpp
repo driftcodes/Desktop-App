@@ -22,6 +22,7 @@ AutomaticAction afterConnected(FIREWALL_MODE mode, FIREWALL_WHEN when, bool isFi
 void applyConnectedState(FirewallController &controller, FirewallExceptions &exceptions, const QString &connectedIp,
                          bool allowLanTraffic, bool isCustomConfig)
 {
+    controller.setScopedEndpoints(exceptions.getScopedEndpoints(true, false));
     controller.firewallOn(connectedIp, exceptions.getIPAddressesForFirewallForConnectedState(), allowLanTraffic,
                           isCustomConfig, true);
 }
@@ -71,6 +72,7 @@ void leaveConnection(FirewallController &controller, FirewallExceptions &excepti
                      const std::function<QSet<QString>()> &windscribeOnlyIps, bool allowLanTraffic, bool isCustomConfig)
 {
     exceptions.clearConnectionExceptions();
+    controller.setScopedEndpoints(exceptions.getScopedEndpoints(false, false));
     if (controller.isOnForRefresh()) {  // a pending firewall off stays off (review round 4, A2)
         controller.firewallOn(exceptions.connectingIp(), notConnectedIps(), allowLanTraffic, isCustomConfig, false,
                               windscribeOnlyIps());

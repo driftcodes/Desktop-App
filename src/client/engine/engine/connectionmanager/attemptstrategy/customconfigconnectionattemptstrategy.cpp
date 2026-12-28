@@ -133,6 +133,11 @@ void CustomConfigConnectionAttemptStrategy::resolveHostnames()
     locationInfo_->resolveHostnames(isTcpOnly() ? QString("tcp") : QString());
 }
 
+bool CustomConfigConnectionAttemptStrategy::needsHostnameLookup() const
+{
+    return !hasNoProxyUsableRemote() && locationInfo_->needsHostnameLookup(isTcpOnly() ? QString("tcp") : QString());
+}
+
 types::Protocol CustomConfigConnectionAttemptStrategy::preResolveProtocol() const
 {
     if (locationInfo_->configType() == CUSTOM_CONFIG_WIREGUARD) {

@@ -1414,12 +1414,12 @@ void testEndpointInTheLocalNetwork()
     for (const auto &rule : lan_rules::mainFirewallRules(lan_rules::Request{false, false, false})) {
         VERIFY(rule.isPermit || rule.weight < lan_rules::kLocalEndpointWeight);
     }
-    // An imported profile's hostname is looked up at the router; only the listed local servers count.
-    const std::vector<IpAddress> exceptions = {IpAddress(std::string("127.0.0.1")), IpAddress(std::string("8.8.8.8")),
+    // An imported profile's hostname is looked up at the router; only local servers named for that count.
+    const std::vector<IpAddress> dnsServers = {IpAddress(std::string("127.0.0.1")), IpAddress(std::string("8.8.8.8")),
                                                IpAddress(std::string("192.168.1.1")), IpAddress(std::string("10.255.255.2")),
                                                IpAddress(std::string("bad"))};
     const auto dns = [&](bool isLanAllowed, bool isCustom, bool isHeld) {
-        return lan_rules::localDnsServers(lan_rules::Request{isLanAllowed, isCustom, isHeld}, exceptions);
+        return lan_rules::localDnsServers(lan_rules::Request{isLanAllowed, isCustom, isHeld}, dnsServers);
     };
     VERIFY(dns(false, true, false) == std::vector<IpAddressRange>{IpAddressRange(std::string("192.168.1.1/32"))});
     VERIFY(dns(true, true, false).empty() && dns(false, false, false).empty() && dns(false, true, true).empty());
@@ -1431,6 +1431,86 @@ void testEndpointInTheLocalNetwork()
     };
     VERIFY(isPeer("ff02::1:2") && isPeer("fe80::1"));
     VERIFY(!isPeer("ff02::fb") && !isPeer("ff02::1:3") && !isPeer("fd00::1") && !isPeer("2001:db8::1"));
+}
+
+// Review of c1c32a43, finding 4: each of the connection's own addresses in the local network is opened for
+// its own purpose only.
+void testLocalPermitsAreScoped()
+{
+    using namespace lan_rules;
+    const auto address = [](const char *a) { return IpAddress(std::string(a)); };
+    const auto isOpen = [](const std::vector<LocalPermit> &permits, Programs programs, const char *a, uint8_t protocol, uint16_t port) {
+        return std::any_of(permits.begin(), permits.end(), [&](const LocalPermit &p) {
+            return p.programs == programs && scoped_permits::rangeContains(p.range, IpAddress(std::string(a))) &&
+                   (p.protocol == 0 || p.protocol == protocol) && (p.remotePort == 0 || p.remotePort == port);
+        });
+    };
+    constexpr auto kOwn = Programs::kWindscribe;
+    constexpr auto kVpn = Programs::kVpn;
+    const Request closed{false, true, false};
+
+    // A private proxy alone: its port over TCP, for Windscribe's programs. No DNS, no UDP, nothing beside it.
+    Endpoints proxy;
+    proxy.proxy = address("192.168.1.20");
+    proxy.proxyPort = 1080;
+    auto permits = localPermits(closed, proxy);
+    VERIFY(permits.size() == 1);
+    VERIFY(isOpen(permits, kOwn, "192.168.1.20", kTcp, 1080));
+    VERIFY(!isOpen(permits, kOwn, "192.168.1.20", kUdp, 53) && !isOpen(permits, kOwn, "192.168.1.20", kTcp, 53));
+    VERIFY(!isOpen(permits, kOwn, "192.168.1.20", kUdp, 1080) && !isOpen(permits, kOwn, "192.168.1.20", kTcp, 1081));
+    VERIFY(!isOpen(permits, kVpn, "192.168.1.20", kTcp, 1080) && !isOpen(permits, kOwn, "192.168.1.21", kTcp, 1080));
+
+    // The relay it opened, on a port of its own: that port over UDP, not another one.
+    proxy.proxyRelayPort = 50123;
+    permits = localPermits(closed, proxy);
+    VERIFY(permits.size() == 2);
+    VERIFY(isOpen(permits, kOwn, "192.168.1.20", kUdp, 50123));
+    VERIFY(!isOpen(permits, kOwn, "192.168.1.20", kUdp, 50124) && !isOpen(permits, kOwn, "192.168.1.20", kTcp, 50123));
+    VERIFY(!isOpen(permits, kOwn, "192.168.1.20", kUdp, 53));
+    // A proxy whose port is not known: nothing, never every port.
+    proxy.proxyPort = 0;
+    proxy.proxyRelayPort = 0;
+    VERIFY(localPermits(closed, proxy).empty());
+
+    // The VPN server without a proxy: its port and protocol, for the VPN programs.
+    Endpoints server;
+    server.server = address("10.1.2.3");
+    server.serverPort = 1194;
+    server.serverProtocol = kUdp;
+    permits = localPermits(closed, server);
+    VERIFY(permits.size() == 1);
+    VERIFY(isOpen(permits, kVpn, "10.1.2.3", kUdp, 1194));
+    VERIFY(!isOpen(permits, kVpn, "10.1.2.3", kTcp, 1194) && !isOpen(permits, kVpn, "10.1.2.3", kUdp, 53));
+    VERIFY(!isOpen(permits, kOwn, "10.1.2.3", kUdp, 1194));
+    server.serverPort = 0;  // the port not known: any of that protocol
+    VERIFY(isOpen(localPermits(closed, server), kVpn, "10.1.2.3", kUdp, 4500) && !isOpen(localPermits(closed, server), kVpn, "10.1.2.3", kTcp, 4500));
+    server.serverPort = 1194;
+    server.serverProtocol = 0;  // the protocol not known: then neither is the port
+    VERIFY(isOpen(localPermits(closed, server), kVpn, "10.1.2.3", kTcp, 443));
+
+    // DNS servers named for the lookup: port 53, for Windscribe's programs, and no other address or port.
+    Endpoints dns = proxy;
+    dns.proxyPort = 1080;
+    dns.dnsServers = {address("192.168.1.1"), address("fd00::53"), address("8.8.8.8")};
+    permits = localPermits(closed, dns);
+    for (const uint8_t protocol : {kUdp, kTcp}) {
+        VERIFY(isOpen(permits, kOwn, "192.168.1.1", protocol, 53) && isOpen(permits, kOwn, "fd00::53", protocol, 53));
+        VERIFY(!isOpen(permits, kOwn, "192.168.1.1", protocol, 80) && !isOpen(permits, kVpn, "192.168.1.1", protocol, 53));
+        VERIFY(!isOpen(permits, kOwn, "192.168.1.20", protocol, 53) && !isOpen(permits, kOwn, "8.8.8.8", protocol, 53));
+    }
+    // Not for Windscribe's own locations, nor (the network is open anyway) with "Allow LAN traffic".
+    VERIFY(localPermits(Request{false, false, false}, dns).size() == 1 && localPermits(Request{true, true, false}, dns).size() == 1);
+
+    // Held (no DNS baseline yet): nothing local at all. Public and reserved addresses, and none: nothing here.
+    Endpoints all = dns;
+    all.server = address("10.1.2.3");
+    all.proxyRelayPort = 50123;
+    VERIFY(localPermits(Request{false, true, true}, all).empty());
+    Endpoints elsewhere;
+    elsewhere.server = address("203.0.113.5");
+    elsewhere.proxy = address("10.255.255.7");
+    elsewhere.proxyPort = 1080;
+    VERIFY(localPermits(closed, elsewhere).empty() && localPermits(closed, Endpoints()).empty());
 }
 
 using scoped_permits::StoredBootValue;
@@ -5364,6 +5444,7 @@ int main()
     testFailedFirewallOffKeepsDnsBaseline();
     testLocalNetworkOfImportedProfiles();
     testEndpointInTheLocalNetwork();
+    testLocalPermitsAreScoped();
     testStoredBootValue();
     testBootSettingOfBothPlaces();
     testOldBootSettingIsMoved();

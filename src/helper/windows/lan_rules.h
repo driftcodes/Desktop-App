@@ -110,14 +110,16 @@ inline EndpointPermit endpointPermit(const Request &r, const types::IpAddress &a
     return EndpointPermit::kOrdinary;
 }
 
-// Which of the listed exceptions are DNS servers in the local network that Windscribe itself may ask (port
-// 53, its own programs only): an imported profile's hostname is looked up before the tunnel is up, usually
-// at the router. Every other program stays out, as with "Allow LAN traffic" off.
-inline std::vector<types::IpAddressRange> localDnsServers(const Request &r, const std::vector<types::IpAddress> &exceptions)
+// The local DNS servers (port 53, Windscribe's own programs) for an imported profile's hostname, which is
+// looked up before the tunnel is up, usually at the router. dnsServers: the servers the client names for
+// that lookup, and only while it runs; no other exception is ever one (review of c1c32a43, finding 4: a
+// proxy or a ping target in the local network had become a DNS server). Every other program stays out, as
+// with "Allow LAN traffic" off.
+inline std::vector<types::IpAddressRange> localDnsServers(const Request &r, const std::vector<types::IpAddress> &dnsServers)
 {
     std::vector<types::IpAddressRange> servers;
     if (r.isCustomConfig && !isOpenOutsideTunnel(r)) {
-        for (const auto &address : exceptions) {
+        for (const auto &address : dnsServers) {
             if (endpointPermit(r, address) == EndpointPermit::kLocal) {
                 servers.push_back(types::IpAddressRange(address, address.isV4() ? 32 : 128));
             }
@@ -126,9 +128,61 @@ inline std::vector<types::IpAddressRange> localDnsServers(const Request &r, cons
     return servers;
 }
 
-// DHCPv6, for the DHCP client only: UDP from port 546 to a server's port 547 and its replies. Requests go
-// to the link's servers and relays (ff02::1:2); the answers, and unicast requests a server allows, are
-// link-local.
+constexpr uint8_t kTcp = 6;
+constexpr uint8_t kUdp = 17;
+constexpr uint16_t kDnsPort = 53;
+
+// What the connection itself uses, as the client names it.
+struct Endpoints
+{
+    types::IpAddress server;        // the VPN server, of a session without a proxy
+    uint16_t serverPort = 0;        // 0: not known, any
+    uint8_t serverProtocol = 0;     // kTcp, kUdp; 0: not known, any (then any port too)
+    types::IpAddress proxy;
+    uint16_t proxyPort = 0;         // TCP
+    uint16_t proxyRelayPort = 0;    // the UDP relay the SOCKS5 proxy opened for this attempt; 0: none
+    std::vector<types::IpAddress> dnsServers;  // see localDnsServers
+};
+
+// A permit above the local-network block: one address, the programs that use it, and what they use it for.
+enum class Programs {
+    kVpn,        // the VPN programs and the system's own (WireGuard's driver)
+    kWindscribe  // Windscribe's own programs
+};
+struct LocalPermit
+{
+    Programs programs;
+    types::IpAddressRange range;
+    uint8_t protocol;     // 0: any
+    uint16_t remotePort;  // 0: any
+};
+
+inline std::vector<LocalPermit> localPermits(const Request &r, const Endpoints &e)
+{
+    std::vector<LocalPermit> permits;
+    const auto only = [](const types::IpAddress &address) { return types::IpAddressRange(address, address.isV4() ? 32 : 128); };
+    if (endpointPermit(r, e.server) == EndpointPermit::kLocal) {
+        permits.push_back({Programs::kVpn, only(e.server), e.serverProtocol, e.serverProtocol != 0 ? e.serverPort : uint16_t(0)});
+    }
+    if (endpointPermit(r, e.proxy) == EndpointPermit::kLocal) {
+        if (e.proxyPort != 0) {
+            permits.push_back({Programs::kWindscribe, only(e.proxy), kTcp, e.proxyPort});
+        }
+        if (e.proxyRelayPort != 0) {
+            permits.push_back({Programs::kWindscribe, only(e.proxy), kUdp, e.proxyRelayPort});
+        }
+    }
+    for (const auto &server : localDnsServers(r, e.dnsServers)) {
+        permits.push_back({Programs::kWindscribe, server, kUdp, kDnsPort});
+        permits.push_back({Programs::kWindscribe, server, kTcp, kDnsPort});
+    }
+    return permits;
+}
+
+// DHCPv6: UDP from port 546 to a server's port 547 and its replies. Requests go to the link's servers and
+// relays (ff02::1:2); the answers, and unicast requests a server allows, are link-local. The permit names
+// the program, svchost.exe, not the service: any Windows service hosted by it could use these ports with
+// these addresses, not the DHCP client alone.
 constexpr uint16_t kDhcpV6ClientPort = 546;
 constexpr uint16_t kDhcpV6ServerPort = 547;
 inline std::vector<types::IpAddressRange> dhcpV6Peers()

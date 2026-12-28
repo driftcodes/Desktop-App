@@ -735,6 +735,28 @@ void TestConnectionAttemptStrategy::testCustomConfigUnderProxyWithoutTcpRemoteRe
     QCOMPARE(wgStrategy.getCurrentConnectionSettings().protocol, types::Protocol(types::Protocol::WIREGUARD));
 }
 
+void TestConnectionAttemptStrategy::testCustomConfigNeedsHostnameLookup()
+{
+    // Exactly when resolveHostnames() would ask a DNS server: the firewall opens the local one for that.
+    const QString head = "dev tun\nauth-user-pass\n";
+    const auto needs = [](const auto &location, bool isProxied, bool carriesUdp) {
+        return CustomConfigConnectionAttemptStrategy(location, isProxied, carriesUdp).needsHostnameLookup();
+    };
+    const auto name = makeOvpnCustomConfigLocationInfo(head + "remote 1.2.3.4 443 tcp\nremote vpn.example.com 1194 udp\n");
+    QVERIFY(needs(name, false, false));
+    QVERIFY(!needs(name, true, false));  // the proxy carries only the TCP remote, an address
+    QVERIFY(needs(name, true, true));
+    const auto udpOnly = makeOvpnCustomConfigLocationInfo(head + "remote vpn.example.com 1194 udp\n");
+    QVERIFY(!needs(udpOnly, true, false));  // refused
+    const auto addresses = makeOvpnCustomConfigLocationInfo(head + "remote 1.2.3.4 443 tcp\nremote 5.6.7.8 1194 udp\n");
+    QVERIFY(!needs(addresses, false, false));
+    CustomConfigConnectionAttemptStrategy(addresses).resolveHostnames();
+    QVERIFY(!needs(addresses, false, false));
+    QVERIFY(needs(makeWireGuardCustomConfigLocationInfo("vpn.example.com:51820"), false, false));
+    QVERIFY(!needs(makeWireGuardCustomConfigLocationInfo("1.2.3.4:51820"), false, false));
+    QVERIFY(!needs(makeWireGuardCustomConfigLocationInfo("vpn.example.com:51820"), true, true));
+}
+
 void TestConnectionAttemptStrategy::testCustomConfigUnderSocksUdpDropsToTcpRemotes()
 {
     auto li = makeOvpnCustomConfigLocationInfo(

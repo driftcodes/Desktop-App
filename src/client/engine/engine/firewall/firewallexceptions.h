@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QSharedPointer>
+#include "scopedendpoints.h"
+#include "types/protocol.h"
 #include "types/proxysettings.h"
 
 class UniqueIpList;
@@ -15,6 +17,12 @@ public:
 
     void setCustomRemoteIp(const QString &remoteIP, bool &bChanged);
     void setConnectingIp(const QString &connectingIp, bool &bChanged);
+    // What that server is reached with (firewall_policy::serverTransport).
+    void setServerTransport(uint port, uint protocol, bool &bChanged);
+    // The UDP relay the selected SOCKS5 proxy opened for the current attempt (0: none), and whether an
+    // imported profile's hostname is being looked up.
+    void setSocksRelayPort(uint port, bool &bChanged);
+    void setHostnameLookup(bool isActive, bool &bChanged);
     void setDNSServers(const QStringList &ips, bool &bChanged);
 
     void setDnsPolicy(DNS_POLICY_TYPE dnsPolicy);
@@ -46,22 +54,28 @@ public:
     // a proxy is set and scopeDnsToWindscribe; otherwise none.
     QSet<QString> getWindscribeOnlyIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const;
 
-    // Forgets the finished connection's own exceptions: the server it dialed and its DNS servers.
+    // Forgets the finished connection's own exceptions: the server it dialed, its DNS servers, the proxy's
+    // UDP relay and a hostname lookup.
     void clearConnectionExceptions();
 
     const QString& connectingIp() const;
 
-    // The selected proxy ("" none or invalid) and the one port of it that is used; 0: any (SOCKS5: its
-    // UDP relay has a port of its own).
-    const QString& proxyIp() const { return proxyIP_; }
-    uint proxyEndpointPort() const { return proxyEndpointPort_; }
+    // What the connection itself uses (see ScopedEndpoints). DNS servers only while a hostname is looked up,
+    // not connected and not in Always On+: the DNS policy's own, those in the local network (the others
+    // have ordinary exceptions).
+    ScopedEndpoints getScopedEndpoints(bool isVpnConnected, bool isAlwaysOnPlus) const;
 
 private:
     void addDnsServers(UniqueIpList &ipList) const;
+    void addDnsPolicyServers(UniqueIpList &ipList) const;
 
     QSet<QString> hostIPs_;
     QString proxyIP_;
-    uint proxyEndpointPort_ = 0;
+    uint proxyPort_ = 0;
+    uint socksRelayPort_ = 0;
+    uint serverPort_ = 0;
+    uint serverProtocol_ = 0;
+    bool isHostnameLookup_ = false;
     bool isProxySelected_ = false;
     QString remoteIP_;
     QStringList locationsPingIPs_;

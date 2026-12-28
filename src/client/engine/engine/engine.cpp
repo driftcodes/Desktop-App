@@ -709,7 +709,7 @@ void Engine::initPart2()
     packetSizeControllerThread_->start(QThread::LowPriority);
 
     firewallController_ = CrossPlatformObjectFactory::createFirewallController(this, helper_);
-    firewallController_->setProxyEndpoint(firewallExceptions_.proxyIp(), firewallExceptions_.proxyEndpointPort());
+    updateScopedEndpoints();
     updateFirewallOnBoot();
 
     // Push the initial connectivity state to wsnet now that the firewall controller exists, so that an
@@ -820,6 +820,8 @@ void Engine::initPart2()
     connect(connectionManager_, &ConnectionManager::reconnecting, this, &Engine::onConnectionManagerReconnecting);
     connect(connectionManager_, &ConnectionManager::errorDuringConnection, this, &Engine::onConnectionManagerError);
     connect(connectionManager_, &ConnectionManager::attemptStarting, this, &Engine::onAttemptStarting);
+    connect(connectionManager_, &ConnectionManager::socksUdpRelayNegotiated, this, &Engine::onSocksUdpRelayNegotiated);
+    connect(connectionManager_, &ConnectionManager::hostnameLookupChanged, this, &Engine::onHostnameLookupChanged);
     connect(connectionManager_, &ConnectionManager::statisticsUpdated, this, &Engine::onConnectionManagerStatisticsUpdated);
     connect(connectionManager_, &ConnectionManager::interfaceUpdated, this, &Engine::onConnectionManagerInterfaceUpdated);
     connect(connectionManager_, &ConnectionManager::testTunnelResult, this, &Engine::onConnectionManagerTestTunnelResult);
@@ -1487,8 +1489,42 @@ proxy_owner::UdpExemption::Apps Engine::findExcludedProxyApps()
 }
 #endif
 
+void Engine::updateScopedEndpoints()
+{
+    firewallController_->setScopedEndpoints(firewallExceptions_.getScopedEndpoints(
+        connectStateController_->currentState() == CONNECT_STATE_CONNECTED,
+        engineSettings_.firewallSettings().mode == FIREWALL_MODE_ALWAYS_ON_PLUS));
+}
+
+void Engine::onSocksUdpRelayNegotiated(const QString &ip, uint port)
+{
+    const QString proxy = requestProxySettings().address();
+    const uint permitted = firewall_policy::relayPortToPermit(proxy, ip, port);
+    if (permitted == 0 && firewall_policy::isInLocalNetwork(ip) && !engineSettings_.isAllowLanTraffic()) {
+        qCWarning(LOG_CONNECTION) << "The SOCKS5 proxy's UDP relay is at another address in the local network than the proxy."
+                                     " The firewall does not open it; without an answer over UDP the connection goes on to"
+                                     " OpenVPN TCP through the proxy where the connection settings or profile permit it.";
+    }
+    bool isChanged = false;
+    firewallExceptions_.setSocksRelayPort(permitted, isChanged);
+    if (isChanged) {
+        updateFirewallSettings();
+    }
+}
+
+void Engine::onHostnameLookupChanged(bool isActive)
+{
+    bool isChanged = false;
+    firewallExceptions_.setHostnameLookup(isActive, isChanged);
+    if (isChanged) {
+        updateFirewallSettings();
+    }
+}
+
 void Engine::onAttemptStarting(bool isSocksUdp)
 {
+    // The previous attempt's relay; this one's is not known before OpenVPN has asked for it.
+    onSocksUdpRelayNegotiated(QString(), 0);
 #ifdef Q_OS_WIN
     // Decided, and confirmed by the helper, before the attempt opens anything at the proxy; for any other
     // attempt (the TCP fallback included) an exemption left from before is removed here.
@@ -1606,6 +1642,7 @@ void Engine::connectImpl(const LocationID &locationId, const types::ConnectionSe
         bool bFirewallStateOn = firewallController_->isOnForRefresh();
         if (!bFirewallStateOn) {
             qCInfo(LOG_BASIC) << "Automatic enable firewall before connection";
+            updateScopedEndpoints();
             firewallController_->firewallOn(
                 firewallExceptions_.connectingIp(),
                 firewallIpsWhileNotConnected(),
@@ -2592,7 +2629,11 @@ void Engine::onConnectionManagerConnectingToHostname(const QString &hostname, co
     firewallExceptions_.setConnectingIp(serverExceptionIp(ip), bChanged1);
     bool bChanged2 = false;
     firewallExceptions_.setDNSServers(dnsServers, bChanged2);
-    if (bChanged1 || bChanged2)
+    bool bChanged3 = false;
+    const firewall_policy::ServerTransport transport = firewall_policy::serverTransport(
+        lastConnectingProtocol_, lastConnectingPort_, requestProfileText_, ExtraConfig::instance().getExtraConfigForOpenVpn());
+    firewallExceptions_.setServerTransport(transport.port, transport.protocol, bChanged3);
+    if (bChanged1 || bChanged2 || bChanged3)
     {
         updateFirewallSettings();
     }
@@ -2612,6 +2653,7 @@ void Engine::onConnectionManagerConnectingToHostname(const QString &hostname, co
 void Engine::onConnectionManagerProtocolPortChanged(const types::Protocol &protocol, const uint port)
 {
     lastConnectingProtocol_ = protocol;
+    lastConnectingPort_ = port;
     emit protocolPortChanged(protocol, port);
 }
 
@@ -3723,6 +3765,7 @@ void Engine::updateFirewallSettings(bool forceTurnOn)
     // A refresh resends firewallOn only to a firewall that is on and not waiting for an off (review round
     // 4, A2): an off refused before the restore, or one the helper retries, stays this client's request.
     if (firewall_policy::shouldSendFirewallOn(*firewallController_, forceTurnOn)) {
+        updateScopedEndpoints();
         if (connectStateController_->currentState() != CONNECT_STATE_CONNECTED) {
             firewallController_->firewallOn(
                 firewallExceptions_.connectingIp(),
@@ -3764,10 +3807,12 @@ QString Engine::customRemoteExceptionIp(bool isLookupAllowed)
         // documented limitation: docs/fork-handoff.md.)
         qCInfo(LOG_BASIC) << "A proxy is selected: the extra-config remote hostname is not resolved directly";
     }
-    const std::function<QString()> resolve = [&host]() {
+    const std::function<QString()> resolve = [this, &host]() {
         // make DNS-resolution for add IP to firewall exceptions
         qCDebug(LOG_BASIC) << "Make DNS-resolution for" << host;
+        onHostnameLookupChanged(true);
         auto res = WSNet::instance()->dnsResolver()->lookupBlocked(host.toStdString(), IpFamily::kIpv4);
+        onHostnameLookupChanged(false);
         if (res->error()->isSuccess() && res->ips().size() > 0) {
             qCDebug(LOG_BASIC) << "Resolved IP address for" << host << ":" << res->ips()[0];
             return QString::fromStdString(res->ips()[0]);
@@ -4330,7 +4375,6 @@ void Engine::applyEngineTrafficProxy()
     // refreshed once (review of 65da80a1, F6 finding 2: no refresh with the proxy and the old remote).
     firewall_policy::applyExceptionChanges(firewallExceptions_, update ? &*update : nullptr, customRemoteExceptionIp(false),
                                            [this]() {
-        firewallController_->setProxyEndpoint(firewallExceptions_.proxyIp(), firewallExceptions_.proxyEndpointPort());
         updateFirewallSettings();
     });
     // With a proxy set, imported VPN endpoints are reached only through it: no direct DNS lookups,

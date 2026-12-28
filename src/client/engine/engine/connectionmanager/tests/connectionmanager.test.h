@@ -212,6 +212,11 @@ private slots:
     void testAttemptSignalForOtherAttempts_data();
     void testAttemptSignalForOtherAttempts();
     void testAttemptSignalForTheTcpFallback();
+    void testSocksUdpRelayIsReportedForTheAttemptOnly();
+    void testHostnameLookupIsReportedWhileItRuns();
+    void testHostnameLookupIsReportedBeforeItStarts();
+    void testHostnameLookupEndsWithTheAttempt();
+    void testNoHostnameLookupIsReportedWithoutOne();
     void testSocksUdpUnavailableMovesOnToTcp_data();
     void testSocksUdpUnavailableMovesOnToTcp();
     void testSocksUdpUnavailableWithoutTcpStops();

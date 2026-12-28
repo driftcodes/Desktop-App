@@ -128,6 +128,8 @@ signals:
     void error(ConnectError err);
     void statisticsUpdated(quint64 bytesIn, quint64 bytesOut, bool isTotalBytes);
     void interfaceUpdated(const QString &interfaceName);  // WireGuard-specific.
+    // OpenVPN UDP through a SOCKS5 proxy: the relay the proxy opened for this process, which sends to it next.
+    void socksUdpRelayNegotiated(const QString &ip, uint port);
 
 protected:
     virtual void prepareImpl() { emit prepared(); }

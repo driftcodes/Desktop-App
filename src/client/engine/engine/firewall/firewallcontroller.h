@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QSet>
 #include "api_responses/staticips.h"
+#include "scopedendpoints.h"
 #include "../../../../helper/common/protection_report.h"
 
 class IHelper;
@@ -22,14 +23,9 @@ public:
     // Windows controller uses it; elsewhere it is empty.
     virtual void firewallOn(const QString &connectingIp, const QSet<QString> &ips, bool bAllowLanTraffic, bool bIsCustomConfig,
                             bool isVpnConnected, const QSet<QString> &windscribeOnlyIps = QSet<QString>());
-    // The selected proxy's address, for the next firewallOn ("" none; port 0: any, as a SOCKS5 proxy
-    // chooses the port of its UDP relay). Only the Windows controller uses it: a proxy in the local
-    // network stays reachable for Windscribe's programs with "Allow LAN traffic" off.
-    void setProxyEndpoint(const QString &ip, uint port)
-    {
-        proxyIp_ = ip;
-        proxyPort_ = port;
-    }
+    // What the connection itself uses, for the next firewallOn. Only the Windows controller uses it: in the
+    // local network these stay reachable with "Allow LAN traffic" off, each for its own purpose.
+    void setScopedEndpoints(const ScopedEndpoints &endpoints) { scopedEndpoints_ = endpoints; }
     virtual void firewallOff();
     virtual bool firewallActualState() = 0;
     // Whether the helper applied the last firewallOn completely (Windows: including the DNS baseline
@@ -79,11 +75,9 @@ protected:
                           const QSet<QString> &windscribeOnlyIps = QSet<QString>());
     void commitFirewallOff();
 
-    QString proxyIp_;
-    uint proxyPort_ = 0;
+    ScopedEndpoints scopedEndpoints_;
     QString latestConnectingIp_;
-    QString latestProxyIp_;
-    uint latestProxyPort_ = 0;
+    ScopedEndpoints latestScopedEndpoints_;
     QSet<QString> latestIps_;
     QSet<QString> latestWindscribeOnlyIps_;
     bool latestAllowLanTraffic_;
