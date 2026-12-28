@@ -314,6 +314,7 @@ struct BootBlockLayer {
     bool isV6 = false;
     bool isFound = false;
     bool isRead = false;  // the layer was listed to its end
+    bool isStartRule = false;  // of the rules for the first seconds of Windows (start_rules.h)
 };
 inline RuleSetCheck classifyBootBlocks(const std::vector<BootBlockLayer> &layers)
 {
@@ -329,15 +330,23 @@ inline RuleSetCheck classifyBootBlocks(const std::vector<BootBlockLayer> &layers
     }
     return result;
 }
-// Whether a family's blocks have to be added: only where a layer is known to lack one.
+// Whether a family's default blocks have to be added: only where a layer is known to lack one.
 inline bool isBootBlockMissing(const std::vector<BootBlockLayer> &layers, bool isV6)
 {
     for (const BootBlockLayer &layer : layers) {
-        if (layer.isV6 == isV6 && layer.isRead && !layer.isFound) {
+        if (!layer.isStartRule && layer.isV6 == isV6 && layer.isRead && !layer.isFound) {
             return true;
         }
     }
     return false;
+}
+// The same for the rules of the first seconds, which are replaced as a whole. Missing after an update from
+// a version without them.
+inline bool isStartRuleMissing(const std::vector<BootBlockLayer> &layers)
+{
+    return std::any_of(layers.begin(), layers.end(), [](const BootBlockLayer &layer) {
+        return layer.isStartRule && layer.isRead && !layer.isFound;
+    });
 }
 
 // Filter ids the helper records (to remove those filters later, e.g. the split-tunnel permits for an

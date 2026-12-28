@@ -14,6 +14,7 @@
 #include "boot_setting_store.h"
 #include "lan_rules.h"
 #include "scoped_permit_plan.h"
+#include "start_rules.h"
 #include "../common/protection_report.h"
 #include "../common/protection_report_io.h"
 #include "split_tunneling/filter_transaction.h"
@@ -1639,6 +1640,125 @@ void testBootBlocksAreCheckedPerLayer()
         VERIFY(classifyBootBlocks(unread) == RuleSetCheck::kUnreadable);
         VERIFY(!isBootBlockMissing(unread, false) && !isBootBlockMissing(unread, true));
         VERIFY(classifyBootBlocks(layers(i, (i + 1) % 4)) == RuleSetCheck::kMissing);
+    }
+}
+
+// The rules for the first seconds of Windows count like the default blocks: one missing (after an update
+// from a version without them) is put back, but says nothing about a default block.
+void testStartRulesAreCheckedLikeDefaultBlocks()
+{
+    using scoped_permits::BootBlockLayer;
+    using scoped_permits::RuleSetCheck;
+    const auto layers = [](int missing, int unread) {  // 0 to 3: the default blocks, 4 to 9: the start rules
+        std::vector<BootBlockLayer> all;
+        for (int i = 0; i < 10; ++i) {
+            const bool isV6 = i == 2 || i == 3 || i == 6 || i == 7 || i == 9;
+            all.push_back({isV6, i != missing && i != unread, i != unread, i >= 4});
+        }
+        return all;
+    };
+    VERIFY(scoped_permits::classifyBootBlocks(layers(-1, -1)) == RuleSetCheck::kVerified);
+    VERIFY(!scoped_permits::isStartRuleMissing(layers(-1, -1)) && !scoped_permits::isStartRuleMissing({}));
+    for (int i = 0; i < 10; ++i) {
+        const auto missing = layers(i, -1);
+        VERIFY(scoped_permits::classifyBootBlocks(missing) == RuleSetCheck::kMissing);
+        VERIFY(scoped_permits::isStartRuleMissing(missing) == (i >= 4));
+        const bool isDefaultMissing = scoped_permits::isBootBlockMissing(missing, false) || scoped_permits::isBootBlockMissing(missing, true);
+        VERIFY(isDefaultMissing == (i < 4));
+        VERIFY(scoped_permits::classifyBootBlocks(layers(-1, i)) == RuleSetCheck::kUnreadable);
+        VERIFY(!scoped_permits::isStartRuleMissing(layers(-1, i)));  // not known to be missing
+    }
+}
+
+struct StartPacket
+{
+    const char *remote;
+    uint8_t protocol;
+    uint16_t localPort = 0;  // for ICMPv6: the message type
+    uint16_t remotePort = 0;
+    bool isServiceHost = false;
+};
+
+// Whether a packet passes the rules of the first seconds, as Windows arbitrates within one sublayer: the
+// matching rule with the highest weight decides.
+bool passesStartRules(const StartPacket &p)
+{
+    const IpAddress remote{std::string(p.remote)};
+    int weight = -1;
+    bool isPermit = true;  // no rule: open
+    for (const auto &rule : start_rules::rules()) {
+        const bool isIcmpRule = rule.icmpTypeHigh != 0;
+        if (rule.layer != start_rules::Layer::kPrograms || rule.isV6 != remote.isV6() ||
+            (rule.protocol != 0 && rule.protocol != p.protocol) || (rule.localPort != 0 && rule.localPort != p.localPort) ||
+            (rule.remotePort != 0 && rule.remotePort != p.remotePort) || (rule.isServiceHostOnly && !p.isServiceHost) ||
+            (isIcmpRule && (p.localPort < rule.icmpTypeLow || p.localPort > rule.icmpTypeHigh)) ||
+            (!rule.remotes.empty() && std::none_of(rule.remotes.begin(), rule.remotes.end(), [&](const IpAddressRange &range) {
+                return scoped_permits::rangeContains(range, remote);
+            }))) {
+            continue;
+        }
+        VERIFY(rule.weight != weight || rule.isPermit == isPermit);  // never decided by chance
+        if (rule.weight > weight) {
+            weight = rule.weight;
+            isPermit = rule.isPermit;
+        }
+    }
+    return isPermit;
+}
+
+void testFirstSecondsOfWindowsAreClosed()
+{
+    constexpr uint8_t kTcp = 6, kUdp = 17, kIcmp = 1, kIcmpV6 = 58;
+    // Seen in the recordings of build #37 before its firewall was in force.
+    VERIFY(!passesStartRules({"192.168.1.1", kUdp, 52587, 53, true}));       // DNS to the local resolver
+    VERIFY(!passesStartRules({"192.168.1.255", kUdp, 137, 137}));            // NetBIOS names
+    VERIFY(!passesStartRules({"169.254.169.254", kTcp, 49669, 80}));      // a service on the local network
+    // Everything else, to the internet and the local network, both families.
+    for (const char *address : {"8.8.8.8", "192.168.1.1", "224.0.0.252", "2001:4860:4860::8888", "fd00::1", "ff02::fb", "ff02::1:3"}) {
+        for (const uint16_t port : {uint16_t(53), uint16_t(80), uint16_t(123), uint16_t(443), uint16_t(5355)}) {
+            VERIFY(!passesStartRules({address, kUdp, 50000, port, true}));
+            VERIFY(!passesStartRules({address, kTcp, 50000, port, true}));
+        }
+        // Remote access from outside.
+        VERIFY(!passesStartRules({address, kTcp, 22, 50000}));
+        VERIFY(!passesStartRules({address, kTcp, 3389, 50000}));
+    }
+    VERIFY(!passesStartRules({"8.8.8.8", kIcmp, 8, 0}));
+    VERIFY(!passesStartRules({"2001:4860:4860::8888", kIcmpV6, 128, 0}));  // ping
+    // No DNS to a router over IPv6 link-local, although link-local is open.
+    VERIFY(!passesStartRules({"fe80::1", kUdp, 50000, 53, true}) && !passesStartRules({"fe80::1", kTcp, 50000, 53, true}));
+
+    // What Windows needs to get its network up.
+    VERIFY(passesStartRules({"255.255.255.255", kUdp, 68, 67}) && passesStartRules({"192.168.1.1", kUdp, 68, 67}));
+    VERIFY(passesStartRules({"ff02::1:2", kUdp, 546, 547, true}) && passesStartRules({"fe80::1", kUdp, 546, 547, true}));
+    for (const uint16_t type : {uint16_t(130), uint16_t(133), uint16_t(134), uint16_t(135), uint16_t(136), uint16_t(143)}) {
+        VERIFY(passesStartRules({"ff02::1", kIcmpV6, type}) && passesStartRules({"ff02::16", kIcmpV6, type}));
+    }
+    VERIFY(passesStartRules({"127.0.0.1", kTcp, 50000, 80}) && passesStartRules({"::1", kTcp, 50000, 80}));
+    // And no more than that.
+    VERIFY(!passesStartRules({"8.8.8.8", kTcp, 68, 443}));                         // the DHCP port, but TCP
+    VERIFY(!passesStartRules({"2001:db8::1", kUdp, 546, 547, true}));              // a DHCPv6 server elsewhere
+    VERIFY(!passesStartRules({"ff02::1:2", kUdp, 546, 547, false}));               // another program
+
+    // Each family: a block without a condition, and no refusal for closed ports, that one also later.
+    for (const bool isV6 : {false, true}) {
+        int blocks = 0;
+        int quiet = 0;
+        for (const auto &rule : start_rules::rules()) {
+            if (rule.isV6 != isV6) {
+                continue;
+            }
+            if (rule.layer == start_rules::Layer::kUnanswered) {
+                quiet += rule.isDefaultBlock() && rule.isPersistentToo ? 1 : 100;
+            } else {
+                blocks += rule.isDefaultBlock() ? 1 : 0;
+                VERIFY(!rule.isPersistentToo);  // the main firewall has them; twice would outlive its changes
+            }
+            for (const auto &range : rule.remotes) {
+                VERIFY(range.isValid() && range.isV6() == isV6);
+            }
+        }
+        VERIFY(blocks == 1 && quiet == 1);
     }
 }
 
@@ -5805,6 +5925,8 @@ int main()
     testClientRequestIsCheckedByWhatIsInForce();
     testRestoreFollowsTheSetting();
     testBootBlocksAreCheckedPerLayer();
+    testStartRulesAreCheckedLikeDefaultBlocks();
+    testFirstSecondsOfWindowsAreClosed();
     testFailedFirewallOffKeepsDnsBaseline();
     testLocalNetworkOfImportedProfiles();
     testEndpointInTheLocalNetwork();

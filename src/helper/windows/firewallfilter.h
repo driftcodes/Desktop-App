@@ -55,8 +55,8 @@ public:
     // On, off, or unknown (the state could not be read).
     scoped_permits::FirewallStatus firewallStatus();
     // Whether the rules in place hold the default blocks (IPv4 and IPv6, both directions), and hold them
-    // so that they are in force from the start of Windows: for rules an earlier instance built, whose
-    // filters this one does not know. kUnreadable if they could not be read.
+    // so that they are in force from the start of Windows (start_rules.h included): for rules an earlier
+    // instance built, whose filters this one does not know. kUnreadable if they could not be read.
     scoped_permits::RuleSetCheck checkBootBlocks();
     // Always On without its default blocks, and no request of a client to build from. No firewall: the
     // smallest one (the default blocks, DHCP, loopback, neighbor discovery, the local network closed).
@@ -70,7 +70,8 @@ public:
     // from a previous instance are unknown to this one (kUnknownSet) until the client's restore
     // rebuilds them. A split-tunnel permit found missing makes them out of sync (rebuilt by the retry).
     scoped_permits::RuleSetCheck verifyInstalledRules();
-    // Whether the main firewall's sublayer is gone from Windows (false also when unreadable).
+    // Whether the main firewall's sublayer, and that of its rules for the first seconds of Windows, are gone
+    // (false also when unreadable).
     bool isRemoved();
     // While rules are kept for a client (or its restore runs): split-tunnel changes are staged, not
     // applied on their own; the restore's firewall build applies them with everything else. Released,
@@ -139,6 +140,8 @@ private:
 
     std::vector<UINT64> filterIdsApps_;
     std::vector<UINT64> filterIdsSplitRoutingIps_;
+    // Those for the first seconds of Windows (start_filters.h).
+    std::vector<UINT64> filterIdsStart_;
     // Every other filter of the last committed build, for verifyInstalledRules().
     std::vector<UINT64> filterIdsDefaultBlocks_;
     std::vector<UINT64> filterIdsRequired_;

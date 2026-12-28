@@ -103,6 +103,29 @@ if(IS_BUILD_TESTS)
     set_target_properties(serviceregistry.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(serviceregistry)
 
+    # The filters for the first seconds of Windows, written to and read from Windows itself in a transaction
+    # that is always aborted: nothing stays.
+    add_executable(startfilters.test
+        startfilters.test.cpp
+        ../start_filters.cpp
+        ../apps_ids.cpp
+        ../../../client/client-common/types/ipaddress.cpp
+    )
+    target_link_libraries(startfilters.test PRIVATE
+        Fwpuclnt
+        Rpcrt4
+        Ws2_32
+        spdlog::spdlog
+    )
+    target_include_directories(startfilters.test PRIVATE
+        ..
+        ../../../client/client-common
+    )
+    set_target_properties(startfilters.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(startfilters)
+    # Needs elevation; without it the test skips itself.
+    set_tests_properties(startfilters PROPERTIES SKIP_RETURN_CODE 77)
+
     # OpenVPN proxy arguments shared by the helpers: a proxy is refused, never dropped; SOCKS "stdin"
     # only with a username. Header-only and portable.
     add_executable(openvpnproxyargs.test
