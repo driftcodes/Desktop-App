@@ -416,6 +416,7 @@ void LocalIPCServer::sendState(IPC::Connection *connection)
     cmd.language_ = backend_->getPreferences()->language();
     cmd.connectivity_ = connectivity_;
     cmd.loginState_ = backend_->currentLoginState();
+    cmd.isConnectAllowed_ = backend_->isConnectAllowed();
     cmd.loginError_ = lastLoginError_;
     cmd.loginErrorMessage_ = lastLoginErrorMessage_;
     cmd.connectState_ = connectState_;

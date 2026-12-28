@@ -108,7 +108,8 @@ enum class InitialCheckOutcome {
     kSettingsChanged,    // the proxy settings changed during the check: nothing about the old proxy
                          // is reported; the session login is tried once with the new settings
     kReportUnreachable,  // the proxy did not answer
-    kReportAsBefore      // the proxy answers (or the check could not tell): the usual no-API report
+    kProxyAnswers,       // the proxy answers now (T0 R3): a session login is tried again (onProxyAnswers)
+    kReportAsBefore      // the check could not tell: the usual no-API report
 };
 inline InitialCheckOutcome initialCheckOutcome(const InitialCheckTicket &started, const InitialCheckTicket &now,
                                                ProxyReachability reachability)
@@ -119,8 +120,11 @@ inline InitialCheckOutcome initialCheckOutcome(const InitialCheckTicket &started
     if (started.proxyRevision != now.proxyRevision) {
         return InitialCheckOutcome::kSettingsChanged;
     }
-    return isProxyUnreachableConfirmed(reachability) ? InitialCheckOutcome::kReportUnreachable
-                                                     : InitialCheckOutcome::kReportAsBefore;
+    if (isProxyUnreachableConfirmed(reachability)) {
+        return InitialCheckOutcome::kReportUnreachable;
+    }
+    return reachability == ProxyReachability::kReachable ? InitialCheckOutcome::kProxyAnswers
+                                                         : InitialCheckOutcome::kReportAsBefore;
 }
 // A periodic check's result may make the waiting retry now only when it is the current wait's.
 inline bool isPollResultCurrent(const ProxyCheckTicket &started, const ProxyCheckTicket &now, bool isWaitingForReachable)
@@ -168,6 +172,19 @@ inline bool shouldResetFailoverBeforeSend(const LoginAttempt &attempt)
     return attempt.kind == LoginKind::kSession && attempt.isRetry && !attempt.isProxyBlocked;
 }
 
+// What follows when no API request succeeded although the proxy answers.
+struct AnswerDecision
+{
+    enum class Action {
+        kReportAsBefore,         // not a session login (or not known which): unchanged
+        kRetryLater,             // the session login again after waitMs, nothing is reported yet
+        kReportNoApiConnectivity // the retries are used up: no connection to the servers. Not an SSL
+                                 // error: ignoring certificates is not offered for it
+    };
+    Action action = Action::kReportAsBefore;
+    int waitMs = 0;
+};
+
 class SessionLoginRecovery
 {
 public:
@@ -185,6 +202,10 @@ public:
         a.isProxyBlocked = isProxyBlocked;
         a.isRetry = isRetry || (isRetryOutstanding_ && kind == LoginKind::kSession);
         isRetryOutstanding_ = false;
+        isWaitingForDelay_ = false;
+        if (!a.isRetry) {
+            timedRetries_ = 0;
+        }
         inFlight_.push_back(a);
         return a;
     }
@@ -217,12 +238,38 @@ public:
     // when the proxy answers, or as soon as the proxy settings change (the new ones are tried once).
     void onProxyUnreachable(const LoginAttempt &attempt, bool isUnambiguous)
     {
-        if (!isUnambiguous || attempt.kind != LoginKind::kSession || attempt.isProxyBlocked || attempt.isRetry) {
+        // A retry of the timed ones (onProxyAnswers) that finds the proxy closed waits for it as well; the
+        // count of those goes on.
+        if (!isUnambiguous || attempt.kind != LoginKind::kSession || attempt.isProxyBlocked ||
+            (attempt.isRetry && timedRetries_ == 0)) {
             return;
         }
         isPending_ = true;
         isWaitingForReachable_ = true;
+        isWaitingForDelay_ = false;
         ++epoch_;
+    }
+    // T0 R3: the attributed attempt failed and its (valid) proxy answers: typically the proxy program
+    // has just started. A session login is made again up to three times, after 3, 10 and 30 seconds, while
+    // the login and the proxy settings stay the same. Credentials are never sent again.
+    AnswerDecision onProxyAnswers(const LoginAttempt &attempt, bool isUnambiguous)
+    {
+        AnswerDecision decision;
+        if (!isUnambiguous || attempt.kind != LoginKind::kSession || attempt.isProxyBlocked) {
+            return decision;
+        }
+        constexpr int kWaitsMs[] = {3000, 10000, 30000};
+        if (timedRetries_ >= 3) {
+            decision.action = AnswerDecision::Action::kReportNoApiConnectivity;
+            return decision;
+        }
+        decision.action = AnswerDecision::Action::kRetryLater;
+        decision.waitMs = kWaitsMs[timedRetries_++];
+        isPending_ = true;
+        isWaitingForReachable_ = false;
+        isWaitingForDelay_ = true;
+        ++epoch_;
+        return decision;
     }
     // Review of 65da80a1, F3 finding 3: the attributed attempt's failure was being checked when the
     // proxy settings changed. The same rule (a session login only, once, unambiguous, not a retry):
@@ -241,6 +288,8 @@ public:
     void onProxySettingsChanged()
     {
         isWaitingForReachable_ = false;
+        isWaitingForDelay_ = false;
+        timedRetries_ = 0;
         ++epoch_;
     }
     // Whether the engine should keep checking whether the proxy answers (no API request is made by it).
@@ -251,6 +300,8 @@ public:
     {
         isPending_ = false;
         isWaitingForReachable_ = false;
+        isWaitingForDelay_ = false;
+        timedRetries_ = 0;
         isRetryOutstanding_ = false;
         inFlight_.clear();
         ++epoch_;
@@ -259,7 +310,8 @@ public:
     // now. isSessionConfirmed: confirmed by the server in this run (SessionConfirmation), not merely
     // shown from the saved session (Phase 2.1 F3). isProxyReachable matters only for a retry waiting
     // for the proxy to answer.
-    bool takeRetry(bool isProxyUsable, bool hasAuthHash, bool isSessionConfirmed, bool isProxyReachable = false)
+    bool takeRetry(bool isProxyUsable, bool hasAuthHash, bool isSessionConfirmed, bool isProxyReachable = false,
+                   bool isDelayOver = false)
     {
         if (!isPending_ || !isProxyUsable || !hasAuthHash || isSessionConfirmed) {
             return false;  // still invalid: kept, no request is made with it
@@ -267,8 +319,12 @@ public:
         if (isWaitingForReachable_ && !isProxyReachable) {
             return false;  // the proxy still does not answer: kept
         }
+        if (isWaitingForDelay_ && !isDelayOver) {
+            return false;  // the wait of a timed retry is not over: kept
+        }
         isPending_ = false;
         isWaitingForReachable_ = false;
+        isWaitingForDelay_ = false;
         isRetryOutstanding_ = true;
         ++epoch_;
         return true;
@@ -302,6 +358,8 @@ private:
     uint64_t epoch_ = 0;
     bool isPending_ = false;
     bool isWaitingForReachable_ = false;
+    bool isWaitingForDelay_ = false;
+    int timedRetries_ = 0;  // since the last login that was not a retry, or change of the proxy
     uint64_t lastId_ = 0;
     std::vector<LoginAttempt> inFlight_;
 };

@@ -4067,7 +4067,7 @@ void Engine::scheduleSessionRetry()
     sessionRetryScheduler_.schedule(this, [this]() { retryBlockedSessionLogin(); });
 }
 
-bool Engine::retryBlockedSessionLogin(bool isProxyReachable)
+bool Engine::retryBlockedSessionLogin(bool isProxyReachable, bool isDelayOver)
 {
     // Review of d12099f7, finding 1: first, before any dependency is read. From cleanup on, WSNet may
     // be destroyed while events are still pumped (the blocking disconnect); the argument evaluation
@@ -4084,10 +4084,10 @@ bool Engine::retryBlockedSessionLogin(bool isProxyReachable)
     const types::ProxySettings proxy = requestProxySettings();
     if (!sessionLoginRecovery_.takeRetry(!proxy.isProxyEnabled() || proxy.isValid(),
                                          !WSNet::instance()->apiResourcersManager()->authHash().empty(),
-                                         sessionConfirmation_.isConfirmed(), isProxyReachable)) {
+                                         sessionConfirmation_.isConfirmed(), isProxyReachable, isDelayOver)) {
         return false;
     }
-    qCInfo(LOG_BASIC) << "The proxy is usable again; logging in with the saved session (once)";
+    qCInfo(LOG_BASIC) << (isDelayOver ? "Logging in with the saved session again" : "The proxy is usable again; logging in with the saved session (once)");
     // Once: if this one fails as well, it is not made again. It stays the retry until it is sent, also
     // when it waits for the network (review of a6ffaec0, F3 finding 4).
     if (isLoggedIn_) {
@@ -4183,6 +4183,31 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
                                 "The proxy settings changed while Windscribe was checking the proxy. Try again.");
             }
             return;
+        case login_proxy::InitialCheckOutcome::kProxyAnswers: {
+            // T0 R3: the proxy program has just started, or its own connection is not up yet.
+            const login_proxy::AnswerDecision decision =
+                sessionLoginRecovery_.onProxyAnswers(attempt, isResultTaken && isUnambiguous);
+            if (decision.action == login_proxy::AnswerDecision::Action::kRetryLater) {
+                qCInfo(LOG_BASIC) << "The proxy answers, the servers were not reached; the saved session's login is tried again in"
+                                  << decision.waitMs / 1000 << "s";
+                const uint64_t epoch = sessionLoginRecovery_.epoch();
+                QTimer::singleShot(decision.waitMs, this, [this, epoch]() {
+                    // Not after a logout, another login or a change of the proxy meanwhile.
+                    if (!isCleanup_ && epoch == sessionLoginRecovery_.epoch()) {
+                        retryBlockedSessionLogin(true, true);
+                    }
+                });
+                return;
+            }
+            if (decision.action == login_proxy::AnswerDecision::Action::kReportNoApiConnectivity) {
+                qCWarning(LOG_BASIC) << "The servers could not be reached through the proxy";
+                emit loginError(LoginResult::kNoApiConnectivity, QString());
+                tryLoginNextConnectOrDisconnect_ = true;
+                return;
+            }
+            reportAsBefore();
+            return;
+        }
         case login_proxy::InitialCheckOutcome::kReportAsBefore:
             reportAsBefore();
             return;

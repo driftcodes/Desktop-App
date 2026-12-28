@@ -17,6 +17,7 @@
 #include "engine/proxy/proxyretry.h"
 #include "engine/proxy/socks5handshake.h"
 #include "../../../../frontend/frontend-common/backend/autoconnect.h"
+#include "../../../../frontend/frontend-common/backend/savedsession.h"
 
 namespace
 {
@@ -532,17 +533,15 @@ void testAppStartConnect()
     using auto_connect::Action;
     using auto_connect::actionFor;
     constexpr auto kSecured = NETWORK_TRUST_SECURED;
-    constexpr auto kIn = LOGIN_STATE_LOGGED_IN;
+    constexpr bool kIn = true;  // connecting is allowed
     VERIFY(actionFor(true, kSecured, kIn, true, true) == Action::kConnect);
     VERIFY(actionFor(false, kSecured, kIn, true, true) == Action::kNone);
     VERIFY(actionFor(true, kSecured, kIn, false, true) == Action::kNone);
     VERIFY(actionFor(true, kSecured, kIn, true, false) == Action::kNone);
     VERIFY(actionFor(true, NETWORK_TRUST_UNSECURED, kIn, true, true) == Action::kNone);
     VERIFY(actionFor(true, NETWORK_TRUST_UNSECURED, kIn, false, false) == Action::kDisconnect);
-    for (LOGIN_STATE login : {LOGIN_STATE_LOGGED_OUT, LOGIN_STATE_LOGIN_ERROR, LOGIN_STATE_LOGGING_IN}) {
-        VERIFY(actionFor(true, kSecured, login, true, true) == Action::kNone);
-        VERIFY(actionFor(true, NETWORK_TRUST_UNSECURED, login, true, false) == Action::kNone);
-    }
+    VERIFY(actionFor(true, kSecured, false, true, true) == Action::kNone);
+    VERIFY(actionFor(true, NETWORK_TRUST_UNSECURED, false, true, false) == Action::kNone);
     {
         // T0 R4: the saved account counts as logged in, the network's detection connects, then the
         // login's error arrives, and a later network change connects again: only the first is the start.
@@ -555,6 +554,57 @@ void testAppStartConnect()
         auto_connect::AppStart start;
         start.onOver();
         VERIFY(!start.takeForAutomaticConnect());
+    }
+}
+
+void testSavedSession()
+{
+    using auto_connect::Action;
+    const auto connects = [](const saved_session::Tracker &t, LOGIN_STATE state) {
+        return auto_connect::actionFor(true, NETWORK_TRUST_SECURED, t.isConnectAllowed(state), true, true) == Action::kConnect;
+    };
+    constexpr auto kIn = LOGIN_STATE_LOGGED_IN;
+    constexpr auto kError = LOGIN_STATE_LOGIN_ERROR;
+    {
+        // T0 B3, both orders: the saved account is shown, the network changes before or after the error.
+        saved_session::Tracker t;
+        VERIFY(!t.isConnectAllowed(LOGIN_STATE_LOGGING_IN));
+        t.onLoginFinished();
+        VERIFY(connects(t, kIn));
+        t.onLoginError(true);
+        VERIFY(connects(t, kError));
+        t.onLoginError(true);  // and again
+        VERIFY(connects(t, kError));
+        VERIFY(!connects(t, LOGIN_STATE_LOGGING_IN) && !connects(t, LOGIN_STATE_LOGGED_OUT));
+    }
+    {
+        saved_session::Tracker t;  // no saved account: the login failed for lack of connectivity
+        t.onLoginError(true);
+        VERIFY(!connects(t, kError));
+    }
+    {
+        saved_session::Tracker t;  // rejected, expired, disabled, or any other reason
+        t.onLoginFinished();
+        t.onLoginError(false);
+        VERIFY(!connects(t, kError));
+        t.onLoginError(true);      // a later connectivity error does not bring it back
+        VERIFY(!connects(t, kError));
+        t.onLoginFinished();
+        VERIFY(connects(t, kIn));
+    }
+    {
+        saved_session::Tracker t;  // logged out, or the session was deleted
+        t.onLoginFinished();
+        t.onAccountGone();
+        t.onLoginError(true);
+        VERIFY(!connects(t, kError));
+    }
+    {
+        saved_session::Tracker t;  // another account's password login that only lacked connectivity
+        t.onLoginFinished();
+        t.onCredentialsLogin();
+        t.onLoginError(true);
+        VERIFY(!connects(t, kError));
     }
 }
 
@@ -584,6 +634,7 @@ int main()
     testProxyRetrySequence();
     testProxyRetryEnds();
     testAppStartConnect();
+    testSavedSession();
 
     if (g_failures == 0) {
         printf("All proxy protocol tests passed.\n");

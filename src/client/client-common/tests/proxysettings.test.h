@@ -60,4 +60,8 @@ private slots:
     void testPinnedRequestKeepsTheRetryForTheEffectiveProxy();
     void testPinnedRequestRetryRespectsLoginState();
     void testQueuedSessionRetryNeverRunsAfterShutdown();
+    void testSessionLoginRetriedWhileProxyAnswers();
+    void testTimedLoginRetriesEnd();
+    void testTimedLoginRetryFindsProxyClosed();
+    void testCredentialsNeverRetriedWhileProxyAnswers();
 };

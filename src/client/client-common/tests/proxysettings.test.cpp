@@ -1077,6 +1077,126 @@ void TestProxySettings::testProxyCheckAddress()
     QCOMPARE(proxyCheckAddress(true, false, "127.0.0.1", true), std::string());
 }
 
+namespace {
+using AnswerAction = login_proxy::AnswerDecision::Action;
+// One session login that fails although the proxy answers.
+login_proxy::AnswerDecision failSessionLogin(login_proxy::SessionLoginRecovery &recovery, bool *isRetry = nullptr)
+{
+    recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    recovery.onResult(attempt, isUnambiguous);
+    if (isRetry) {
+        *isRetry = attempt.isRetry;
+    }
+    return recovery.onProxyAnswers(attempt, isUnambiguous);
+}
+} // namespace
+
+void TestProxySettings::testSessionLoginRetriedWhileProxyAnswers()
+{
+    // T0 R3: Throne's port was closed for the login and open for the check. Three more tries, then a
+    // connectivity error, never the SSL question.
+    login_proxy::SessionLoginRecovery recovery;
+    int expectedRetry = 0;
+    for (int wait : {3000, 10000, 30000}) {
+        bool isRetry = false;
+        const login_proxy::AnswerDecision decision = failSessionLogin(recovery, &isRetry);
+        QCOMPARE(isRetry, expectedRetry++ > 0);  // the retries reset the API failover first
+        QVERIFY(decision.action == AnswerAction::kRetryLater);
+        QCOMPARE(decision.waitMs, wait);
+        QVERIFY(!recovery.isWaitingForReachable());  // no polling
+        // not before the wait is over, and not without a saved session or with a confirmed one
+        QVERIFY(!recovery.takeRetry(true, true, false));
+        QVERIFY(!recovery.takeRetry(true, true, false, true));
+        QVERIFY(!recovery.takeRetry(true, false, false, true, true));
+        QVERIFY(!recovery.takeRetry(true, true, true, true, true));
+        QVERIFY(recovery.takeRetry(true, true, false, true, true));
+        QVERIFY(!recovery.takeRetry(true, true, false, true, true));
+    }
+    QVERIFY(failSessionLogin(recovery).action == AnswerAction::kReportNoApiConnectivity);
+    QVERIFY(!recovery.isPending());
+    QVERIFY(!recovery.takeRetry(true, true, false, true, true));
+    // A new login (after a connection, or the user's) has its own three.
+    QCOMPARE(failSessionLogin(recovery).waitMs, 3000);
+}
+
+void TestProxySettings::testTimedLoginRetriesEnd()
+{
+    // Logout, another login and a change of the proxy end the wait: the timer finds another epoch.
+    for (int by = 0; by < 3; ++by) {
+        login_proxy::SessionLoginRecovery recovery;
+        failSessionLogin(recovery);
+        QVERIFY(recovery.takeRetry(true, true, false, true, true));
+        QCOMPARE(failSessionLogin(recovery).waitMs, 10000);
+        const uint64_t epoch = recovery.epoch();
+        if (by == 0) {
+            recovery.onLogout();
+            QVERIFY(!recovery.takeRetry(true, true, false, true, true));
+        } else if (by == 1) {
+            recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
+            QVERIFY(!recovery.takeRetry(true, true, false, true, true));
+        } else {
+            recovery.onProxySettingsChanged();
+            QVERIFY(recovery.takeRetry(true, true, false));  // the new settings are tried at once
+        }
+        QVERIFY(epoch != recovery.epoch());
+        if (by != 1) {
+            QCOMPARE(failSessionLogin(recovery).waitMs, 3000);
+        }
+    }
+}
+
+void TestProxySettings::testTimedLoginRetryFindsProxyClosed()
+{
+    // The proxy is closed again at a timed retry: the poll takes over, the count goes on.
+    login_proxy::SessionLoginRecovery recovery;
+    QCOMPARE(failSessionLogin(recovery).waitMs, 3000);
+    for (int wait : {10000, 30000}) {
+        QVERIFY(recovery.takeRetry(true, true, false, true, true));
+        recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
+        login_proxy::LoginAttempt attempt;
+        bool isUnambiguous = false;
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+        QVERIFY(attempt.isRetry);
+        recovery.onProxyUnreachable(attempt, isUnambiguous);
+        QVERIFY(recovery.isWaitingForReachable());
+        QVERIFY(!recovery.takeRetry(true, true, false, false, true));  // closed still
+        QVERIFY(recovery.takeRetry(true, true, false, true));          // the poll found it open
+        QCOMPARE(failSessionLogin(recovery).waitMs, wait);
+    }
+    QVERIFY(recovery.takeRetry(true, true, false, true, true));
+    QVERIFY(failSessionLogin(recovery).action == AnswerAction::kReportNoApiConnectivity);
+}
+
+void TestProxySettings::testCredentialsNeverRetriedWhileProxyAnswers()
+{
+    login_proxy::LoginAttempt attempt;
+    bool isUnambiguous = false;
+    {
+        login_proxy::SessionLoginRecovery recovery;  // a password, a 2FA code or a signup
+        recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportAsBefore);
+        QVERIFY(!recovery.isPending());
+    }
+    {
+        login_proxy::SessionLoginRecovery recovery;  // two in flight: not known whose result it is
+        recovery.onLoginStarted(login_proxy::LoginKind::kSession, false);
+        recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportAsBefore);
+        QVERIFY(!recovery.isPending());
+    }
+    {
+        login_proxy::SessionLoginRecovery recovery;  // started with an invalid proxy
+        recovery.onLoginStarted(login_proxy::LoginKind::kSession, true);
+        QVERIFY(recovery.onResult(attempt, isUnambiguous));
+        QVERIFY(recovery.onProxyAnswers(attempt, isUnambiguous).action == AnswerAction::kReportAsBefore);
+        QVERIFY(!recovery.isPending());
+    }
+}
+
 QTEST_MAIN(TestProxySettings)
 
 namespace {
@@ -1311,6 +1431,8 @@ void TestProxySettings::testInitialCheckBoundToLoginAndProxyRevision()
     QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kUnreachable) ==
             InitialCheckOutcome::kReportUnreachable);
     QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kReachable) ==
+            InitialCheckOutcome::kProxyAnswers);  // T0 R3: no longer reported as an SSL error at once
+    QVERIFY(login_proxy::initialCheckOutcome(started, started, ProxyReachability::kNotChecked) ==
             InitialCheckOutcome::kReportAsBefore);
 }
 

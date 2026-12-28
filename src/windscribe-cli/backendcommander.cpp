@@ -162,7 +162,7 @@ void BackendCommander::sendCommand(IPC::CliCommands::State *state)
         }
 #endif
 
-        if (state->loginState_ != LOGIN_STATE_LOGGED_IN) {
+        if (!state->isConnectAllowed_) {
             emit finished(1, notLoggedInString());
             return;
         }

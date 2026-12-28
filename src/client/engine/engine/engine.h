@@ -392,7 +392,7 @@ private:
     void updateProxySettings();
     // isProxyReachable: the proxy check just found it answering (a retry waiting for that).
     // true: the one session retry was made now (sent, or deferred until online).
-    bool retryBlockedSessionLogin(bool isProxyReachable = false);
+    bool retryBlockedSessionLogin(bool isProxyReachable = false, bool isDelayOver = false);
     void scheduleSessionRetry();
     SessionRetryScheduler sessionRetryScheduler_;
     // firewallController_->firewallOff() and the state it came to (Windows: "off" only once removed).

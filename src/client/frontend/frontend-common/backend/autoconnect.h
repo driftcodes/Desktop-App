@@ -8,9 +8,11 @@ namespace auto_connect {
 
 enum class Action { kNone, kDisconnect, kConnect };
 
-inline Action actionFor(bool isInterfaceActive, NETWORK_TRUST_TYPE trust, LOGIN_STATE login, bool isAutoConnect, bool isDisconnected)
+// isConnectAllowed: saved_session::Tracker. So a network change connects whether it comes before or
+// after the error of a login that only lacked connectivity (T0 B3).
+inline Action actionFor(bool isInterfaceActive, NETWORK_TRUST_TYPE trust, bool isConnectAllowed, bool isAutoConnect, bool isDisconnected)
 {
-    if (!isInterfaceActive || login != LOGIN_STATE_LOGGED_IN) {
+    if (!isInterfaceActive || !isConnectAllowed) {
         return Action::kNone;
     }
     if (trust == NETWORK_TRUST_UNSECURED) {

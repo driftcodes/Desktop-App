@@ -372,7 +372,7 @@ public:
             >> connectState_ >> isCaptchaRequired_ >> asciiArt_ >> connectId_ >> protocol_ >> port_ >> tunnelTestState_ >> location_
            >> isFirewallOn_ >> isFirewallAlwaysOn_
            >> updateState_ >> updateError_ >> updateProgress_ >> updatePath_ >> updateAvailable_
-           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_ >> helperProtectionState_ >> isFirewallOffPending_ >> captchaChallengeId_ >> isFirewallOnPending_;
+           >> trafficUsed_ >> trafficMax_ >> myIp_ >> connectRequestCount_ >> helperProtectionState_ >> isFirewallOffPending_ >> captchaChallengeId_ >> isFirewallOnPending_ >> isConnectAllowed_;
     }
 
     std::vector<char> getData() const override
@@ -383,7 +383,7 @@ public:
            << connectState_ << isCaptchaRequired_ << asciiArt_ << connectId_ << protocol_ << port_ << tunnelTestState_ << location_
            << isFirewallOn_ << isFirewallAlwaysOn_
            << updateState_ << updateError_ << updateProgress_ << updatePath_ << updateAvailable_
-           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_ << helperProtectionState_ << isFirewallOffPending_ << captchaChallengeId_ << isFirewallOnPending_;
+           << trafficUsed_ << trafficMax_ << myIp_ << connectRequestCount_ << helperProtectionState_ << isFirewallOffPending_ << captchaChallengeId_ << isFirewallOnPending_ << isConnectAllowed_;
         return std::vector<char>(arr.begin(), arr.end());
     }
 
@@ -397,6 +397,8 @@ public:
     QString language_;
     bool connectivity_;
     LOGIN_STATE loginState_ = LOGIN_STATE_LOGGED_OUT;
+    // The account can connect: logged in, or a saved account whose login only lacked connectivity.
+    bool isConnectAllowed_ = false;
     wsnet::LoginResult loginError_;
     QString loginErrorMessage_;
     types::ConnectState connectState_;

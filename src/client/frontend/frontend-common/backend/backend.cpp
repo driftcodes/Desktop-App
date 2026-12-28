@@ -168,6 +168,7 @@ void Backend::login(const QString &username, const QString &password, const QStr
 {
     WS_ASSERT(loginState_ != LOGIN_STATE_LOGGING_IN);
     loginState_ = LOGIN_STATE_LOGGING_IN;
+    savedSession_.onCredentialsLogin();
     bLastLoginWithAuthHash_ = false;
     lastUsername_ = username;
     lastPassword_ = password;
@@ -185,6 +186,7 @@ void Backend::signup(const QString &username, const QString &password, const QSt
 {
     WS_ASSERT(loginState_ != LOGIN_STATE_LOGGING_IN);
     loginState_ = LOGIN_STATE_LOGGING_IN;
+    savedSession_.onCredentialsLogin();
     engine_->signup(username, password, referringUsername, email, voucherCode);
 }
 
@@ -549,6 +551,7 @@ void Backend::onEngineFirewallStateChanged(bool isEnabled)
 void Backend::onEngineLoginFinished(const api_responses::PortMap &portMap)
 {
     loginState_ = LOGIN_STATE_LOGGED_IN;
+    savedSession_.onLoginFinished();
     lastLoginError_ = wsnet::LoginResult::kSuccess;
     preferencesHelper_.setPortMap(portMap);
 
@@ -564,12 +567,15 @@ void Backend::onEngineLoginFinished(const api_responses::PortMap &portMap)
 void Backend::onEngineLoginError(wsnet::LoginResult retCode, const QString &errorMessage)
 {
     loginState_ = LOGIN_STATE_LOGIN_ERROR;
+    // kSslError is not one of them: it stands for "no API" and for a refused certificate alike.
+    savedSession_.onLoginError(retCode == wsnet::LoginResult::kNoConnectivity || retCode == wsnet::LoginResult::kNoApiConnectivity);
     lastLoginError_ = retCode;
     emit loginError(retCode, errorMessage);
 }
 
 void Backend::onEngineSessionDeleted()
 {
+    savedSession_.onAccountGone();
     emit sessionDeleted();
 }
 
@@ -735,6 +741,7 @@ void Backend::onEngineWifiSharingStateChanged(bool bEnabled, const QString &ssid
 void Backend::onEngineLogoutFinished()
 {
     loginState_ = LOGIN_STATE_LOGGED_OUT;
+    savedSession_.onAccountGone();
     lastLoginError_ = wsnet::LoginResult::kSuccess;
     emit logoutFinished();
 }
@@ -914,7 +921,7 @@ void Backend::handleNetworkChange(types::NetworkInterface networkInterface, bool
 void Backend::triggerAutoConnect(const types::NetworkInterface &interface)
 {
     // disconnect VPN on an unsecured network -- connect VPN on a secured network if auto-connect is on
-    switch (auto_connect::actionFor(interface.active, interface.trustType, loginState_, preferences_.isAutoConnect(),
+    switch (auto_connect::actionFor(interface.active, interface.trustType, isConnectAllowed(), preferences_.isAutoConnect(),
                                     connectStateHelper_.isDisconnected())) {
     case auto_connect::Action::kNone:
         break;

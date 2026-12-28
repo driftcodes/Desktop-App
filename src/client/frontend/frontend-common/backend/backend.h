@@ -13,6 +13,7 @@
 #include "preferences/accountinfo.h"
 #include "preferences/preferences.h"
 #include "preferences/preferenceshelper.h"
+#include "savedsession.h"
 #include "types/locationid.h"
 #include "types/protocolstatus.h"
 #include "types/proxysharinginfo.h"
@@ -48,6 +49,8 @@ public:
     void loginWithLastLoginSettings();
     void setLoginError(wsnet::LoginResult err, const QString &msg);
     bool isLastLoginWithAuthHash() const;
+    // Logged in, or a saved account whose login failed only for lack of connectivity (savedsession.h).
+    bool isConnectAllowed() const { return savedSession_.isConnectAllowed(loginState_); }
     void logout(bool keepFirewallOn);
     void sendConnect(const LocationID &lid, const types::ConnectionSettings &connectionSettings = types::ConnectionSettings(types::Protocol(), 0, true));
     // The app retrying a connection it was already making, which a command waiting on that connection follows rather than
@@ -362,4 +365,5 @@ private:
     void startConnect(const LocationID &lid, const types::ConnectionSettings &connectionSettings, bool isAppStart = false);
     void autoConnectTo(const LocationID &lid);
     auto_connect::AppStart appStartConnect_;
+    saved_session::Tracker savedSession_;
 };
