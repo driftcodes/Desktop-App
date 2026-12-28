@@ -27,9 +27,12 @@ bool FirewallFilter::areSplitTunnelPermitsInSync()
 
 bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstring> &ips, const std::vector<std::wstring> &windscribeOnlyIps,
                         bool bAllowLocalTraffic, bool bIsCustomConfig, const lan_rules::Endpoints &endpoints,
-                        bool bHoldLanPermit, bool requireComplete)
+                        bool bHoldLanPermit, bool requireComplete, bool *isCommitted)
 {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (isCommitted) {
+        *isCommitted = false;
+    }
 
     HANDLE hEngine = fwpmWrapper_.getHandleAndLock();
 
@@ -81,8 +84,11 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
                                                          areOtherRulesComplete, requireComplete);
     bool isComplete = false;
     if (plan.commit) {
-        const bool isCommitted = fwpmWrapper_.endTransaction();
-        if (!isCommitted) {
+        const bool isDone = fwpmWrapper_.endTransaction();
+        if (isCommitted) {
+            *isCommitted = isDone;
+        }
+        if (!isDone) {
             spdlog::error("FirewallFilter::on(), commit failed; the rules in place stay");
             ids.rollback();
             isRuleSetKnown_ = wasRuleSetKnown;
@@ -92,7 +98,7 @@ bool FirewallFilter::on(const wchar_t *connectingIp, const std::vector<std::wstr
             // permit is missing).
             splitTunnel_.onFirewallRebuilt(isSplitTunnelComplete);
         }
-        isComplete = isCommitted && plan.isComplete;
+        isComplete = isDone && plan.isComplete;
     } else {
         spdlog::error("FirewallFilter::on(), a default block (v4 {}, v6 {}) or a required permit (complete {}) could not be added; "
                       "aborted, the rules in place stay",

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <functional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1037,12 +1038,68 @@ struct FakeHelperFirewallState {
         }
     }
     void clientOff() { run(work.requestTurnOff()); }
-    void clientOn()
+    // The client's firewallOn (firewallOnImpl): the real order (runFirewallOn) over a transaction that can
+    // fail at each of its points. Aborted, it leaves everything as it was.
+    enum class Fault { kNone, kBegin, kV4Block, kV6Block, kPermit, kCommit, kException };
+    Fault fault = Fault::kNone;
+    bool isBaselineFailing = false;
+    bool areClientRulesIn = false;     // its permits: what its session and remote access need
+    bool isStartupLanHoldPending = false;
+    bool isLanPermitHeld = false;
+    bool enableBaseline()
     {
-        work.onFirewallOn();
+        isBaselineIn = isBaselineIn || !isBaselineFailing;
+        return !isBaselineFailing;
+    }
+    scoped_permits::FirewallOnApplied apply(bool holdLanPermit, bool requireComplete)
+    {
+        isLanPermitHeld = holdLanPermit;
+        if (fault == Fault::kException) {
+            throw std::runtime_error("no memory");
+        }
+        const auto plan = scoped_permits::planFirewallApply(fault != Fault::kBegin, fault != Fault::kV4Block, fault != Fault::kV6Block,
+                                                            fault != Fault::kPermit, requireComplete);
+        if (!plan.commit || fault == Fault::kCommit) {
+            return {false, false};
+        }
         isFirewallOn = true;
         areBlocksIn = true;
-        isBaselineIn = true;
+        areClientRulesIn = true;
+        return {true, plan.isComplete};
+    }
+    void endStartupLanHold() { isStartupLanHoldPending = false; }
+    scoped_permits::FirewallOnObserved observe()
+    {
+        const auto setting = readSetting();
+        const auto status = readStatus();
+        return {setting, status, enforcement()};
+    }
+    bool clientOn(Fault f = Fault::kNone, bool requireComplete = false)
+    {
+        fault = f;
+        return scoped_permits::runFirewallOn(work, *this, requireComplete).applied.isComplete;
+    }
+    // restoreClientState with a firewallOn as its firewall step.
+    bool clientRestore(Fault f = Fault::kNone, bool isStepBeforeDone = true)
+    {
+        using scoped_permits::RestoreStep;
+        const bool wasKeeping = work.isKeepingForClient();
+        scoped_permits::RestoreProgress progress(true);
+        progress.onStep(RestoreStep::kSplitTunnel, isStepBeforeDone);
+        bool isDone = false;
+        if (progress.shouldRunFirewall(false)) {
+            try {
+                isDone = clientOn(f, true);
+            } catch (const std::exception &) {
+            }
+        }
+        progress.onStep(RestoreStep::kFirewall, isDone);
+        if (progress.outcome().endsKeep) {
+            work.onRestored();
+        } else if (wasKeeping) {
+            work.keepForClient();
+        }
+        return progress.outcome().isComplete;
     }
 };
 
@@ -1196,6 +1253,311 @@ void testRunningClientRestoresItsRulesFirst()
         ended.presence = ClientPresence::kAbsent;
         ended.retry();
         VERIFY(ended.restores == 1 && ended.isProtected());
+    }
+}
+
+// Review of 8643cf94, P1: the client's firewallOn (alone, or in restoreClientState) fails and changes nothing,
+// and its client never asks again. The service's own restore must go on, at the time it would have.
+void testFailedClientRequestKeepsTheRestore()
+{
+    using scoped_permits::ClientPresence;
+    using scoped_permits::PendingFirewallWork;
+    using Helper = FakeHelperFirewallState;
+    using Fault = Helper::Fault;
+    constexpr uint64_t kTurn = PendingFirewallWork::kClientTurnMs;
+
+    const auto started = [](bool isPartial) {
+        Helper helper;
+        helper.presence = ClientPresence::kPresent;
+        helper.isFirewallOn = isPartial;
+        helper.areBlocksIn = false;
+        helper.failNextRestores = isPartial ? 1 : 0;  // the first repair fails; without a firewall the client has its turn
+        helper.start(true);
+        VERIFY(helper.work.isPending() && !helper.isProtected() && helper.restores == (isPartial ? 1 : 0));
+        helper.restores = 0;
+        return helper;
+    };
+    for (const bool isPartial : {false, true}) {
+        for (const bool isRestoreCommand : {false, true}) {
+            for (const Fault fault : {Fault::kBegin, Fault::kV4Block, Fault::kV6Block, Fault::kPermit, Fault::kCommit, Fault::kException}) {
+                if (fault == Fault::kPermit && !isRestoreCommand) {
+                    continue;  // an ordinary request is committed without a permit (below)
+                }
+                const auto request = [&](Helper &helper) {
+                    try {
+                        VERIFY(!(isRestoreCommand ? helper.clientRestore(fault) : helper.clientOn(fault)));
+                    } catch (const std::exception &) {
+                        VERIFY(fault == Fault::kException);
+                    }
+                    VERIFY(helper.work.isPending() && helper.work.isRestorePending());
+                    VERIFY(helper.isFirewallOn == isPartial && !helper.areBlocksIn && !helper.areClientRulesIn);
+                };
+                // The client crashes: put back at the next check, not after its turn.
+                Helper gone = started(isPartial);
+                gone.nowMs += 1000;
+                request(gone);
+                gone.presence = ClientPresence::kAbsent;
+                gone.retry();
+                VERIFY(gone.isProtected() && gone.restores == 1 && !gone.work.isPending() && gone.offAttempts == 0);
+
+                // It hangs (runs, and sends nothing more), or whether it runs cannot be read.
+                for (const ClientPresence presence : {ClientPresence::kPresent, ClientPresence::kUnknown}) {
+                    Helper hung = started(isPartial);
+                    const uint64_t start = hung.nowMs;
+                    hung.nowMs = start + 1000;
+                    request(hung);
+                    hung.presence = presence;
+                    if (!isPartial) {
+                        hung.nowMs = start + kTurn - 1;
+                        hung.retry();
+                        VERIFY(hung.restores == 0 && hung.work.isPending());
+                        hung.nowMs = start + kTurn;  // counted from the start, not from its request
+                    }
+                    hung.retry();
+                    VERIFY(hung.isProtected() && hung.restores == 1 && !hung.work.isPending());
+                }
+
+                // It asks again and again: no longer than its turn.
+                Helper insisting = started(isPartial);
+                const uint64_t start = insisting.nowMs;
+                while (insisting.nowMs < start + kTurn - 1000) {
+                    insisting.nowMs += 1000;
+                    request(insisting);
+                }
+                insisting.nowMs = start + kTurn;
+                insisting.retry();
+                VERIFY(insisting.isProtected() && insisting.restores == 1 && !insisting.work.isPending());
+
+                // The service's own restore fails too: again until it is verified.
+                Helper unlucky = started(isPartial);
+                request(unlucky);
+                unlucky.presence = ClientPresence::kAbsent;
+                unlucky.failNextRestores = 2;
+                for (int i = 0; i < 2; ++i) {
+                    unlucky.retry();
+                    VERIFY(!unlucky.isProtected() && unlucky.work.isPending());
+                }
+                unlucky.retry();
+                VERIFY(unlucky.isProtected() && !unlucky.work.isPending());
+
+                // The client succeeds after all: its rules stay, and the service adds nothing to them.
+                Helper late = started(isPartial);
+                request(late);
+                VERIFY(isRestoreCommand ? late.clientRestore() : late.clientOn());
+                VERIFY(late.isProtected() && late.areClientRulesIn && !late.work.isPending());
+                late.nowMs += 2 * kTurn;
+                late.retry();
+                VERIFY(late.restores == 0 && late.areClientRulesIn && !late.isAdopted);
+
+                // Turned off on purpose: nothing is put back.
+                Helper off = started(isPartial);
+                request(off);
+                off.isOnBootSaved = false;
+                off.clientOff();
+                off.nowMs += 2 * kTurn;
+                off.presence = ClientPresence::kAbsent;
+                off.retry();
+                VERIFY(!off.isFirewallOn && !off.isBaselineIn && !off.work.isPending() && off.restores == 0);
+            }
+        }
+        // A step before the firewall fails: the firewall step does not run, and nothing of the restore ends.
+        Helper skipped = started(isPartial);
+        VERIFY(!skipped.clientRestore(Fault::kNone, false) && !skipped.areClientRulesIn);
+        skipped.presence = ClientPresence::kAbsent;
+        skipped.retry();
+        VERIFY(skipped.isProtected() && skipped.restores == 1);
+        // An ordinary request committed without one permit: incomplete, but protected.
+        Helper incomplete = started(isPartial);
+        VERIFY(!incomplete.clientOn(Fault::kPermit));
+        VERIFY(incomplete.isProtected() && incomplete.areClientRulesIn && !incomplete.work.isPending());
+    }
+}
+
+// What was read back decides, not the answer of the request; and only where Always On asks for it.
+void testClientRequestIsCheckedByWhatIsInForce()
+{
+    using scoped_permits::ClientPresence;
+    using scoped_permits::FirewallStatus;
+    using scoped_permits::PendingFirewallWork;
+    using scoped_permits::RuleSetCheck;
+    using Helper = FakeHelperFirewallState;
+    using Fault = Helper::Fault;
+    const auto running = [](bool isFirewallOn) {
+        // Always On in place and nothing pending; then (isFirewallOn false) something removed the firewall.
+        Helper helper;
+        helper.presence = ClientPresence::kPresent;
+        helper.start(true);
+        VERIFY(!helper.work.isPending());
+        helper.isAdopted = false;
+        helper.isFirewallOn = isFirewallOn;
+        helper.areBlocksIn = isFirewallOn;
+        return helper;
+    };
+    {
+        // Committed, but the blocks cannot be read back: checked until they are; the client's rules stay.
+        Helper helper = running(true);
+        helper.blockReads = {RuleSetCheck::kUnreadable, RuleSetCheck::kUnreadable};
+        VERIFY(helper.clientOn() && helper.work.isRestorePending());
+        helper.retry();
+        VERIFY(helper.work.isPending() && helper.restores == 0);
+        helper.retry();
+        VERIFY(!helper.work.isPending() && helper.restores == 0 && helper.areClientRulesIn);
+        VERIFY(!helper.isAdopted);  // the running session's DNS baseline is not taken over
+    }
+    {
+        // Neither can the firewall's state.
+        Helper helper = running(true);
+        helper.statusReads = {FirewallStatus::kUnknown, FirewallStatus::kUnknown};
+        VERIFY(helper.clientOn() && helper.work.isRestorePending());
+        helper.retry();
+        VERIFY(helper.work.isPending() && helper.restores == 0);
+        helper.retry();
+        VERIFY(!helper.work.isPending() && helper.restores == 0 && !helper.isAdopted);
+    }
+    {
+        // Committed, and one block is gone when read: added beside the client's rules.
+        Helper helper = running(true);
+        helper.blockReads = {RuleSetCheck::kMissing, RuleSetCheck::kMissing};
+        helper.clientOn();
+        helper.retry();
+        VERIFY(helper.restores == 1 && helper.areClientRulesIn && helper.isProtected() && !helper.work.isPending());
+    }
+    {
+        // No restore was pending: a failed request with Always On on starts one, with a turn of its own.
+        Helper helper = running(false);
+        helper.nowMs = 500000;
+        VERIFY(!helper.clientOn(Fault::kCommit) && helper.work.isRestorePending());
+        helper.nowMs += PendingFirewallWork::kClientTurnMs - 1;
+        helper.retry();
+        VERIFY(helper.restores == 0);
+        helper.nowMs += 1;
+        helper.retry();
+        VERIFY(helper.isProtected() && helper.restores == 1);
+    }
+    {
+        // The next outage has a turn of its own, not what was left of the last one.
+        Helper helper = running(false);
+        helper.clientOn(Fault::kCommit);
+        VERIFY(helper.clientOn() && !helper.work.isPending());
+        helper.isFirewallOn = helper.areBlocksIn = false;
+        helper.nowMs += 10 * PendingFirewallWork::kClientTurnMs;
+        helper.clientOn(Fault::kCommit);
+        helper.retry();
+        VERIFY(helper.restores == 0 && helper.work.isPending());
+    }
+    {
+        // Always On is off: the app alone decides about its firewall, and nothing is put up without it.
+        Helper helper;
+        helper.isFirewallOn = helper.areBlocksIn = false;
+        helper.isOnBootSaved = false;
+        helper.presence = ClientPresence::kPresent;
+        VERIFY(!helper.clientOn(Fault::kCommit) && !helper.work.isPending());
+        helper.presence = ClientPresence::kAbsent;
+        helper.nowMs += 60000;
+        helper.retry();
+        VERIFY(helper.restores == 0 && !helper.isFirewallOn);
+    }
+    {
+        // An old turn-off is obsolete with the request, also with one that fails; the restore is not.
+        Helper helper = running(true);
+        helper.failNextOffs = 1;
+        helper.clientOff();
+        VERIFY(helper.work.isPending() && helper.isFirewallOn);
+        helper.areBlocksIn = false;
+        VERIFY(!helper.clientOn(Fault::kBegin));
+        helper.retry();
+        VERIFY(helper.offAttempts == 1 && helper.restores == 1 && helper.isProtected());
+    }
+    for (const bool isEnabled : {true, false}) {
+        // The start could not read the setting; the request fails meanwhile. Its answer still counts later.
+        Helper helper;
+        helper.isFirewallOn = helper.areBlocksIn = false;
+        helper.isOnBootSaved = isEnabled;
+        helper.presence = ClientPresence::kPresent;
+        helper.failNextSettingReads = 2;
+        helper.start();
+        VERIFY(!helper.clientOn(Fault::kBegin) && helper.work.isPending());
+        helper.presence = isEnabled ? ClientPresence::kAbsent : ClientPresence::kPresent;
+        helper.retry();
+        VERIFY(helper.isProtected() == isEnabled && helper.restores == (isEnabled ? 1 : 0) && !helper.work.isPending());
+        VERIFY(!helper.work.isKeepingForClient());  // that client's commands are taken
+    }
+    {
+        // Turned off while the firewall cannot be read: that client is not made to restore anything first.
+        Helper helper = running(false);
+        helper.clientOn(Fault::kCommit);
+        helper.isOnBootSaved = false;
+        helper.statusReads = {FirewallStatus::kUnknown, FirewallStatus::kUnknown};
+        helper.retry();
+        VERIFY(helper.work.isPending() && helper.isBaselineIn);
+        helper.retry();
+        helper.retry();
+        VERIFY(!helper.work.isPending() && !helper.work.isKeepingForClient() && !helper.isFirewallOn && !helper.isBaselineIn);
+        // The same with Always On still on in between.
+        Helper later = running(false);
+        later.clientOn(Fault::kCommit);
+        later.statusReads = {FirewallStatus::kUnknown};
+        later.retry();
+        later.isOnBootSaved = false;
+        later.retry();
+        VERIFY(!later.work.isPending() && !later.work.isKeepingForClient());
+    }
+    {
+        // The request ends in an exception. A start decision that is pending stays so; an old turn-off is
+        // obsolete all the same.
+        Helper helper;
+        helper.isFirewallOn = helper.areBlocksIn = false;
+        helper.failNextSettingReads = 1;
+        helper.start();
+        const auto request = [](Helper &h) {
+            try {
+                h.clientOn(Fault::kException);
+                VERIFY(false);
+            } catch (const std::exception &) {
+            }
+        };
+        request(helper);
+        VERIFY(helper.work.isPending());
+        helper.retry();
+        VERIFY(helper.isProtected() && helper.restores == 1);
+
+        Helper off = running(true);
+        off.failNextOffs = 1;
+        off.clientOff();
+        request(off);
+        off.retry();
+        VERIFY(off.offAttempts == 1 && off.isProtected());
+    }
+    {
+        // The client's own firewallOn ends a keep for it, whether or not its restore gets to its end.
+        Helper helper;
+        helper.isOnBootSaved = false;
+        helper.presence = ClientPresence::kPresent;
+        helper.start();
+        VERIFY(helper.work.isKeepingForClient() && helper.clientOn() && !helper.work.isKeepingForClient());
+    }
+    {
+        // A restore under way is no start decision, also while the firewall cannot be read: the client that
+        // saves "off" then does not have its firewall removed by that (it decides itself).
+        Helper helper = running(false);
+        helper.clientOn(Fault::kCommit);
+        helper.statusReads = {FirewallStatus::kUnknown};
+        helper.retry();
+        VERIFY(helper.work.isPending());
+        VERIFY(helper.work.onClientSetting(false, FirewallStatus::kOn) == PendingFirewallWork::Action::kNone);
+    }
+    // The LAN permit that a start without the DNS baseline still has to remove: only the baseline or new
+    // rules end that.
+    for (const bool isBaselineFailing : {true, false}) {
+        for (const bool isCommitted : {true, false}) {
+            Helper helper = running(true);
+            helper.isBaselineIn = false;
+            helper.isBaselineFailing = isBaselineFailing;
+            helper.isStartupLanHoldPending = true;
+            helper.clientOn(isCommitted ? Fault::kNone : Fault::kCommit);
+            VERIFY(helper.isStartupLanHoldPending == (isBaselineFailing && !isCommitted));
+            VERIFY(helper.isLanPermitHeld == isBaselineFailing);
+        }
     }
 }
 
@@ -5439,6 +5801,8 @@ int main()
     testAlwaysOnStartWithUnreadableStatusKeepsDnsBlock();
     testAlwaysOnBlocksAreRestoredWithoutTheApp();
     testRunningClientRestoresItsRulesFirst();
+    testFailedClientRequestKeepsTheRestore();
+    testClientRequestIsCheckedByWhatIsInForce();
     testRestoreFollowsTheSetting();
     testBootBlocksAreCheckedPerLayer();
     testFailedFirewallOffKeepsDnsBaseline();

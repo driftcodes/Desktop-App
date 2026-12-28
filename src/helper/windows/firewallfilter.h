@@ -39,7 +39,7 @@ public:
     // permit in; otherwise aborted, so the rules in place (kept from the previous instance) stay.
     bool on(const wchar_t *connectingIp, const std::vector<std::wstring> &ips, const std::vector<std::wstring> &windscribeOnlyIps,
             bool bAllowLocalTraffic, bool bIsCustomConfig, const lan_rules::Endpoints &endpoints,
-            bool bHoldLanPermit = false, bool requireComplete = false);
+            bool bHoldLanPermit = false, bool requireComplete = false, bool *isCommitted = nullptr);
     // false if the firewall could not be removed completely: nothing changed then (aborted), it stays
     // whole.
     bool off();

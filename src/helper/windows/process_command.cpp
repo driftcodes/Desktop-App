@@ -408,11 +408,11 @@ scoped_permits::BootSetting effectiveBootSetting()
     return scoped_permits::effectiveBootSetting(setting, g_bootSettingWrites.isPending());
 }
 
-bool applyFirewallOn(const FirewallOnRequest &request, bool holdLanPermit, bool requireComplete = false)
+bool applyFirewallOn(const FirewallOnRequest &request, bool holdLanPermit, bool requireComplete = false, bool *isCommitted = nullptr)
 {
     return FirewallFilter::instance().on(request.connectingIp.c_str(), request.ips, request.windscribeOnlyIps,
                                          request.allowLanTraffic, request.isCustomConfig, request.endpoints, holdLanPermit,
-                                         requireComplete);
+                                         requireComplete, isCommitted);
 }
 
 void registerBaselineReadyCallback()
@@ -756,6 +756,36 @@ void startStartupLanHold()
 }
 
 namespace {
+// With g_firewallOnMutex held.
+struct FirewallOnBackend
+{
+    const FirewallOnRequest &request;
+
+    bool enableBaseline() { return DnsFirewall::instance().setBaselineEnabled(true); }
+    scoped_permits::FirewallOnApplied apply(bool holdLanPermit, bool requireComplete)
+    {
+        bool isCommitted = false;
+        const bool isComplete = applyFirewallOn(request, holdLanPermit, requireComplete, &isCommitted);
+        return {isCommitted, isComplete};
+    }
+    void endStartupLanHold()
+    {
+        g_isStartupLanHoldPending = false;
+        DnsFirewall::instance().clearPendingLanHold();
+    }
+    scoped_permits::FirewallOnObserved observe()
+    {
+        scoped_permits::FirewallOnObserved observed;
+        observed.setting = effectiveBootSetting();
+        observed.status = FirewallFilter::instance().firewallStatus();
+        observed.now.nowMs = ::GetTickCount64();
+        if (observed.setting != scoped_permits::BootSetting::kDisabled && observed.status == scoped_permits::FirewallStatus::kOn) {
+            observed.now.blocks = FirewallFilter::instance().checkBootBlocks();
+        }
+        return observed;
+    }
+};
+
 // requireComplete: the client's restore after a helper restart (see FirewallFilter::on).
 bool firewallOnImpl(const std::string &pars, bool requireComplete)
 {
@@ -825,19 +855,23 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     }
     std::lock_guard<std::recursive_mutex> guard(g_firewallOnMutex);
     registerBaselineReadyCallback();
-    g_isStartupLanHoldPending = false;
-    g_pendingFirewallWork.onFirewallOn();
     g_pendingOff.onFirewallOn();  // superseded
-    updateSplitSyncHold();
-    DnsFirewall::instance().clearPendingLanHold();  // this request rebuilds the firewall
     bool prevStatus = FirewallFilter::instance().currentStatus();
     // The DNS baseline follows the main firewall and goes in first: no program but Windscribe's and
     // excluded apps sends DNS outside the tunnel while it is on, whatever the LAN permit allows.
     // Without it in place the firewall goes on without its LAN permit (so the LAN DNS path stays
     // closed) until the baseline gets in, and the request is reported as incomplete.
-    const bool isBaselineInPlace = DnsFirewall::instance().setBaselineEnabled(true);
-    FirewallOnRequest request{connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig, endpoints};
-    const bool isFirewallComplete = applyFirewallOn(request, !isBaselineInPlace, requireComplete);
+    // (The order, and what stays pending if it fails: scoped_permits::runFirewallOn.)
+    const FirewallOnRequest request{connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig, endpoints};
+    FirewallOnBackend backend{request};
+    const scoped_permits::FirewallOnResult result = scoped_permits::runFirewallOn(g_pendingFirewallWork, backend, requireComplete);
+    updateSplitSyncHold();
+    const bool isBaselineInPlace = result.isBaselineInPlace;
+    const bool isFirewallComplete = result.applied.isComplete;
+    if (g_pendingFirewallWork.isRestorePending()) {
+        spdlog::error("firewallOn: Always On's default blocks are not verified after this request (applied: {}); the service "
+                      "goes on restoring them, with or without the app", result.applied.isCommitted);
+    }
     if (requireComplete && !isFirewallComplete) {
         // Aborted: the rules kept from the previous instance stay in force, permits included; nothing
         // is held for a later rebuild (that would apply this incomplete set).

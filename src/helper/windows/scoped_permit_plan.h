@@ -915,7 +915,9 @@ inline bool keepProtectionAtStop(bool isWindowsShutdown, ClientPresence presence
 //    are verified ("restore"). What is still in place stays. With no firewall at all and a client that
 //    runs (or may), that client gets a short time to restore its own rules first: they hold the permits
 //    its session and the user's remote access depend on, which the helper does not know.
-// A firewallOn or firewallOff from the client decides afresh.
+// A firewallOff from the client decides afresh. Its firewallOn (runFirewallOn) ends what would remove
+// something, but a restore only once the default blocks are read back as installed: the request can fail
+// and leave everything as it was, and its client can be gone or hang before it asks again.
 class PendingFirewallWork
 {
 public:
@@ -1015,17 +1017,34 @@ public:
     // then it is tried again.
     void onProtectionRestored(bool isVerified) { isRestorePending_ = !isVerified; }
     bool isRestorePending() const { return isRestorePending_; }
-    // The client's firewallOn: it rebuilds everything (the baseline included).
-    // A clean-up decided without a client is superseded: the new client owns what is installed.
+    // The client's firewallOn, before it is applied: every removal is obsolete. A clean-up decided without
+    // a client is superseded: the new client owns what is installed. Whether the protection is in force is
+    // not known before onFirewallOnApplied(), so a pending restore and start decision stay until then.
     void onFirewallOn()
     {
         isBaselineRemovalPending_ = false;
-        isDecisionPending_ = false;
         isTurnOffPending_ = false;
         isAbsenceTurnOff_ = false;
         isKeepingForClient_ = false;
         isSessionCleanupDue_ = false;
-        endRestore();
+    }
+    // The firewallOn was tried, whatever it answered: what is in force now decides (review of 8643cf94).
+    // The default blocks verified: nothing is left to restore, and the client's rules are not touched. Always
+    // On enabled (or not known) without that: the helper goes on by itself. The client's turn is not extended
+    // by a request that failed; it starts here if none is running. Always On disabled: the client alone
+    // decides about its firewall.
+    void onFirewallOnApplied(BootSetting setting, FirewallStatus status, Enforcement now)
+    {
+        isDecisionPending_ = false;
+        if (setting == BootSetting::kDisabled || (status == FirewallStatus::kOn && now.blocks == RuleSetCheck::kVerified)) {
+            endRestore();
+            return;
+        }
+        isRestorePending_ = true;
+        isBaselineKept_ = true;  // the client's request has set the DNS baseline up; not taken over again
+        if (!clientTurnStartMs_) {
+            clientTurnStartMs_ = now.nowMs;
+        }
     }
     // The client restored its state (restoreClientState): the keep ends; what the client asked for
     // is in place now, and no clean-up decided without it applies any more.
@@ -1075,12 +1094,6 @@ public:
             }
             return Action::kTurnOff;
         }
-        if (isDecisionPending_) {
-            if (isKeepingForClient_ && setting == BootSetting::kDisabled) {
-                return decide(status);
-            }
-            return atStart(setting, status, presence, now);
-        }
         if (isRestorePending_) {
             setting = resolveNotRecorded(setting, status);
             if (setting == BootSetting::kEnabled) {
@@ -1089,10 +1102,19 @@ public:
             if (setting != BootSetting::kDisabled) {
                 return Action::kNone;  // not known now: checked again
             }
+            if (status == FirewallStatus::kUnknown) {
+                return Action::kNone;  // likewise
+            }
             // Turned off since. Without a client: as at a start. Otherwise that client decides about the
             // rules in place; without any, the DNS baseline goes.
             endRestore();
             return presence == ClientPresence::kAbsent ? atStart(setting, status, presence, now) : decide(status);
+        }
+        if (isDecisionPending_) {
+            if (isKeepingForClient_ && setting == BootSetting::kDisabled) {
+                return decide(status);
+            }
+            return atStart(setting, status, presence, now);
         }
         if (isSessionCleanupDue_) {
             // The firewall is off; its baseline removal and the session clean-up after it, again,
@@ -1172,7 +1194,7 @@ private:
     // sublayer's existence, decide.
     Action enforce(FirewallStatus status, ClientPresence presence, Enforcement now)
     {
-        isDecisionPending_ = status == FirewallStatus::kUnknown;
+        isDecisionPending_ = status == FirewallStatus::kUnknown && !isRestorePending_;
         if (status == FirewallStatus::kUnknown) {
             return Action::kNone;
         }
@@ -1226,6 +1248,43 @@ private:
     bool isBaselineKept_ = false;      // meanwhile: kAdoptBaseline was given
     std::optional<uint64_t> clientTurnStartMs_;
 };
+
+// The client's firewallOn, sent alone or as a step of restoreClientState (requireComplete), in its order:
+// the DNS baseline first, then the firewall, and only then what still has to be done without the client.
+// Any of it can fail, and an exception can end it: what was pending before stays pending then.
+// Backend:
+//   bool enableBaseline();                                  // whether the DNS baseline is in place
+//   Applied apply(bool holdLanPermit, bool requireComplete);
+//   void endStartupLanHold();                               // the LAN permit's removal, wanted since a start without the baseline
+//   Observed observe();                                     // the setting, the firewall and its default blocks now
+struct FirewallOnApplied {
+    bool isCommitted;  // the rules in place were replaced; false: they are exactly as before
+    bool isComplete;   // committed with every permit asked for
+};
+struct FirewallOnObserved {
+    BootSetting setting;
+    FirewallStatus status;
+    PendingFirewallWork::Enforcement now;
+};
+struct FirewallOnResult {
+    bool isBaselineInPlace;
+    FirewallOnApplied applied;
+};
+template <class Backend>
+FirewallOnResult runFirewallOn(PendingFirewallWork &work, Backend &backend, bool requireComplete)
+{
+    work.onFirewallOn();
+    const bool isBaselineInPlace = backend.enableBaseline();
+    const FirewallOnApplied applied = backend.apply(!isBaselineInPlace, requireComplete);
+    if (isBaselineInPlace || applied.isCommitted) {
+        // Covered by the baseline, or held by the new rules. Otherwise the old rules, LAN permit included,
+        // are still there without it, and the permit must still go.
+        backend.endStartupLanHold();
+    }
+    const FirewallOnObserved observed = backend.observe();
+    work.onFirewallOnApplied(observed.setting, observed.status, observed.now);
+    return {isBaselineInPlace, applied};
+}
 
 // Review round 5, 2: the client's firewallOff whose removal (the main firewall, then the DNS baseline)
 // did not complete at once. It is recorded as applied (the report's applied digest) when a retry
