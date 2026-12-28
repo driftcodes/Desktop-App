@@ -103,8 +103,9 @@ during an outage test. They were asked to report whether the returned IP was the
 **Latest (2026-12-28, live tests of build #37 and the first seconds of Windows)** (section 11.23). Build #37
 (`3b94d90a`) was tested on the second VPS only: Always On survives the update from build #35 and two restarts. Both
 restarts still let a few packets out at 3.4 to 4.3 s, before Windows applied the firewall's rules; build #35 did the
-same. The tests were stopped there (B5 to B10 not run). Corrected with boot-time rules; not built. **Next: the
-review of this correction, then the user's word for build #38.** The main VPS stays on build #35 until the user is
+same. The tests were stopped there (B5 to B10 not run). Corrected with boot-time rules; the review of that correction
+(section 11.24) found that they could be lost or incomplete without notice, too wide, and hard to remove; corrected
+too. **Next: build #38 (authorized), then the second VPS again: recovery, the start of Windows, B5 to B10.** The main VPS stays on build #35 until the user is
 at its console. The Linux test suite is still required before a merge.
 
 **Earlier (2026-12-27, the review of `c1c32a43`): its four findings are corrected on `phase3/throne-udp`** (section
@@ -2765,13 +2766,13 @@ the network is up shortly before. The helper starts later still and cannot close
 filters either (read, not tested).
 
 **Correction.** `start_rules.h` (portable table) and `start_filters.cpp` add boot-time copies of the default
-blocks and the essential permits (DHCP, DHCPv6, neighbor discovery, loopback, link-local without DNS). Windows ends
+blocks and the essential permits (DHCP, DHCPv6, neighbor discovery, loopback; narrowed further in 11.24). Windows ends
 them itself when the persistent rules apply, without a gap. The reset does not come from a program, so those blocks
 do not see it; Windows's own "silent drop" callout at the inbound transport discard layers does, at boot time and
 persistent, never for loopback. While the firewall is on, a connection attempt to a closed port is therefore not
 answered instead of refused, as with Windows's own firewall.
 
-- Written and removed in the main firewall's transactions, whatever turned it on. With Always On off the helper
+- Written and removed in the main firewall's transactions, whatever turned it on (replacement: see 11.24). With Always On off the helper
   removes them with the firewall at its start, as before.
 - **Own sublayer, on purpose.** Windows leaves boot-time filters out of an ordinary listing, and refuses to delete a
   sublayer that holds one (both checked on Windows Server 2025). In the firewall's sublayer, an earlier version could
@@ -2791,6 +2792,51 @@ versions of Windows, a network card other than that VPS's.
 
 The recovery tools outside this repository look for the new rules by name (`WindscribeFirewallStart`).
 
+### 11.24 Review of 11.23: kept whole, narrow, removable (2026-12-28)
+
+The reviewer's program reproduced every finding on `2b0e9692`.
+
+**P1, protection lost or incomplete without notice.** An ordinary firewall request deleted the start rules first and
+committed whatever part of the new ones Windows accepted; `readBlocks()` looked at the blocks only, not at a missing
+DNS veto or at a disabled filter.
+- `start_filters::ensure()` writes nothing when the whole set is in place. Otherwise `scoped_permits::replaceFilters()`
+  adds the new set beside the old one and deletes the old only when every new filter is in. On a failure it takes the
+  added ones back: the old set stays, the runtime firewall is still committed, and the request is reported
+  incomplete, so it is sent again. (WFP has no transaction inside a transaction.) The restore at a service start still
+  requires them and commits nothing without them.
+- `readBlocks()` compares every filter with the expected one: layer, flags (disabled ones included; `INDEXED` is set
+  by Windows and ignored), action, callout, weight and conditions. Missing, changed, disabled, doubled or added means
+  not whole, and `verifyInstalledRules()` and `checkBootBlocks()` have it repaired.
+
+**P2, exceptions.** DHCPv4 only as UDP from port 68 to 67 by `svchost.exe` (the answer belongs to that flow; the
+permit for a local port 67 is gone). The link-local permit is gone, and with it the DNS veto it needed. Left for IPv6:
+DHCPv6 (546 to 547, `svchost.exe`, `ff02::1:2` and link-local servers), ICMPv6 130 to 137 and 143, loopback. These are
+the start rules only; the runtime firewall's own DHCP and link-local permits are upstream's and unchanged.
+
+**P2, removal.** Everything that turns the firewall off removes the start rules, also when nothing else of it is
+left: `off()`, `-firewall_off`, the service's start with Always On off, an uninstallation.
+- **Downgrade.** The firewall stays in place during an update, and a version from before 11.23 cannot remove these
+  rules. The uninstaller of the version being replaced therefore removes them (`WindscribeService.exe
+  -start_rules_off`), unless the installer that runs it says that its version knows them, through an environment variable
+  (`start_rules_update.h`). The rest of the firewall stays, as before.
+- **`tools/fork-recovery/start-rules.ps1`** needs no Windscribe at all: it lists the filters of every layer with
+  explicit boot-time enumeration (`FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME`), and with `-Remove` takes out all of them
+  and their sublayer in one transaction. Exit code 0 none there, 1 some, 2 not known. The recovery tools outside this
+  repository contain it, and call it after `-firewall_off` and again at the end.
+
+**Checked, without a build:** `startfilters.test` includes `start_filters.cpp` with Windows's calls made to fail at each
+step in turn, each filter missing, changed or disabled in turn, and only the boot-time ones left (an ordinary listing
+then shows none). `scopedpermits.test` has the replacement and the narrowed exceptions. The helper's own sources in a
+small driver on the second VPS: a refused start rule left the earlier set and committed the firewall; the next
+request repaired it; `start-rules.ps1` found and removed 18 boot-time filters with nothing else left. One restart with
+Always On saved and the narrowed rules: nothing out between 3 and 6 s but DHCP, DHCPv6, neighbor discovery and
+multicast reports (116 connection attempts arrived), all layers whole when read back. The installer and uninstaller
+changes are compiled, not run: that needs a build. The Linux suite was not run here.
+
+20 deliberate breaks, 19 noticed. One showed a gap in the test (a filter with only its conditions changed), closed.
+The one not noticed, a refused deletion ignored in `remove()`, changes nothing by itself: Windows then refuses to
+delete the sublayer. With both ignored it is noticed.
+
 ---
 
 ## 12. Building locally on Windows (only if the user asks)
@@ -2809,10 +2855,10 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-28, after the correction of 11.23; supersedes the paragraphs below):** read section 1, section 4's
-first "Latest" paragraph and sections 11.21 to 11.23. Work on `phase3/throne-udp`; keep `adc34884` in its history.
-Wait for the review and the user's word: no build #38, installation, live test, PR, merge or upstream sync, F2 stays
-deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
+**Current (2026-12-28, after the corrections of 11.24; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.24. Work on `phase3/throne-udp`; keep `adc34884` in its history.
+Build #38 and its tests on the second VPS are authorized; the main VPS only with the user at its console. No PR, merge
+or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
 
 **Earlier (2026-12-27, after the corrections of 11.22 and its follow-up review; supersedes the paragraphs below):** read section 1,
 section 4's first "Latest" paragraph and sections 11.21 and 11.22. Work on `phase3/throne-udp`; keep `adc34884` in

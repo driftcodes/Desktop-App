@@ -231,8 +231,12 @@ Emergency Connect is unchanged and never uses the proxy.
   a known Always On setting first. Confirmed on real restarts with build #37, except for the first seconds:
   Windows has its network up shortly before it applies the firewall's rules, and a few packets (DNS questions to
   the local resolver) got out at each start. The firewall now also has rules for that moment, which Windows
-  itself ends; the rules were checked on two restarts, not yet as part of a build. While the firewall is on, a
+  itself ends; the rules were checked on restarts, not yet as part of a build. While the firewall is on, a
   connection from outside to a port nothing listens on gets no answer instead of a refusal.
+  **Going back to an older version:** the rules for the start of Windows are removed by the uninstaller of the
+  version you leave, which the older installer runs by itself. To check, or to remove them by hand (as administrator):
+  `powershell -ExecutionPolicy Bypass -File tools\fork-recovery\start-rules.ps1` (looks) and the same with `-Remove`.
+  Left behind they would close the network only for the first seconds of each start of Windows.
 - **Changing split tunneling exclusions.** The firewall's split-tunnel permits follow the latest
   settings as a whole (mode, apps and IPs). If Windows refuses an update, the permits in place stay
   and the helper retries every few seconds with whatever the settings are by then. A later change
