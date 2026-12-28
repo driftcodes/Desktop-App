@@ -103,9 +103,11 @@ during an outage test. They were asked to report whether the returned IP was the
 **Latest (2026-12-27, the review of `c1c32a43`): its four findings are corrected on `phase3/throne-udp`** (section
 11.22): a saved Always On is enforced when its blocks are missing, a known "on" is never lost in an update, only a
 refused certificate leads to the certificate prompt, and addresses in the local network are opened for their own
-purpose only. UDP through SOCKS5 on by default was approved. The user authorised **build #36** as soon as the tests
-pass. **Next: the user's word for the installation and the live tests on both VPS machines.** No deployment, live
-test, PR or merge before that. The Linux test suite is still required before a merge.
+purpose only. UDP through SOCKS5 on by default was approved. The follow-up review of `8643cf94` found one more P1, a
+failed client firewall request that ended a pending Always On restore; corrected in `0089dc1e`. **Build #36
+(`8643cf94`) was cancelled by the user while it was compiling, has no artifact and is not to be restarted. Next: the
+final independent code review, then the user's word for build #37.** No build, installation, deployment, live test, PR
+or merge before that. The Linux test suite is still required before a merge.
 
 **Earlier (2026-12-27, corrections after Stage 4, T0 and the IPv6 tests)** (section 11.21). The tests of build #35
 showed traffic outside the VPN during a restart with Always On, over IPv4, IPv6 and DNS. That and eight further
@@ -1174,7 +1176,10 @@ adds `src/client/client-common`; upstream also uses `engine/...`-rooted includes
   expires 2027-01-24). Its first dispatch was refused (HTTP 422, "Actions has been disabled for this
   repository") until the user looked at the Actions page; attempt 1 failed after 55 min because
   `git.zx2c4.com` answered 502 for `wireguard-windows-1.1.zip`. A new branch cannot read another branch's
-  cache, so its first run compiles every library.
+  cache, so its first run compiles every library. **#35 success on attempt 2** (`778ce0f9`, run
+  51912461542). **#36 cancelled by the user** (`8643cf94`, run 52238979993, 2026-12-28 06:23 UTC on GitHub's clock, during
+  the compile at step 279 of 646 after about 9 minutes; no compile error until then, no smoke test, no unit tests, no
+  artifact). It is not to be restarted.
 - **Without `gh` (this Windows machine):** `gh` is not installed. Run #30 was listed, dispatched and
   read with `curl` against the same REST paths, authenticated by the token Git's credential manager
   already holds for github.com (`printf 'protocol=https\nhost=github.com\n\n' | git credential fill`,
@@ -2678,7 +2683,26 @@ A proxy, a ping target, the server and the tunnel's own DNS never get port 53 by
   lease comes back is still to be tested on the IPv6 VPS.
 - The failed migration was never observed on a real installer, only in the tests.
 
-**Live tests still to do on build #36:** the validation plan sent with the build results (fresh installation, upgrade
+**Follow-up review of `8643cf94` (P1), corrected in `0089dc1e`.** The client's `firewallOn`, alone or in
+`restoreClientState`, cleared the service's pending restore before it was applied. If it then failed and the client was
+gone or hung, nothing put the blocks back. Now:
+
+- `PendingFirewallWork::onFirewallOn()` ends only what would remove something. `onFirewallOnApplied()` ends a restore
+  only when the default blocks are read back as installed (not by the request's answer), and otherwise goes on with it,
+  or starts one if Always On is enabled or its setting is not known.
+- The client's 15 s turn runs from the first moment and is not extended by failed requests. Off cancels everything.
+- The order of the command is `scoped_permits::runFirewallOn`, used by `firewallOnImpl` and by the tests.
+- Found on the way: a pending start decision (setting not readable) and the startup removal of the LAN permit were
+  dropped in the same way; a restore under way became a start decision while the firewall could not be read, which could
+  make a running client's commands be refused. All three corrected.
+- The reviewer's program passes unchanged (13 of 15 before, 15 of 15 after). Permanent tests:
+  `testFailedClientRequestKeepsTheRestore`, `testClientRequestIsCheckedByWhatIsInForce`.
+
+**Recovery tools outside the repository** (both VPS machines) had to learn the new place of the setting, see the live
+plan: stop the service, set `HKLM\SOFTWARE\WindscribeService\FirewallOnBoot` to 0 if that key exists, remove the old
+value, remove the rules, start the service, look again after 25 s.
+
+**Live tests still to do, on the build made from the reviewed commit (not on #36):** the validation plan (fresh installation, upgrade
 from build #35, both Always On modes and Off, delayed app start, two restarts, effective local network rules, IPv4,
 IPv6 and DNS seen from outside, DHCPv6 lease).
 
@@ -2740,9 +2764,9 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-27, after the corrections of 11.22; supersedes the paragraphs below):** read section 1,
+**Current (2026-12-27, after the corrections of 11.22 and its follow-up review; supersedes the paragraphs below):** read section 1,
 section 4's first "Latest" paragraph and sections 11.21 and 11.22. Work on `phase3/throne-udp`; keep `adc34884` in
-its history. Wait for the user's word: no installation, deployment, live test, PR, merge or upstream sync, F2 stays
+its history. Wait for the final review and the user's word: no build #37, installation, deployment, live test, PR, merge or upstream sync, F2 stays
 deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
 
 **Earlier (2026-12-26, after the live tests of build #35):** read section 1,
