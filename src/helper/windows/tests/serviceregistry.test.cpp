@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <string>
 
+#include <windows.h>
 #include <sddl.h>
 
 #include "service_registry.h"
