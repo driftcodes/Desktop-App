@@ -100,11 +100,16 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-27, corrections after Stage 4, T0 and the IPv6 tests): written and pushed on `phase3/throne-udp`,
-not built** (section 11.21). The tests of build #35 showed traffic outside the VPN during a restart with Always On,
-over IPv4, IPv6 and DNS. That and eight further findings are corrected in seven commits (`9ed8a24f` to
-`d11471e3`). **Next: the review of the code and the test report, then the user's word for build #36.** The live
-tests listed in 11.21 come after it. No build, deployment, PR or merge before that.
+**Latest (2026-12-27, the review of `c1c32a43`): its four findings are corrected on `phase3/throne-udp`** (section
+11.22): a saved Always On is enforced when its blocks are missing, a known "on" is never lost in an update, only a
+refused certificate leads to the certificate prompt, and addresses in the local network are opened for their own
+purpose only. UDP through SOCKS5 on by default was approved. The user authorised **build #36** as soon as the tests
+pass. **Next: the user's word for the installation and the live tests on both VPS machines.** No deployment, live
+test, PR or merge before that. The Linux test suite is still required before a merge.
+
+**Earlier (2026-12-27, corrections after Stage 4, T0 and the IPv6 tests)** (section 11.21). The tests of build #35
+showed traffic outside the VPN during a restart with Always On, over IPv4, IPv6 and DNS. That and eight further
+findings are corrected in seven commits (`9ed8a24f` to `d11471e3`).
 
 **Earlier (2026-12-26, Stage 3): build #35 (`778ce0f9`) passed the live tests of the restart protection on the VPS**
 (section 11.20). No attempt to reach a VPN server outside the proxy in any run; build #34 made 2 per restart. One
@@ -818,8 +823,8 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
 - wsnet is fetched at the exact 1.5.43 commit (`544a5365…`) and patched at configure time:
   `cmake/fetch_wsnet.cmake` (`GIT_CONFIG core.autocrlf=false core.eol=lf`, `UPDATE_DISCONNECTED`,
   `PATCH_COMMAND` → `cmake/apply_wsnet_patches.cmake`, idempotent: an applied patch is skipped, one that
-  neither applies nor is applied stops the build). Patch: `cmake/wsnet-patches/0001-proxied-requests-no-local-dns.patch`
-  (details in `cmake/wsnet-patches/README.md`).
+  neither applies nor is applied stops the build). Patches: `cmake/wsnet-patches/0001-proxied-requests-no-local-dns.patch`
+  and `0002-certificate-refusal-is-reported.patch` (11.22), in this order (details in `cmake/wsnet-patches/README.md`).
 - In wsnet: one proxy decision per request (`RequestData::proxy`, snapshot at `executeRequest()`), which
   only gets stricter: when a proxy or refusal comes into force (tunnel down → the engine sets the proxy
   again), DNS-pending unproxied requests go through the proxy at once and unproxied requests already in
@@ -1314,7 +1319,8 @@ Proxy plan (this session):
   address/port boxes still refuse invalid input; a warning shows for invalid saved settings.
 - **UDP through SOCKS5 needs an IPv4 proxy address** (OpenVPN uses only IPv4 relays) and is Windows
   only (the flag reads false elsewhere).
-- **The firewall permit for the UDP relay is deliberately missing.** It is not needed: with the core not
+- **No firewall permit for a UDP relay on this computer's adapter address or at a public address.** (A SOCKS5 proxy in
+  the local network has one for the port it negotiated, 11.22.) It is not needed: with the core not
   excluded (11.3), or excluded and exempted from the UDP redirect (5.14), the relay is on 127.0.0.1.
 - **Automatic mode drops all UDP after one silent UDP attempt** (question 4). On the VM a profile on
   which UDP/443 got no answer (likely Xray Vision's UDP/443 refusal) cost 30 s and lost UDP although
@@ -2608,7 +2614,7 @@ captured, and the acknowledged hold releases were counted per process.
 |---|---|
 | `9ed8a24f` | Always On across a restart. The setting has a key of its own (`HKLM\SOFTWARE\WindscribeService`), written permanently and confirmed; an old value is taken over by the installer and by the helper before anything can remove protection; an unreadable or damaged value counts as on |
 | `1dabfebb` | OpenVPN UDP over SOCKS5 is on by default (the user's request; it reverses the earlier "off by default" rule). Off with `ws-no-openvpn-udp-over-socks` |
-| `ee105bfe` | `src/helper/windows/lan_rules.h`: with Allow LAN off an imported profile no longer opens the local network (LAN, ULA, mDNS, LLMNR, NetBIOS). DHCPv6 is let through in both rule sets: UDP 546 to 547, `ff02::1:2` and `fe80::/10`, the DHCP service only |
+| `ee105bfe` | `src/helper/windows/lan_rules.h`: with Allow LAN off an imported profile no longer opens the local network (LAN, ULA, mDNS, LLMNR, NetBIOS). DHCPv6 is let through in both rule sets: UDP 546 to 547, `ff02::1:2` and `fe80::/10`, for `svchost.exe` (corrected: the filter names the program, not the DHCP service, see 11.22) |
 | `80334393` | Through a proxy no direct exception for the VPN server; `10.255.255.0/24` is refused as an endpoint (`ConnectError::kReservedEndpoint`) |
 | `75997e7f` | `proxy/proxyretry.h`: a passing failure of the proxy is retried through the same proxy (5, 10, 20, 30, 30... s), one deadline per outage, for a session that was connected and for the app's own connection at its start under Always On or Always On+ |
 | `e721d840` | `ConnectStateHelper` delivers states in order: the command line no longer reports an old failure and drops Disconnect while the app connects. Reproduced first by `connectstatehelper.test` |
@@ -2626,8 +2632,7 @@ captured, and the acknowledged hold releases were counted per process.
 - An imported profile with Allow LAN off can no longer use a DNS server on the local network when connected, like
   Windscribe's own locations. A profile with a host name whose DNS server is the router needs Allow LAN under
   Always On+.
-- wsnet reports "no API" for a refused certificate as well. A saved-session login through a proxy that answers
-  therefore never offers to ignore certificates.
+- (Superseded by 11.22: wsnet now reports a refused certificate on its own.)
 
 **Tests changed on purpose:** the literal remote with a proxy (now no exception) in `firewallpolicy.test`; the
 answering proxy in `proxysettings.test` (now its own outcome, before "as before").
@@ -2636,6 +2641,46 @@ answering proxy in `proxysettings.test` (now its own outcome, before "as before"
 fresh installation and upgrade from build #35, first and second restart, the old value present and already missing,
 both Always On modes and Off, delayed sign-in and app start, IPv4, IPv6 and DNS seen from outside; then LAN, DHCPv6
 renewal, retries, command line.
+
+### 11.22 Corrections after the review of `c1c32a43` (2026-12-27)
+
+The reviewer's six diagnostics on `c1c32a43` were reproduced with identical results before anything was changed.
+
+| Commit | What |
+|---|---|
+| `dfff25b2` | Finding 1. The default blocks as Windows has them decide, at the service's start and in every retry. Always On saved and blocks missing: they are put back; without any firewall the smallest one is installed (default blocks, DHCP, loopback, neighbor discovery, local network closed), the DNS baseline first; tried again and reported as pending until read back. Never saved, off, or unreadable without any rules: nothing is put up |
+| `62706370` | Finding 2. "Off" is an answer only when the old place is known not to say otherwise. A known "on" is written to the permanent key and read back before the installer stops the old service (10 tries, 300 ms apart); if that fails the update ends and the version in place keeps protecting |
+| `73a91b64` | Finding 3. wsnet patch 0002 reports a refused certificate (curl's verification errors) on its own; only that offers to ignore certificates. Everything else, a cut-off handshake included, is a connection error, for the window, the command line and the automatic connection |
+| `efcd4846` | Finding 4. `lan_rules::localPermits`, `firewall/scopedendpoints.h`: what the connection uses in the local network is named by the client, each for its own purpose (below). A test of its own for the UDP default (`extraconfig.test`) |
+
+**Permits in the local network with Allow LAN off** (the VPN server and the proxy for every location, DNS for imported profiles)
+
+| Address | Programs | Protocol and port | When |
+|---|---|---|---|
+| VPN server, without a proxy | VPN programs, System | the attempt's; any only if an advanced parameter (`remote`, `port`, `rport`, `proto`) or the protocol (IKEv2) leaves it open | the session |
+| Proxy | Windscribe's | TCP, the proxy's port | while selected |
+| UDP relay of a SOCKS5 proxy, at the proxy's own address | Windscribe's | UDP, the port OpenVPN reports (`SOCKS proxy wants us to send UDP to`) | that attempt and session |
+| The DNS policy's servers | Windscribe's | UDP and TCP 53 | only while the VPN server's name is looked up; not under Always On+, not connected |
+
+A proxy, a ping target, the server and the tunnel's own DNS never get port 53 by being an exception.
+
+**Deliberate limits**
+
+- With Always On saved and no rules, the computer is closed until the app's first request: remote access works only
+  through the provider's console, or through what the user excluded once the app runs. A client that runs gets 15 s to
+  restore its own rules first. The service cannot prove protection for the time before it started.
+- A SOCKS5 relay at another address in the local network than the proxy is not opened; the attempt gets no answer over
+  UDP and goes on to OpenVPN TCP through the same proxy where Automatic mode or the profile has it. No case opens all
+  ports.
+- With Allow LAN off, an imported profile's ping name and API names are not looked up at a DNS server in the local
+  network, except during the lookup window above. Like Windscribe's own locations.
+- DHCPv6: the permit names `svchost.exe`. Any service it hosts could use UDP 546 to 547 with these addresses. That a lost
+  lease comes back is still to be tested on the IPv6 VPS.
+- The failed migration was never observed on a real installer, only in the tests.
+
+**Live tests still to do on build #36:** the validation plan sent with the build results (fresh installation, upgrade
+from build #35, both Always On modes and Off, delayed app start, two restarts, effective local network rules, IPv4,
+IPv6 and DNS seen from outside, DHCPv6 lease).
 
 ### 11.3 VM results, run #28 build (2026-12-12)
 
@@ -2695,10 +2740,10 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-27, after the corrections of 11.21; supersedes the paragraphs below):** read section 1,
-section 4's first "Latest" paragraph and section 11.21. Work on `phase3/throne-udp`; keep `adc34884` in its
-history. Wait for the review of these commits and the user's word: no build #36, deployment, live test, PR, merge
-or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`.
+**Current (2026-12-27, after the corrections of 11.22; supersedes the paragraphs below):** read section 1,
+section 4's first "Latest" paragraph and sections 11.21 and 11.22. Work on `phase3/throne-udp`; keep `adc34884` in
+its history. Wait for the user's word: no installation, deployment, live test, PR, merge or upstream sync, F2 stays
+deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
 
 **Earlier (2026-12-26, after the live tests of build #35):** read section 1,
 section 4's first "Latest" paragraph and sections 5.13 and 11.17 to 11.20. Work on `phase3/throne-udp`; keep

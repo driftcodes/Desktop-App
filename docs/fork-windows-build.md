@@ -70,6 +70,8 @@ by Windscribe's own servers.
   or after you change the proxy settings, the app logs in again with your saved session. If the proxy
   answers and Windscribe's servers still cannot be reached, it tries three more times (after 3, 10 and
   30 seconds) and then reports "no connectivity". It never sends your password again on its own.
+  The question whether to ignore certificate errors now appears only when a server's certificate was really
+  refused, never for a connection that merely failed.
   `windscribe-cli connect` works with a saved account whose login only failed for lack of connectivity. The same one retry now also happens when the app started from
   a saved session with invalid proxy settings that you then corrected.
 - **No direct contact with imported servers before connecting.** While a proxy is set, the app does not
@@ -112,7 +114,7 @@ Emergency Connect is unchanged and never uses the proxy.
   program on every network adapter, to any address: your router, a public resolver, or one no adapter
   lists any more (for example after you switch the Wi-Fi's DNS to Google). It covers adapters
   Windscribe has never seen, such as one plugged in while Windows was off. The firewall's LAN permit
-  (Allow LAN, and always for imported profiles) would otherwise let any program query the router
+  (with Allow LAN on) would otherwise let any program query the router
   directly. Allowed:
   - Windscribe's own programs and the apps excluded in Exclusive split tunneling (Throne);
   - DNS through Windscribe's tunnel adapter, and to this PC itself (127.0.0.1, e.g. ctrld);
@@ -221,7 +223,12 @@ Emergency Connect is unchanged and never uses the proxy.
   starts it keeps that baseline (it already permits your excluded apps) until the app has sent its
   split tunneling list, then rebuilds it; a Windscribe tunnel adapter present meanwhile only gets its
   own permit added, so Throne keeps its saved one. The DNS leak filter itself does not persist; it is set up
-  again when you connect. This has not been confirmed on a real Windows restart yet.
+  again when you connect.
+  If Always On is saved but Windows no longer has the blocks, the service puts them back itself, in their
+  smallest form: nothing but DHCP and this PC is reachable, not the local network either, until the app
+  starts. **On a remote computer that also stops Remote Desktop until the app has started:** keep the
+  provider's console at hand. An update stops before it touches the installed version if it cannot save
+  a known Always On setting first. This has not been confirmed on a real Windows restart yet.
 - **Changing split tunneling exclusions.** The firewall's split-tunnel permits follow the latest
   settings as a whole (mode, apps and IPs). If Windows refuses an update, the permits in place stay
   and the helper retries every few seconds with whatever the settings are by then. A later change
@@ -300,6 +307,9 @@ With UDP on and a SOCKS5 proxy whose address is an IPv4 address (127.0.0.1 is fi
   behind it, does not carry UDP), the same happens with "The VPN server did not answer through the
   SOCKS5 proxy over UDP".
 - A dead proxy, a wrong port or a wrong login stops at once, as for TCP.
+- If the proxy is another computer in your local network and Allow LAN is off, the firewall opens the proxy's own
+  port and the relay port the proxy gave for this connection, nothing else. A proxy that puts the relay on
+  a different computer is not opened; the connection then goes on as if the server had not answered.
 - The DCO driver stays off with a proxy, as for TCP.
 
 **Throne's core stays in the split tunneling Apps list.** In Exclusive mode Windscribe moves every
