@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-29, OpenVPN TCP recovery)** (section 11.27). The reviewer accepted build #40's results. Its one failure,
+**Latest (2026-12-29, build #41 live)** (section 11.27). Build #41 (`533675a9`) passed the reviewer's seven targeted
+tests on the main VPS; no leak. OpenVPN TCP now comes back by itself after Throne's server was gone. It is installed there;
+the second VPS has build #40, whose installer is kept to go back to. **Next: the review of `533675a9` and of these results,
+then the Linux test suite, both before a merge.** Two open questions for the reviewer are at the end of section 11.27.
+
+**Earlier (2026-12-29, OpenVPN TCP recovery)** (section 11.27). The reviewer accepted build #40's results. Its one failure,
 OpenVPN TCP staying off after Throne's server was gone for a minute, is corrected. **Next: build #41 and seven targeted
 tests (authorized); then the review and the Linux test suite, both before a merge.**
 
@@ -3012,6 +3017,28 @@ recorded lines; before the correction they failed where E6T did. `connectionmana
 `firewallpolicy`, `firewallcontrollerwin`, `connectivitydiagnostic`, `proxysettings`, `extraconfig` pass; 15 deliberate
 breaks, all noticed. Not run here: the Linux suite.
 
+**Build #41** (`533675a9`, run 52498224618, green at the first attempt, 22 of 22 suites): installed on the main VPS over
+build #40 without a restart. Eight runs, all passed; 694 leak checks and 2,210 samples of the public address under protection,
+none bad; no packet of OpenVPN past Throne.
+
+| Test | What happened |
+|---|---|
+| E6T, Automatic firewall, 60 s cut | waits 5, 10, 20, 30 s; connected 86 s after the cut |
+| E6T-AO, Always On, 60 s cut | the same; 86 s |
+| E6T-LONG, Always On, 4 minutes | 5, 10, 20, then 30 s six times; connected 11 s after the server was back |
+| E7T, Disconnect in the wait, and while an attempt runs | stays off for 45 s, and 40 s more with the server back |
+| E8T, our own proxy resets, then refuses the login | one attempt, error 26, no other; Connect by hand works afterwards |
+| E6U-AO and E6U-LONG, OpenVPN UDP | 60 s: the old connection goes on. 4 minutes: three retries, connected 12 s after the server was back |
+| SB-TCP-H, Throne profile whose server is a name, encrypted Direct DNS | connected again after 21 s, and 20 s after changing back; new successful lookups in Throne's log, no plain DNS packet from the PC while protected |
+
+**Seen once, harmless:** in one wait of E7T OpenVPN did not act on the app's only SIGTERM, which came while it was restarting
+itself, and redialled through Throne every 2 s until the app's 10 s kill timer ended it. The wait counts from that end, so the
+next attempt comes up to 10 s later. This part is the same in build #40. OpenVPN UDP sends the stop again at the restart
+(`stopAtRestartPause`); TCP does not.
+
+**Open, for the reviewer:** (1) whether a proxy that stays silent instead of resetting shall be retried too; the live tests
+block Throne's connection at once, an outage that swallows packets was not tested; (2) whether TCP shall repeat the stop as well.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -3028,7 +3055,13 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-29, build #41 authorized; supersedes the paragraphs below):** read section 1, section 4's
+**Current (2026-12-29, after the tests of build #41; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.27. Work on `phase3/throne-udp`; keep `adc34884` in its history. Wait for
+the review of `533675a9` and the user's word: no build #42, PR, merge or upstream sync, F2 stays deferred, never cmake or
+ninja in the local `build/`. The main VPS only with the user at its console and a new snapshot when a test restarts it or can
+lock it out. Run the Linux suite before a merge.
+
+**Earlier (2026-12-29, build #41 authorized):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.27. Work on `phase3/throne-udp`; keep `adc34884` in its history.
 Build #41 and seven targeted tests of the TCP recovery are authorized; build #40 stays available to go back to. No PR,
 merge or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
