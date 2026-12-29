@@ -190,6 +190,8 @@ public:
         isResetBeforeServerAnswer_ = true;
         emit reconnecting();
     }
+    bool isAwaitingServerAnswer() const override { return isAwaitingServerAnswer_; }
+    void setAwaitingServerAnswer(bool value) { isAwaitingServerAnswer_ = value; }
     void setPrepareBehavior(PrepareBehavior behavior) { prepareBehavior_ = behavior; }
     void setPrepareFailure(ConnectError err) { prepareFailure_ = err; }
     void setPrepareInputType(UserInputType type) { prepareInputType_ = type; }
@@ -214,6 +216,7 @@ private:
     bool isEndedByHelperRecovery_ = false;
     bool isProxyFailureTemporary_ = false;
     bool isResetBeforeServerAnswer_ = false;
+    bool isAwaitingServerAnswer_ = false;
     bool dualStackEgress_ = false;
     bool allowFirewallAfterConnectionRuntime_ = true;
     int startConnectCount_ = 0;

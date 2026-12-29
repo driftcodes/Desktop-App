@@ -409,6 +409,7 @@ void OpenVPNConnection::startConnect()
     isDialed_ = true;
 
     stateVariables_.reset();
+    isAwaitingServerAnswer_ = false;
     connectionAdapterInfo_.clear();
     start(LowPriority);
 }
@@ -703,6 +704,7 @@ void OpenVPNConnection::run()
     runLoop_->io.run();
     // The run is over: OpenVPN's end of the management connection sees it close now.
     stateVariables_.socket.reset();
+    isAwaitingServerAnswer_ = false;
 
 #ifdef Q_OS_WIN
     if (!isProxyForwarded()) {
@@ -1181,8 +1183,8 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
         else if (serverReply.startsWith(">STATE:", Qt::CaseInsensitive))
         {
             // >STATE:<time>,<name>,<detail>,... WAIT: connected, waiting for the server's first answer.
-            const bool wasAwaitingServer = stateVariables_.isAwaitingServer;
-            stateVariables_.isAwaitingServer = serverReply.section(',', 1, 1) == "WAIT";
+            const bool wasAwaitingServer = isAwaitingServerAnswer_;
+            isAwaitingServerAnswer_ = serverReply.section(',', 1, 1) == "WAIT";
             if (serverReply.contains("CONNECTED,SUCCESS", Qt::CaseInsensitive))
             {
 #ifdef Q_OS_WIN
@@ -1273,7 +1275,7 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
             // Something answered: the server, or what is no OpenVPN server (OpenVPN then reports a reset too).
             if (serverReply.contains("TLS: Initial packet from") || serverReply.contains("Bad encapsulated packet length from peer"))
             {
-                stateVariables_.isAwaitingServer = false;
+                isAwaitingServerAnswer_ = false;
             }
             QString relayIp;
             uint relayPort = 0;

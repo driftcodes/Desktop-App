@@ -442,6 +442,7 @@ void testProxyRetryKinds()
 {
     using proxy_retry::FailureKind;
     using proxy_retry::kindOf;
+    using proxy_retry::Unanswered;
     for (bool reason : {false, true}) {
         const FailureKind byReason = reason ? FailureKind::kTemporary : FailureKind::kPermanent;
         VERIFY(kindOf(ConnectError::kProxyUnreachable, reason) == FailureKind::kTemporary);
@@ -453,11 +454,14 @@ void testProxyRetryKinds()
         VERIFY(kindOf(ConnectError::kProxyRequiresOpenVpn, reason) == FailureKind::kPermanent);
         VERIFY(kindOf(ConnectError::kAuthFailure, reason) == FailureKind::kNotProxy);
         VERIFY(kindOf(ConnectError::kTransientTunnelFailure, reason) == FailureKind::kNotProxy);
-        // Only a reset before the VPN server's answer, and it changes nothing for any other error.
-        VERIFY(kindOf(ConnectError::kTransientTunnelFailure, reason, true) == FailureKind::kTemporary);
-        VERIFY(kindOf(ConnectError::kProxyHandshakeFailed, reason, true) == byReason);
-        VERIFY(kindOf(ConnectError::kProxySettingsInvalid, reason, true) == FailureKind::kPermanent);
-        VERIFY(kindOf(ConnectError::kAuthFailure, reason, true) == FailureKind::kNotProxy);
+        // Only an end before the VPN server's answer, and it changes nothing for any other error.
+        VERIFY(kindOf(ConnectError::kTransientTunnelFailure, reason, Unanswered::kNo) == FailureKind::kNotProxy);
+        for (Unanswered end : {Unanswered::kReset, Unanswered::kSilence}) {
+            VERIFY(kindOf(ConnectError::kTransientTunnelFailure, reason, end) == FailureKind::kTemporary);
+            VERIFY(kindOf(ConnectError::kProxyHandshakeFailed, reason, end) == byReason);
+            VERIFY(kindOf(ConnectError::kProxySettingsInvalid, reason, end) == FailureKind::kPermanent);
+            VERIFY(kindOf(ConnectError::kAuthFailure, reason, end) == FailureKind::kNotProxy);
+        }
         VERIFY(kindOf(ConnectError::kReservedEndpoint, reason) == FailureKind::kNotProxy);
         VERIFY(kindOf(ConnectError::kDnsLeakProtectionFailed, reason) == FailureKind::kNotProxy);
     }

@@ -5433,6 +5433,161 @@ void TestConnectionManager::testProxyRetryTcpResetAfterWake()
     QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
 }
 
+// The attempt's time is over.
+#define TIME_IS_OVER() \
+    QVERIFY(cm_->connectingTimer_.isActive()); \
+    cm_->connectingTimer_.stop(); \
+    cm_->onConnectingTimeout()
+
+void TestConnectionManager::testProxyRetryTcpSilence_data()
+{
+    QTest::addColumn<bool>("isTcp");
+    QTest::addColumn<bool>("isAwaiting");
+    QTest::addColumn<bool>("isAutomatic");
+    QTest::addColumn<bool>("isWalkOver");
+    QTest::addColumn<int>("wait");  // before the next attempt; 0: at once, -1: none
+    QTest::newRow("manual") << true << true << false << false << 5000;
+    QTest::newRow("manual, the last attempt") << true << true << false << true << 5000;
+    QTest::newRow("manual, the server answered") << true << false << false << false << 0;
+    QTest::newRow("manual, the server answered, the last attempt") << true << false << false << true << -1;
+    // As before: the automatic mode has its other protocols.
+    QTest::newRow("automatic, a protocol is left") << true << true << true << false << 0;
+    QTest::newRow("automatic, the last protocol") << true << true << true << true << -1;
+    // UDP has its own answer to silence, whatever the connector says about the server.
+    QTest::newRow("OpenVPN UDP") << false << true << false << false << 5000;
+    QTest::newRow("OpenVPN UDP, the other state") << false << false << false << false << 5000;
+}
+
+void TestConnectionManager::testProxyRetryTcpSilence()
+{
+    QFETCH(bool, isTcp);
+    QFETCH(bool, isAwaiting);
+    QFETCH(bool, isAutomatic);
+    QFETCH(bool, isWalkOver);
+    QFETCH(int, wait);
+    CONNECT_THROUGH_PROXY(isTcp ? makeOpenVpnTcpDescr() : makeOpenVpnUdpDescr());
+    conn->driveReconnecting();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != conn);
+    FakeConnection *next = connectionFactory_->lastCreated();
+    QTRY_COMPARE(next->startConnectCount(), 1);
+    attemptStrategyFactory_->lastCreated()->setAutomaticMode(isAutomatic);
+    attemptStrategyFactory_->lastCreated()->setFailed(isWalkOver);
+    const int before = connectionFactory_->createdCount();
+    next->setAwaitingServerAnswer(isAwaiting);
+    TIME_IS_OVER();
+    if (wait > 0) {
+        QTRY_VERIFY(cm_->connectTimer_.isActive());
+        QCOMPARE(cm_->connectTimer_.interval(), wait);
+        QCOMPARE(connectionFactory_->createdCount(), before);
+    } else if (wait == 0) {
+        QTRY_COMPARE_WITH_TIMEOUT(connectionFactory_->createdCount(), before + 1, 2000);
+        QVERIFY(!cm_->connectTimer_.isActive());
+    } else {
+        QTRY_COMPARE(disconnectedSpy.count(), 1);
+        QCOMPARE(connectionFactory_->createdCount(), before);
+        QVERIFY(!cm_->connectTimer_.isActive());
+    }
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(disconnectedSpy.count(), wait < 0 ? 1 : 0);
+}
+
+void TestConnectionManager::testProxyRetryTcpSilenceNotAtFirstConnect_data()
+{
+    QTest::addColumn<bool>("isAppStart");
+    QTest::newRow("the user's own connect") << false;
+    QTest::newRow("the app's start") << true;
+}
+
+void TestConnectionManager::testProxyRetryTcpSilenceNotAtFirstConnect()
+{
+    // Nothing was connected yet. Both end with the first failure of the last attempt or, at the app's start, are tried
+    // again as before, whatever the connector says about the server.
+    QFETCH(bool, isAppStart);
+    int waits[2] = {};
+    for (bool isAwaiting : {false, true}) {
+        attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnTcpDescr());
+        attemptStrategyFactory_->setAutomaticMode(false);
+        attemptStrategyFactory_->setFailed(true);
+        ConnectRequest req = makeSocksUdpRequest(PROXY_OPTION_SOCKS, true);
+        req.isAppStart = isAppStart;
+        cm_->clickConnect(req);
+        FakeConnection *conn = connectionFactory_->lastCreated();
+        QTRY_COMPARE(conn->startConnectCount(), 1);
+        conn->setAwaitingServerAnswer(isAwaiting);
+        TIME_IS_OVER();
+        QTRY_VERIFY(cm_->isDisconnected() || cm_->connectTimer_.isActive());
+        waits[isAwaiting] = cm_->connectTimer_.isActive() ? cm_->connectTimer_.interval() : -1;
+        cm_->clickDisconnect();
+        QTRY_VERIFY(cm_->isDisconnected());
+    }
+    QCOMPARE(waits[true], waits[false]);
+    QCOMPARE(waits[true], isAppStart ? 5000 : -1);
+}
+
+void TestConnectionManager::testProxyRetryTcpSilenceAfterWake()
+{
+    // The first attempt after a wake is an ordinary failure, as before; the next one is a recovery.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    repairProxy(connectionFactory_);
+    sleepEvents_->driveSleep();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kSleeping);
+    int count = connectionFactory_->createdCount();
+    sleepEvents_->driveWake();
+    for (bool isRecovery : {false, true}) {
+        ++count;
+        QTRY_COMPARE(connectionFactory_->createdCount(), count);
+        FakeConnection *next = connectionFactory_->lastCreated();
+        QTRY_COMPARE(next->startConnectCount(), 1);
+        next->setAwaitingServerAnswer(true);
+        TIME_IS_OVER();
+        if (isRecovery) {
+            QTRY_VERIFY(cm_->connectTimer_.isActive());
+            QCOMPARE(cm_->connectTimer_.interval(), 5000);
+            QCOMPARE(connectionFactory_->createdCount(), count);
+        }
+    }
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+}
+
+void TestConnectionManager::testProxyRetryTcpSilenceIgnoresRetiredConnector()
+{
+    // The silent attempt's connector says something after the next attempt has begun: nothing happens to that one,
+    // and it is judged by its own connector.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    conn->driveReconnecting();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != conn);
+    FakeConnection *silent = connectionFactory_->lastCreated();
+    QTRY_COMPARE(silent->startConnectCount(), 1);
+    silent->setAwaitingServerAnswer(true);
+    // Queued behind the end of the attempt, as the connection thread would.
+    silent->setAutoEmitDisconnected(false);
+    TIME_IS_OVER();
+    QCOMPARE(silent->startDisconnectCount(), 1);
+    silent->driveDisconnected();
+    silent->driveResetBeforeServerAnswer();
+    silent->driveError(ConnectError::kTransientTunnelFailure);
+    silent->driveConnected(vpnAdapterInfo());
+    silent->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QTest::qWait(50);
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
+    const int before = connectionFactory_->createdCount();
+    FIRE_RETRY();
+    QCOMPARE(connectionFactory_->createdCount(), before + 1);
+    FakeConnection *next = connectionFactory_->lastCreated();
+    QTRY_COMPARE(next->startConnectCount(), 1);
+    QVERIFY(!next->isAwaitingServerAnswer());
+    attemptStrategyFactory_->lastCreated()->setFailed(true);
+    TIME_IS_OVER();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
 void TestConnectionManager::testOutageDeadlineKeptWhenCredentialsAskedAgain()
 {
     // The network goes away while an attempt of a running outage dials: its deadline is kept.

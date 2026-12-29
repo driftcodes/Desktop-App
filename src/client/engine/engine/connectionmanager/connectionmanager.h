@@ -245,7 +245,7 @@ private:
     // The failure being handled, for an attempt walk that gives up.
     ConnectError lastAttemptError_ = ConnectError::kNoError;
     bool isLastFailureTemporary_ = false;  // IConnection::isProxyFailureTemporary
-    bool isLastFailureReset_ = false;      // IConnection::isResetBeforeServerAnswer
+    proxy_retry::Unanswered lastFailureUnanswered_ = proxy_retry::Unanswered::kNo;
 
     // this timer is used to cap the login attempt time; the interval comes from the connector's
     // capabilities
@@ -286,9 +286,13 @@ private:
     void startAttempt();
     void handleAttemptFailed(bool bDisconnectConnector);
     void handleReconnecting();
-    // An OpenVPN TCP attempt through the proxy restarts while a connected session is being recovered. true: its
-    // connection was reset before the VPN server answered, and the next attempt, or the end, is arranged.
+    // An OpenVPN TCP attempt through the proxy, made to recover a session that was connected.
+    bool isProxiedTcpRecovery() const;
+    // Such an attempt restarts. true: its connection was reset before the VPN server answered, and the next
+    // attempt, or the end, is arranged.
     bool handleProxiedTcpRestart();
+    // The attempt whose failure was just recorded got no answer from the VPN server. true as above.
+    bool retryUnansweredAttempt();
 
     void enterReconnecting();
     void applyGaiIpv4Priority();
@@ -303,7 +307,7 @@ private:
     void connectOrStartConnectTimer();
     // The attempt failed with err: another one, through the same proxy, is scheduled (true), or not.
     bool retryThroughProxy(ConnectError err, proxy_retry::FailureKind kind);
-    void recordAttemptError(ConnectError err, bool isResetBeforeAnswer = false);
+    void recordAttemptError(ConnectError err, proxy_retry::Unanswered unanswered = proxy_retry::Unanswered::kNo);
     void endWithLastProxyError();
     void clearCachedConfigIfExhausted(bool isCachedConfigFailure);
     void startFailoverReconnect();

@@ -122,6 +122,11 @@ public:
     // connection ends what it accepted. Set before reconnecting(), read when it is handled.
     virtual bool isResetBeforeServerAnswer() const { return false; }
 
+    // OpenVPN: whether its connection is made (through the proxy, if any) and nothing at all has come from the
+    // VPN server yet. The state at this moment, for an attempt whose time is over; false before each run and
+    // after it. May be called from any thread.
+    virtual bool isAwaitingServerAnswer() const { return false; }
+
 signals:
     void prepared();
     void prepareFailed(ConnectError err);

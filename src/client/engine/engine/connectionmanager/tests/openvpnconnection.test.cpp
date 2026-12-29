@@ -2804,6 +2804,354 @@ void TestOpenVPNConnection::testTcpRecoveryTakesTheNextServer()
     QTRY_VERIFY(m.manager.isDisconnected());
 }
 
+// The same outage, but the proxy neither resets nor answers (live tests E9T, E9N): the attempt ends when the
+// app's own 30 s are over.
+#define TIME_IS_OVER(m)                                                                                      \
+    QVERIFY((m).rig.openVpn.sync());                                                                         \
+    QVERIFY((m).manager.connectingTimer_.isActive());                                                        \
+    QCOMPARE((m).manager.connectingTimer_.interval(), 30 * 1000);                                            \
+    (m).manager.connectingTimer_.stop();                                                                     \
+    (m).manager.onConnectingTimeout()
+
+void TestOpenVPNConnection::testTcpSilenceWaitsAndRetries_data()
+{
+    QTest::addColumn<bool>("isMixed");
+    QTest::newRow("silence only") << false;
+    QTest::newRow("silence and resets in turn") << true;
+}
+
+void TestOpenVPNConnection::testTcpSilenceWaitsAndRetries()
+{
+    QFETCH(bool, isMixed);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    int attempt = 2;
+    QString server;
+    for (int wait : {5000, 10000, 20000, 30000, 30000}) {
+        WAIT_FOR_ATTEMPT(m, attempt);
+        QVERIFY(m.manager.currentConnectionDescr_.ip != server);
+        server = m.manager.currentConnectionDescr_.ip;
+        m.connecting();
+        if (isMixed && attempt % 2 == 1) {
+            m.reset();
+        } else {
+            TIME_IS_OVER(m);
+        }
+        QTRY_VERIFY(m.manager.connectTimer_.isActive());
+        QCOMPARE(m.manager.connectTimer_.interval(), wait);
+        QCOMPARE(m.manager.state_, ConnectionManager::State::kReconnecting);
+        QVERIFY(m.manager.timerReconnection_.isActive());
+        QCOMPARE(m.manager.timerReconnection_.interval(), 60 * 60 * 1000);
+        QVERIFY(!m.manager.connectingTimer_.isActive());
+        QVERIFY(!m.manager.connector_);
+        QCOMPARE(m.factory->count(), attempt);
+        END_THE_WAIT(m);
+        ++attempt;
+    }
+    WAIT_FOR_ATTEMPT(m, attempt);
+    MAKE_CONNECTED(m);
+
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count() + switchToAutoSpy.count(), 0);
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+    for (int i = 0; i < m.factory->count(); ++i) {
+        QCOMPARE(m.factory->protocols[i], types::Protocol(types::Protocol::OPENVPN_TCP));
+        QCOMPARE(m.factory->proxies[i], request.proxySettings);
+    }
+    m.manager.clickDisconnect();
+    QTRY_VERIFY(m.manager.isDisconnected());
+}
+
+void TestOpenVPNConnection::testTcpSilenceRetriesOnlyBeforeTheAnswer_data()
+{
+    QTest::addColumn<QList<QByteArray>>("lines");  // until the time is over
+    QTest::addColumn<bool>("isProxied");
+    QTest::addColumn<bool>("wasConnected");
+    QTest::addColumn<bool>("isRetried");
+    const QByteArray dial = ">STATE:1798530525,TCP_CONNECT,,,,,,";
+    const QByteArray wait = ">STATE:1798530525,WAIT,,,,,,";
+    const QByteArray auth = ">STATE:1798530525,AUTH,,,,,,";
+    using Lines = QList<QByteArray>;
+    QTest::newRow("the server says nothing") << Lines{dial, wait} << true << true << true;
+    QTest::newRow("the server answered") << Lines{dial, wait, auth} << true << true << false;
+    QTest::newRow("the server's first packet")
+        << Lines{dial, wait, ">LOG:1798530525,,TLS: Initial packet from [AF_INET]10.0.0.1:443, sid=daf4a9c9 7f4db629"} << true << true << false;
+    QTest::newRow("something else than the server answers")
+        << Lines{dial, wait, ">LOG:1798530525,W,WARNING: Bad encapsulated packet length from peer (18516), which must be > 0 and <= 1768"}
+        << true << true << false;
+    QTest::newRow("signed in, no settings") << Lines{dial, wait, auth, ">STATE:1798530525,GET_CONFIG,,,,,,"} << true << true << false;
+    QTest::newRow("not through the proxy yet") << Lines{dial} << true << true << false;
+    QTest::newRow("OpenVPN says nothing") << Lines{} << true << true << false;
+    QTest::newRow("no proxy") << Lines{dial, wait} << false << true << false;
+    QTest::newRow("the user's own connect") << Lines{dial, wait} << true << false << false;
+}
+
+void TestOpenVPNConnection::testTcpSilenceRetriesOnlyBeforeTheAnswer()
+{
+    // What is not retried ends as before: after a second attempt, with the question about the automatic mode.
+    QFETCH(QList<QByteArray>, lines);
+    QFETCH(bool, isProxied);
+    QFETCH(bool, wasConnected);
+    QFETCH(bool, isRetried);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, isProxied);
+    int attempt = 1;
+    if (wasConnected) {
+        MAKE_CONNECTED(m);
+        m.reset();
+        attempt = 2;
+    }
+    for (int i = 0; i < 2; ++i, ++attempt) {
+        WAIT_FOR_ATTEMPT(m, attempt);
+        for (const QByteArray &line : lines) {
+            m.rig.openVpn.say(line);
+        }
+        TIME_IS_OVER(m);
+        if (isRetried) {
+            QTRY_VERIFY(m.manager.connectTimer_.isActive());
+            END_THE_WAIT(m);
+        }
+    }
+    if (isRetried) {
+        WAIT_FOR_ATTEMPT(m, attempt);
+        QCOMPARE(disconnectedSpy.count() + switchToAutoSpy.count(), 0);
+        m.manager.clickDisconnect();
+        QTRY_VERIFY(m.manager.isDisconnected());
+        return;
+    }
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(disconnectedSpy.first().first().value<DISCONNECT_REASON>(), DISCONNECTED_ITSELF);
+    QCOMPARE(switchToAutoSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(m.factory->count(), attempt - 1);
+    QVERIFY(!m.manager.connectTimer_.isActive());
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+}
+
+void TestOpenVPNConnection::testTcpSilenceStopsOnPermanentError_data()
+{
+    QTest::addColumn<QString>("failure");
+    QTest::newRow("the proxy wants a login now") << "proxy";
+    QTest::newRow("the VPN server refuses the account") << "account";
+    QTest::newRow("the certificate is refused") << "certificate";
+}
+
+void TestOpenVPNConnection::testTcpSilenceStopsOnPermanentError()
+{
+    QFETCH(QString, failure);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    m.connecting();
+    TIME_IS_OVER(m);
+    QTRY_VERIFY(m.manager.connectTimer_.isActive());
+    if (failure == "proxy") {
+        m.proxy.refuse();
+        END_THE_WAIT(m);
+        QTRY_COMPARE(errorSpy.count(), 1);
+        QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kProxyHandshakeFailed);
+        QCOMPARE(m.factory->count(), 3);
+    } else {
+        // Two attempts, as in any manual connection.
+        END_THE_WAIT(m);
+        for (int attempt : {3, 4}) {
+            WAIT_FOR_ATTEMPT(m, attempt);
+            m.connecting();
+            m.answered();
+            if (failure == "account") {
+                m.rig.openVpn.say(">PASSWORD:Verification Failed: 'Auth'");
+            } else {
+                m.log("N,VERIFY ERROR: depth=0, error=certificate has expired: CN=node1");
+                m.restarts("tls-error");
+            }
+        }
+        QTRY_COMPARE(disconnectedSpy.count(), 1);
+        QCOMPARE(m.factory->count(), 4);
+    }
+    QTRY_VERIFY(m.manager.isDisconnected());
+    QVERIFY(!m.manager.connectTimer_.isActive());
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+}
+
+void TestOpenVPNConnection::testTcpSilenceCancelledByDisconnect_data()
+{
+    QTest::addColumn<QString>("moment");
+    QTest::newRow("while the silent attempt runs") << "attempt";
+    QTest::newRow("while its OpenVPN ends") << "ending";
+    QTest::newRow("during the wait") << "wait";
+}
+
+void TestOpenVPNConnection::testTcpSilenceCancelledByDisconnect()
+{
+    QFETCH(QString, moment);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    m.connecting();
+    TIME_IS_OVER(m);
+    QTRY_VERIFY(m.manager.connectTimer_.isActive());
+    int attempts = 2;
+    if (moment != "wait") {
+        END_THE_WAIT(m);
+        WAIT_FOR_ATTEMPT(m, 3);
+        m.connecting();
+        QVERIFY(m.rig.openVpn.sync());
+        attempts = 3;
+    }
+    if (moment == "ending") {
+        m.rig.openVpn.setEndsOnSigTerm(false);
+        TIME_IS_OVER(m);
+        QVERIFY(m.manager.connector_);
+    }
+    m.manager.clickDisconnect();
+    if (moment == "ending") {
+        QTRY_VERIFY(m.rig.openVpn.count(kSigTerm) >= attempts);
+        m.rig.openVpn.end();
+    }
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(disconnectedSpy.first().first().value<DISCONNECT_REASON>(), DISCONNECTED_BY_USER);
+    QTest::qWait(100);
+    QVERIFY(m.manager.isDisconnected());
+    QVERIFY(!m.manager.connectTimer_.isActive());
+    QVERIFY(!m.manager.connectingTimer_.isActive());
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+    QCOMPARE(m.factory->count(), attempts);
+    QCOMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(errorSpy.count() + switchToAutoSpy.count(), 0);
+}
+
+void TestOpenVPNConnection::testTcpSilenceKeepsOneDeadline_data()
+{
+    QTest::addColumn<bool>("isDuringWait");
+    QTest::newRow("no time for another wait") << false;
+    QTest::newRow("the hour ends during a wait") << true;
+}
+
+void TestOpenVPNConnection::testTcpSilenceKeepsOneDeadline()
+{
+    // No retry starts at or after the hour's end, and no failure moves it.
+    QFETCH(bool, isDuringWait);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    m.connecting();
+    TIME_IS_OVER(m);
+    QTRY_VERIFY(m.manager.connectTimer_.isActive());
+    m.manager.timerReconnection_.start((isDuringWait ? 60 : 9) * 1000);  // as if most of the hour had passed; the next wait is 10 s
+    END_THE_WAIT(m);
+    WAIT_FOR_ATTEMPT(m, 3);
+    m.connecting();
+    TIME_IS_OVER(m);
+    if (isDuringWait) {
+        QTRY_VERIFY(m.manager.connectTimer_.isActive());
+        QCOMPARE(m.manager.timerReconnection_.interval(), 60 * 1000);
+        m.manager.onTimerReconnection();
+    }
+    QTRY_VERIFY(m.manager.isDisconnected());
+    QTest::qWait(50);
+    QCOMPARE(m.factory->count(), 3);
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kTransientTunnelFailure);
+    QCOMPARE(switchToAutoSpy.count() + disconnectedSpy.count(), 0);
+    QVERIFY(!m.manager.connectTimer_.isActive());
+}
+
+void TestOpenVPNConnection::testTcpSilenceIgnoresLateEvents_data()
+{
+    QTest::addColumn<QList<QByteArray>>("lines");  // after the time was over, before OpenVPN ended
+    using Lines = QList<QByteArray>;
+    QTest::newRow("nothing") << Lines{};
+    QTest::newRow("the server answers") << Lines{">STATE:1798530525,AUTH,,,,,,"};
+    QTest::newRow("the proxy resets") << Lines{">LOG:1798530525,N,Connection reset, restarting [0]",
+                                               ">STATE:1798530525,RECONNECTING,connection-reset,,,,,"};
+    QTest::newRow("OpenVPN's own limit, and the wait of a new try")
+        << Lines{">STATE:1798530525,RECONNECTING,server_poll,,,,,", ">STATE:1798530525,TCP_CONNECT,,,,,,", ">STATE:1798530525,WAIT,,,,,,"};
+    QTest::newRow("an error") << Lines{">LOG:1798530525,N,TCP: connect to [AF_INET]10.0.0.1:443 failed: Unknown error"};
+}
+
+void TestOpenVPNConnection::testTcpSilenceIgnoresLateEvents()
+{
+    // What the ended attempt still says neither starts, ends nor delays anything, and the next attempt is judged by
+    // what it says itself.
+    QFETCH(QList<QByteArray>, lines);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    m.connecting();
+    m.rig.openVpn.setEndsOnSigTerm(false);
+    TIME_IS_OVER(m);
+    QTRY_VERIFY(m.rig.openVpn.count(kSigTerm) >= 2);
+    for (const QByteArray &line : lines) {
+        m.rig.openVpn.say(line);
+    }
+    QVERIFY(m.rig.openVpn.sync());
+    QTest::qWait(50);
+    QCOMPARE(m.factory->count(), 2);
+    QVERIFY(!m.manager.connectTimer_.isActive());  // the wait begins when OpenVPN has ended
+    m.rig.openVpn.setEndsOnSigTerm(true);
+    m.rig.openVpn.end();
+    QTRY_VERIFY(m.manager.connectTimer_.isActive());
+    QCOMPARE(m.manager.connectTimer_.interval(), 5000);
+    QCOMPARE(m.factory->count(), 2);
+
+    // The next attempt never gets as far as waiting for the server.
+    END_THE_WAIT(m);
+    WAIT_FOR_ATTEMPT(m, 3);
+    m.state("TCP_CONNECT,,,,,,");
+    TIME_IS_OVER(m);
+    WAIT_FOR_ATTEMPT(m, 4);  // at once: an ordinary first failure
+    QVERIFY(!m.manager.connectTimer_.isActive());
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count() + switchToAutoSpy.count(), 0);
+    m.manager.clickDisconnect();
+    QTRY_VERIFY(m.manager.isDisconnected());
+}
+
+void TestOpenVPNConnection::testAwaitingServerAnswer()
+{
+    // True only from WAIT to the first sign of an answer, asked from another thread than it is written on; a
+    // second run of the same connector begins with false although the first one ended while it waited.
+    RestartRig rig{types::Protocol(types::Protocol::OPENVPN_TCP)};
+    QSignalSpy disconnectedSpy(rig.conn.get(), &IConnection::disconnected);
+    QVERIFY(!rig.conn->isAwaitingServerAnswer());
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    const auto say = [&rig](const QByteArray &line) { rig.openVpn.say(line); return rig.openVpn.sync(); };
+    const QByteArray wait = ">STATE:1798530525,WAIT,,,,,,";
+    for (const QByteArray &answer : {QByteArray(">STATE:1798530525,AUTH,,,,,,"), QByteArray(">STATE:1798530525,EXITING,SIGTERM,,,,,"),
+                                     QByteArray(">LOG:1798530525,,TLS: Initial packet from [AF_INET]10.0.0.1:443, sid=daf4a9c9 7f4db629"),
+                                     QByteArray(">LOG:1798530525,W,WARNING: Bad encapsulated packet length from peer (18516), which must be")}) {
+        QVERIFY(say(">STATE:1798530525,TCP_CONNECT,,,,,,"));
+        QVERIFY(!rig.conn->isAwaitingServerAnswer());
+        QVERIFY(say(wait));
+        QVERIFY(rig.conn->isAwaitingServerAnswer());
+        QVERIFY(say(">LOG:1798530525,I,TCPv4_CLIENT link remote: [AF_INET]10.0.0.1:443"));
+        QVERIFY(rig.conn->isAwaitingServerAnswer());
+        QVERIFY(say(answer));
+        QVERIFY(!rig.conn->isAwaitingServerAnswer());
+    }
+    QVERIFY(say(wait));
+    QVERIFY(rig.conn->isAwaitingServerAnswer());
+    rig.openVpn.end();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QTRY_VERIFY(rig.conn->isFinished());
+    QVERIFY(!rig.conn->isAwaitingServerAnswer());
+
+    rig.conn->isAwaitingServerAnswer_ = true;  // as if the end of the run had not cleared it
+    dial(*rig.conn, rig.protocol);
+    QVERIFY(!rig.conn->isAwaitingServerAnswer());
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 2);
+    QVERIFY(!rig.conn->isAwaitingServerAnswer());
+}
+
 #ifdef Q_OS_WIN
 void TestOpenVPNConnection::testIncompleteKillReplyIsRetried_data()
 {

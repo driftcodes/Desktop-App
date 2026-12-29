@@ -28,16 +28,22 @@ enum class FailureKind {
     kPermanent   // the settings, the login or the proxy have to change; also every unknown reason
 };
 
+// How an OpenVPN TCP attempt that the proxy had accepted ended before the VPN server answered anything.
+enum class Unanswered {
+    kNo,      // it did not: the server had answered, or something else failed
+    kReset,   // the connection was reset (IConnection::isResetBeforeServerAnswer)
+    kSilence  // nothing came until the attempt's time was over (IConnection::isAwaitingServerAnswer)
+};
+
 // isReasonTemporary: what the connector says about the two errors that cover several reasons
 // (IConnection::isProxyFailureTemporary).
-// isResetBeforeAnswer: the proxy accepted the OpenVPN TCP connection and it was reset before the VPN
-// server answered (IConnection::isResetBeforeServerAnswer). Any other failure of the tunnel is not the
-// proxy's.
-inline FailureKind kindOf(ConnectError err, bool isReasonTemporary, bool isResetBeforeAnswer = false)
+// unanswered: such an end is how a proxy that lost its own connection looks from here. Any other failure
+// of the tunnel is not the proxy's.
+inline FailureKind kindOf(ConnectError err, bool isReasonTemporary, Unanswered unanswered = Unanswered::kNo)
 {
     switch (err) {
     case ConnectError::kTransientTunnelFailure:
-        return isResetBeforeAnswer ? FailureKind::kTemporary : FailureKind::kNotProxy;
+        return unanswered == Unanswered::kNo ? FailureKind::kNotProxy : FailureKind::kTemporary;
     case ConnectError::kProxyUnreachable:
     case ConnectError::kSocksUdpNoResponse:
         return FailureKind::kTemporary;

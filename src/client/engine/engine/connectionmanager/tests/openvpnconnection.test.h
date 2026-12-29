@@ -113,6 +113,19 @@ private slots:
     void testTcpRecoveryCancelledByDisconnect();
     void testTcpRecoveryKeepsOneDeadline();
     void testTcpRecoveryTakesTheNextServer();
+    void testTcpSilenceWaitsAndRetries_data();
+    void testTcpSilenceWaitsAndRetries();
+    void testTcpSilenceRetriesOnlyBeforeTheAnswer_data();
+    void testTcpSilenceRetriesOnlyBeforeTheAnswer();
+    void testTcpSilenceStopsOnPermanentError_data();
+    void testTcpSilenceStopsOnPermanentError();
+    void testTcpSilenceCancelledByDisconnect_data();
+    void testTcpSilenceCancelledByDisconnect();
+    void testTcpSilenceKeepsOneDeadline_data();
+    void testTcpSilenceKeepsOneDeadline();
+    void testTcpSilenceIgnoresLateEvents_data();
+    void testTcpSilenceIgnoresLateEvents();
+    void testAwaitingServerAnswer();
 #ifdef Q_OS_WIN
     void testIncompleteKillReplyIsRetried_data();
     void testIncompleteKillReplyIsRetried();

@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-29, silent proxy test)** (section 11.27, at the end). The reviewer approved build #41 (`533675a9`) and put
+**Latest (2026-12-29, silent timeouts corrected)** (section 11.28). The reviewer approved the correction: OpenVPN TCP now
+also keeps trying when the proxy accepts connections and nothing answers. **Next: build #42 and seven targeted tests
+(authorized). If they pass, the Windows part of Phase 3 is complete and the product code is frozen; then the review and the
+Linux test suite, both before a merge.**
+
+**Earlier (2026-12-29, silent proxy test)** (section 11.27, at the end). The reviewer approved build #41 (`533675a9`) and put
 the missed stop command off (low priority). The last targeted test shows a gap: when the proxy accepts connections but nothing
 answers, OpenVPN TCP gives up after two attempts of 30 s and does not come back by itself. No leak; Connect by hand works.
 **Next: the decision on the small correction described there (not written, no build #42 yet), then the Linux test suite before
@@ -3069,6 +3074,36 @@ hour then too. Afterwards: unit tests, a build, and E9T and E9N again.
 that stays open but silent is noticed after 5 minutes only, so E9T ends the old one on purpose. Not tested: the same outage in
 the Automatic firewall mode.
 
+### 11.28 OpenVPN TCP and a proxy that stays silent (2026-12-29)
+
+**The fault** is that of E9T and E9N (end of 11.27): the app's own 30 s limit ended the attempt, was recorded as any tunnel
+failure, and the manual mode ended after the second one.
+
+**Correction, approved by the reviewer.** `proxy_retry::Unanswered` names the three cases that must stay apart: the attempt was
+*reset* before any answer (build #41), nothing came until its time was over (*silence*, new), or *neither*. When the limit is
+reached, `onConnectingTimeout` asks the connector whether it still waits for the server's first answer
+(`IConnection::isAwaitingServerAnswer`), and `retryUnansweredAttempt`, the shared end of both cases, does what build #41 did
+for a reset: 5, 10, 20, 30 s, the one-hour deadline, the same proxy, the location's next server, no question about "Auto".
+Resets and silence in turn are one sequence.
+
+**Only for** a session that was connected before, OpenVPN TCP through the user's proxy, a manually chosen protocol, OpenVPN in
+`WAIT`. The answer is an atomic value written on the connection thread, false before each run and after it. Late words of the
+ended attempt start nothing: its errors are ignored until it is gone, a retired connector's always.
+
+**Unchanged:** the user's own connect, the app's start, the Automatic mode, OpenVPN UDP, no proxy, a limit reached after the
+server's answer, certificate, login and proxy refusals, Disconnect, firewall and DNS, and the single stop command for TCP
+(deferred by the reviewer).
+
+**Known limits.** A VPN server that is down looks the same and is tried for up to an hour too (accepted by the reviewer). The
+first silent attempt after the computer wakes up counts as an ordinary failure; the next one waits. Imported profiles have no
+limit of the app's; what OpenVPN's own 30 s limit does there is as before.
+
+**Checked, without a build (Windows).** The new tests drive the real manager, manual mode and connector with OpenVPN's recorded
+lines and were written first: without the correction all 16 cases that need a retry failed and the 8 that must not be retried
+passed. `connectionmanager` 308, `openvpnconnection` 173 cases, `proxyprotocols`, `connectionattemptstrategy`,
+`emergencyconnectionattemptstrategy`, `ikev2connection`, `wireguardconnection`, `firewallpolicy`, `firewallcontrollerwin`,
+`connectivitydiagnostic`, `proxysettings`, `extraconfig` pass; 23 deliberate breaks, all noticed. Not run here: the Linux suite.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -3085,7 +3120,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-29, after the silent proxy test; supersedes the paragraphs below):** read section 1, section 4's
+**Current (2026-12-29, build #42 authorized; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.28. Work on `phase3/throne-udp`; keep `adc34884` in its history. Build #42
+and seven targeted tests are authorized; build #41 stays available to go back to. No other change to the product, no build #43,
+PR, merge or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
+
+**Earlier (2026-12-29, after the silent proxy test):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.27. Work on `phase3/throne-udp`; keep `adc34884` in its history. Wait for
 the decision on the correction at the end of 11.27 and the user's word: no product code, build #42, PR, merge or upstream sync,
 F2 stays deferred, never cmake or ninja in the local `build/`. The main VPS only with the user at its console and a new

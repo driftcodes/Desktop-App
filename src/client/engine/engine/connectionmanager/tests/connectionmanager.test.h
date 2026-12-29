@@ -292,6 +292,12 @@ private slots:
     void testProxyRetryTcpResetIsNotRemembered();
     void testProxyRetryTcpResetAfterWake_data();
     void testProxyRetryTcpResetAfterWake();
+    void testProxyRetryTcpSilence_data();
+    void testProxyRetryTcpSilence();
+    void testProxyRetryTcpSilenceNotAtFirstConnect_data();
+    void testProxyRetryTcpSilenceNotAtFirstConnect();
+    void testProxyRetryTcpSilenceAfterWake();
+    void testProxyRetryTcpSilenceIgnoresRetiredConnector();
     void testOutageDeadlineKeptWhenCredentialsAskedAgain();
 
 private:

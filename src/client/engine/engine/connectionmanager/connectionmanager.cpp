@@ -444,20 +444,32 @@ void ConnectionManager::onConnectionReconnecting()
     }
 }
 
+bool ConnectionManager::isProxiedTcpRecovery() const
+{
+    return !bIgnoreConnectionErrors_ && (state_ == State::kConnecting || state_ == State::kReconnecting) &&
+           reconnectCause_ != ReconnectCause::Wake && proxyRetry_.wasConnected() && connector_ && isProxiedTcpAttempt();
+}
+
 bool ConnectionManager::handleProxiedTcpRestart()
 {
-    // An attempt to recover a session that was connected; everything else is handled as before.
-    if (bIgnoreConnectionErrors_ || (state_ != State::kConnecting && state_ != State::kReconnecting) ||
-        reconnectCause_ == ReconnectCause::Wake || !proxyRetry_.wasConnected() || !isProxiedTcpAttempt()) {
+    // Everything else is handled as before.
+    if (!isProxiedTcpRecovery()) {
         return false;
     }
     // reconnecting() carries no error, and that of an earlier attempt says nothing about this one.
-    recordAttemptError(ConnectError::kTransientTunnelFailure, connector_->isResetBeforeServerAnswer());
+    recordAttemptError(ConnectError::kTransientTunnelFailure, connector_->isResetBeforeServerAnswer()
+                                                                  ? proxy_retry::Unanswered::kReset
+                                                                  : proxy_retry::Unanswered::kNo);
+    return retryUnansweredAttempt();
+}
+
+bool ConnectionManager::retryUnansweredAttempt()
+{
     // The automatic mode goes on with its next protocol; at the end of its walk handleAttemptFailed() decides.
-    if (!isLastFailureReset_ || attemptStrategy_->isAutomaticMode()) {
+    if (lastFailureUnanswered_ == proxy_retry::Unanswered::kNo || attemptStrategy_->isAutomaticMode()) {
         return false;
     }
-    if (!retryThroughProxy(lastAttemptError_, proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_, isLastFailureReset_))) {
+    if (!retryThroughProxy(lastAttemptError_, proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_, lastFailureUnanswered_))) {
         if (!proxyRetry_.isActive()) {
             return false;
         }
@@ -466,7 +478,7 @@ bool ConnectionManager::handleProxiedTcpRestart()
     }
     // The next attempt takes the location's next server. The failure is the proxy's: neither it nor what
     // failed before it counts towards the end of a manual connection, where the app offers to switch to the
-    // automatic mode. Between two resets, because the last failure of a count does not take another server.
+    // automatic mode. Between two reset() calls, because the last failure of a count does not take another server.
     attemptStrategy_->reset();
     attemptStrategy_->recordFailureAndAdvance(false);
     attemptStrategy_->reset();
@@ -1170,7 +1182,7 @@ void ConnectionManager::handleAttemptFailed(bool bDisconnectConnector)
             if (retryThroughProxy(lastAttemptError_,
                                   proxyRetry_.isAppStart() && lastAttemptError_ == ConnectError::kTransientTunnelFailure
                                       ? proxy_retry::FailureKind::kTemporary
-                                      : proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_, isLastFailureReset_))) {
+                                      : proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_, lastFailureUnanswered_))) {
                 attemptStrategy_->reset();
                 break;
             }
@@ -1456,10 +1468,10 @@ bool ConnectionManager::retryThroughProxy(ConnectError err, proxy_retry::Failure
     return true;
 }
 
-void ConnectionManager::recordAttemptError(ConnectError err, bool isResetBeforeAnswer)
+void ConnectionManager::recordAttemptError(ConnectError err, proxy_retry::Unanswered unanswered)
 {
     lastAttemptError_ = err;
-    isLastFailureReset_ = isResetBeforeAnswer;
+    lastFailureUnanswered_ = unanswered;
     isLastFailureTemporary_ = connector_ && connector_->isProxyFailureTemporary();
 }
 
@@ -1600,7 +1612,9 @@ void ConnectionManager::setFirewallAlwaysOnPlusEnabled(bool isEnabled)
 void ConnectionManager::onConnectingTimeout()
 {
     qCInfo(LOG_CONNECTION) << "Connection timed out";
-    recordAttemptError(ConnectError::kTransientTunnelFailure);
+    // Asked now: ending the attempt changes it. The automatic mode's walk is as before.
+    const bool isSilent = isProxiedTcpRecovery() && !attemptStrategy_->isAutomaticMode() && connector_->isAwaitingServerAnswer();
+    recordAttemptError(ConnectError::kTransientTunnelFailure, isSilent ? proxy_retry::Unanswered::kSilence : proxy_retry::Unanswered::kNo);
     // A cached config with stale credentials starts and configures fine but never completes the
     // handshake, so the failure lands here rather than in onConnectionError(). Run the exhaustion
     // check before the reconnect logic below can reset the attempt counter.
@@ -1608,6 +1622,12 @@ void ConnectionManager::onConnectingTimeout()
     // OpenVPN UDP through SOCKS5 that never got an answer: the relay is the suspect, not the node.
     if (isSocksUdpAttempt() && handleSocksUdpFailure(ConnectError::kSocksUdpNoResponse, true)) {
         return;
+    }
+    if (isSilent) {
+        qCInfo(LOG_CONNECTION) << "Nothing came from the VPN server through the proxy";
+        if (retryUnansweredAttempt()) {
+            return;
+        }
     }
     startFailoverReconnect();
 }
