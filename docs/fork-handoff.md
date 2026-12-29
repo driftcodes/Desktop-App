@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-28, live tests of build #39)** (section 11.26). Build #39 (`d15d0c02`) passed everything on the second
+**Latest (2026-12-29, live tests of build #40)** (section 11.26). Build #40 (`e267b3db`) passed its tests on the second
+VPS and all 26 tests planned for the main VPS, six restarts among them; no leak. It is installed on both. **Next, on
+the user's word: the review of `e267b3db`, which the reviewer has not seen, and the Linux test suite. Both before a
+merge.**
+
+**Earlier (2026-12-28, live tests of build #39)** (section 11.26). Build #39 (`d15d0c02`) passed everything on the second
 VPS. On the main VPS the update from build #35 with Always On and a restart passed too, except that Windows answered two
 strangers' UDP packets with "port unreachable" in the first 31 s. Corrected, not built. **Next, on the user's word:
 build #40, the restart on the main VPS again, then its remaining tests** (the user at its console, a new snapshot). The
@@ -2912,7 +2917,7 @@ device of the machine; its files are unchanged) and the Linux suite.
 runs; the fresh installation with Always On and two restarts again; that login, location latency and a connection
 without a proxy work with Always On on; the remote; SOCKS5 and Always On+ again.
 
-### 11.26 Build #39 live, and the ICMP errors of the first seconds (2026-12-28; not built)
+### 11.26 Build #39 live, the ICMP errors of the first seconds, and build #40 live (2026-12-28 and 29)
 
 **Build #39 (`d15d0c02`), second VPS: no leak.** The update from #38 (its wide permits are gone 5.8 s after the update
 begins, without the app) and two restarts; a fresh installation with Always On and two restarts; first sign-in,
@@ -2956,8 +2961,22 @@ block, and programs on the computer itself are still refused at once. The servic
 put right, an older version's off, off. `start-rules.ps1` finds and removes all 32. **#39's own removal fails with them
 in place** (exit code 1, all 32 stay), hence the version in the installer's variable.
 
-**Still to show with a finished installer:** the update from #39, going back to #39, and the main VPS's restart, where
-strangers' packets arrive by themselves.
+**Build #40 (`e267b3db`, run 52392779675), second VPS: no leak.** The update from #39 with Always On and without the app
+(32 rules 0.4 s after it), two restarts with nobody signed in, back to #39 (its own 20 rules only, its firewall can be
+switched off) and forward again.
+
+**Build #40, main VPS: all 26 planned tests passed, no leak.** 30 runs with 551 checks that nothing gets out, none failed.
+During the restarts the second VPS sent about five UDP packets a second to closed ports: in four starts under Always
+On 4868 arrived and no ICMP error left; in the one start that is open on purpose one did. The six tests with an
+interrupted network or proxy, in which build #35 gave up, now reconnect without help. Local network, local IPv6 and
+name questions stay blocked with Allow LAN off; the SOCKS5 UDP default, its opt-out and the change to TCP work.
+
+**Four of the 30 runs did not pass at first, none through the app:** three times the 2 MB test transfer (Cloudflare answers some
+of the shared VPN addresses with "403"; recorded twice, assumed for the first), once only the extra analysis of the
+recording. All were repeated and passed.
+
+**Open:** the review of `e267b3db`; the Linux suite; the older Stage 4 tests were not repeated with #40 (R5, a sudden
+restart, and E6T among them); ICMPv6 errors with the finished installer.
 
 ## 12. Building locally on Windows (only if the user asks)
 
@@ -2975,7 +2994,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-28, after the tests of build #39; supersedes the paragraphs below):** read section 1, section 4's
+**Current (2026-12-29, after the tests of build #40; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.26. Work on `phase3/throne-udp`; keep `adc34884` in its history. Wait
+for the review of `e267b3db` and the user's word. No build, PR, merge or upstream sync, F2 stays deferred, never cmake
+or ninja in the local `build/`. Run the Linux suite before a merge.
+
+**Earlier (2026-12-28, after the tests of build #39):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.26. Work on `phase3/throne-udp`; keep `adc34884` in its history.
 Build #40 only on the user's word; the main VPS only with the user at its console and a new snapshot. No PR, merge
 or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
