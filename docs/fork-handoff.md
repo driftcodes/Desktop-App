@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-29, build #41 live)** (section 11.27). Build #41 (`533675a9`) passed the reviewer's seven targeted
+**Latest (2026-12-29, silent proxy test)** (section 11.27, at the end). The reviewer approved build #41 (`533675a9`) and put
+the missed stop command off (low priority). The last targeted test shows a gap: when the proxy accepts connections but nothing
+answers, OpenVPN TCP gives up after two attempts of 30 s and does not come back by itself. No leak; Connect by hand works.
+**Next: the decision on the small correction described there (not written, no build #42 yet), then the Linux test suite before
+a merge.**
+
+**Earlier (2026-12-29, build #41 live)** (section 11.27). Build #41 (`533675a9`) passed the reviewer's seven targeted
 tests on the main VPS; no leak. OpenVPN TCP now comes back by itself after Throne's server was gone. It is installed there;
 the second VPS has build #40, whose installer is kept to go back to. **Next: the review of `533675a9` and of these results,
 then the Linux test suite, both before a merge.** Two open questions for the reviewer are at the end of section 11.27.
@@ -3036,8 +3042,32 @@ itself, and redialled through Throne every 2 s until the app's 10 s kill timer e
 next attempt comes up to 10 s later. This part is the same in build #40. OpenVPN UDP sends the stop again at the restart
 (`stopAtRestartPause`); TCP does not.
 
-**Open, for the reviewer:** (1) whether a proxy that stays silent instead of resetting shall be retried too; the live tests
-block Throne's connection at once, an outage that swallows packets was not tested; (2) whether TCP shall repeat the stop as well.
+**The reviewer's answer:** `533675a9` is approved; repeating the stop for TCP is deferred as a low-priority improvement; a
+silent proxy was to be tested once more with build #41, without code changes.
+
+**Silent proxy, build #41, main VPS** (OpenVPN TCP selected by hand, Always On, an outage of 4 minutes). Two runs, both FAIL
+for the recovery; 787 leak checks and 1,597 samples of the public address under protection, none bad; no packet of OpenVPN
+past the proxy.
+
+| Test | What happened |
+|---|---|
+| E9T, our own proxy accepts, grants the request and never answers | two attempts of 30 s each, given up 61 s after the cut |
+| E9N, Throne unchanged, every packet from its server dropped silently | Throne ended the old connection after 19 s, then the same: two attempts of 30 s, given up 80 s after the cut |
+| Both, with the server back | nothing by itself in at least 150 s; Connect by hand: connected after 8 s |
+
+**Cause.** The app's own limit of 30 s (`onConnectingTimeout`, "Connection timed out", OpenVPN still in `WAIT`) comes before
+any message from OpenVPN. It is recorded as `kTransientTunnelFailure` without the reset mark, so `proxy_retry` does not count
+it as the proxy's failure, and the manual mode ends after two failures.
+
+**Proposed, not written, needs the reviewer's and the user's word:** treat that limit like the reset, only for a session that
+was connected before, OpenVPN TCP through the user's proxy, manual mode, and OpenVPN still in `WAIT`; same waits, same proxy,
+same one-hour deadline. To weigh: a VPN server that is down looks the same from here, so the app would keep trying for up to an
+hour then too. Afterwards: unit tests, a build, and E9T and E9N again.
+
+**About the tests.** In E9T the check for silence was wrong at first (it looked for OpenVPN's restart line) and said
+"inconclusive"; corrected and run on the recorded logs, not repeated live. The server sets `ping-restart 300`: a connection
+that stays open but silent is noticed after 5 minutes only, so E9T ends the old one on purpose. Not tested: the same outage in
+the Automatic firewall mode.
 
 ## 12. Building locally on Windows (only if the user asks)
 
@@ -3055,7 +3085,13 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-29, after the tests of build #41; supersedes the paragraphs below):** read section 1, section 4's
+**Current (2026-12-29, after the silent proxy test; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.27. Work on `phase3/throne-udp`; keep `adc34884` in its history. Wait for
+the decision on the correction at the end of 11.27 and the user's word: no product code, build #42, PR, merge or upstream sync,
+F2 stays deferred, never cmake or ninja in the local `build/`. The main VPS only with the user at its console and a new
+snapshot when a test restarts it or can lock it out. Run the Linux suite before a merge.
+
+**Earlier (2026-12-29, after the tests of build #41):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.27. Work on `phase3/throne-udp`; keep `adc34884` in its history. Wait for
 the review of `533675a9` and the user's word: no build #42, PR, merge or upstream sync, F2 stays deferred, never cmake or
 ninja in the local `build/`. The main VPS only with the user at its console and a new snapshot when a test restarts it or can
