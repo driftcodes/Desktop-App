@@ -100,7 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-29, silent timeouts corrected)** (section 11.28). The reviewer approved the correction: OpenVPN TCP now
+**Latest (2026-12-29, build #42 live)** (section 11.28). Build #42 (`f9278b37`) passed the reviewer's seven targeted tests on
+the main VPS; no leak. OpenVPN TCP now also comes back by itself after a proxy that stays silent. **The Windows part of Phase 3
+is complete and the product code is frozen. Next: the review of `f9278b37` and of these results, then the Linux test suite,
+both before a merge.** The main VPS has build #42, build #41's installer is kept there; the second VPS has build #40.
+
+**Earlier (2026-12-29, silent timeouts corrected)** (section 11.28). The reviewer approved the correction: OpenVPN TCP now
 also keeps trying when the proxy accepts connections and nothing answers. **Next: build #42 and seven targeted tests
 (authorized). If they pass, the Windows part of Phase 3 is complete and the product code is frozen; then the review and the
 Linux test suite, both before a merge.**
@@ -3104,6 +3109,16 @@ passed. `connectionmanager` 308, `openvpnconnection` 173 cases, `proxyprotocols`
 `emergencyconnectionattemptstrategy`, `ikev2connection`, `wireguardconnection`, `firewallpolicy`, `firewallcontrollerwin`,
 `connectivitydiagnostic`, `proxysettings`, `extraconfig` pass; 23 deliberate breaks, all noticed. Not run here: the Linux suite.
 
+**Build #42** (run 52545289384, `f9278b37`): successful, 22 of 22 test programs. Installer SHA-256
+`bfb02e6dc874d1896864a404a45e890866ccdd56891401708bd08c4a39ad9991`.
+
+**Live, main VPS, all seven PASS:** E9T (own silent proxy, 4 minutes, Always On; back by itself 73 s after the end), E9N (real
+silent packet loss, Always On; 29 s), E9A (the same with the Automatic firewall; 29 s), E7N (Disconnect in the wait and during a
+silent attempt: OpenVPN gone after 1 s, nothing dialed again), E6T-LONG (resets; 10 s), E8T (refused proxy login: the retries
+end), E6U-LONG (UDP; 11 s). Waits 5, 10, 20, 30 s as designed, TCP stayed TCP. 1,428 leak checks, 0 failed; 3,626 address samples
+under protection, never the real one; no OpenVPN attempt past the proxy. E8T's first run is a HARNESS_ERROR and does not count:
+the test program could not replace a control file that its own proxy was reading. Corrected and repeated.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -3120,7 +3135,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-29, build #42 authorized; supersedes the paragraphs below):** read section 1, section 4's
+**Current (2026-12-29, build #42 tested; supersedes the paragraphs below):** read section 1, section 4's first "Latest"
+paragraph and sections 11.21 to 11.28. The product code is frozen at `f9278b37` on `phase3/throne-udp`; keep `adc34884` in its
+history. No change to the product, no build #43, PR, merge or upstream sync without a new word; F2 and the missed stop command
+stay deferred; never cmake or ninja in the local `build/`. Open: the review of `f9278b37`, then the Linux suite before a merge.
+
+**Earlier (2026-12-29, build #42 authorized):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.28. Work on `phase3/throne-udp`; keep `adc34884` in its history. Build #42
 and seven targeted tests are authorized; build #41 stays available to go back to. No other change to the product, no build #43,
 PR, merge or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
