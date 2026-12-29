@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "api_responses/servercredentials.h"
+#include "engine/connectionmanager/attemptstrategy/manualconnectionattemptstrategy.h"
 #include "engine/connectionmanager/connectionmanager.h"
 #include "engine/connectionmanager/connectors/openvpn/makeovpnfile.h"
 #include "engine/connectionmanager/connectors/openvpn/openvpnconnection.h"
@@ -22,6 +23,7 @@
 #include "engine/customconfigs/ovpnroutingpolicy.h"
 #include "engine/dns/dnsconfigurator.h"
 #include "engine/firewall/firewallpolicy.h"
+#include "engine/locationsmodel/mutablelocationinfo.h"
 #include "extraconfig_mock.h"
 #include "fakes.h"
 #include "types/enums.h"
@@ -2379,6 +2381,427 @@ void TestOpenVPNConnection::testManagerStopDuringCleanupFinishes()
     QCOMPARE(m.rig.backend->count(HelperCommand::executeOpenVPN), 1);
     QCOMPARE(m.rig.backend->count(HelperCommand::executeTaskKill), isLaunch ? 0 : 1);
     QVERIFY(m.manager.isDisconnected());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// OpenVPN TCP through the user's proxy, whose own connection is gone for a while (live tests E6T, E6T-AO):
+// the proxy accepts each connection and resets it about two seconds later, before the VPN server says
+// anything. The app's ConnectionManager, the manual mode and the real connector; the proxy, the helper and
+// OpenVPN are scripted.
+// ---------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// A SOCKS5 proxy as far as the app's check of it goes: it answers the greeting.
+class GreetingSocksProxy
+{
+public:
+    GreetingSocksProxy()
+    {
+        QObject::connect(&server_, &QTcpServer::newConnection, &server_, [this]() {
+            QTcpSocket *socket = server_.nextPendingConnection();
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket]() {
+                socket->readAll();
+                socket->write(reply_);
+            });
+        });
+    }
+    bool listen() { return server_.listen(QHostAddress::LocalHost, 0); }
+    quint16 port() const { return server_.serverPort(); }
+    // "None of your methods": it wants a login now.
+    void refuse() { reply_ = QByteArray("\x05\xff", 2); }
+
+private:
+    QTcpServer server_;
+    QByteArray reply_ = QByteArray("\x05\x00", 2);
+};
+
+struct TcpRecoveryRig
+{
+    class Factory : public FakeConnectionFactory
+    {
+    public:
+        explicit Factory(RestartRig &rig) : rig_(rig) {}
+        IConnection *createConnection(types::Protocol protocol, QObject *parent, const ConnectRequest &request) override
+        {
+            protocols << protocol;
+            proxies << request.proxySettings;
+            OpenVpnSessionParams params = makeSessionParams();
+            params.proxySettings = request.proxySettings;
+            last = new OpenVPNConnection(parent, &rig_.helper, protocol, params);
+#ifndef Q_OS_WIN
+            TestOpenVPNConnection::useManagementSocket(*last, rig_.openVpn.socketPath());
+#endif
+            return last;
+        }
+        int count() const { return protocols.count(); }
+
+        QPointer<OpenVPNConnection> last;
+        QList<types::Protocol> protocols;
+        QList<types::ProxySettings> proxies;
+
+    private:
+        RestartRig &rig_;
+    };
+
+    // The user's own choice of OpenVPN TCP, on a location with three servers.
+    class ManualTcp : public IConnectionAttemptStrategyFactory
+    {
+    public:
+        IConnectionAttemptStrategy *createStrategy(QSharedPointer<locationsmodel::BaseLocationInfo>, const types::ConnectionSettings &,
+                                                   const api_responses::PortMap &, const types::ProxySettings &, const QString &, bool,
+                                                   bool, bool, bool) override
+        {
+            QVector<QSharedPointer<const locationsmodel::BaseNode>> nodes;
+            for (int i = 1; i <= 3; ++i) {
+                const QString ip = QString("10.0.0.%1").arg(i);
+                nodes << QSharedPointer<const locationsmodel::BaseNode>(
+                    new locationsmodel::ApiLocationNode({ip, ip, ip}, QString("node%1").arg(i), 1, "key", false, 100 + i));
+            }
+            api_responses::PortItem item;
+            item.protocol = types::Protocol::OPENVPN_TCP;
+            item.heading = "TCP";
+            item.use = "ip";
+            item.ports = {443};
+            api_responses::PortMap portMap;
+            portMap.items() << item;
+            return new ManualConnectionAttemptStrategy(
+                QSharedPointer<locationsmodel::MutableLocationInfo>::create(LocationID::createApiLocationId(1, "City", "Nick"), "Location",
+                                                                            nodes, 0, "dns.host", ""),
+                types::ConnectionSettings(types::Protocol::OPENVPN_TCP, 443, false), portMap, "");
+        }
+    };
+
+    TcpRecoveryRig()
+        : rig(types::Protocol::OPENVPN_TCP),
+          factory(new Factory(rig)),
+          dns(nullptr, &rig.helper, new FakePlatformPolicy(), new FakeCtrldManager()),
+          manager(nullptr, &network, &dns, factory, new FakePlatformPolicy(), new ManualTcp(), new FakeSleepEvents())
+    {
+        rig.openVpn.setEndsOnSigTerm(true);
+    }
+    ~TcpRecoveryRig() { rig.backend->release(); }
+
+    void state(const QByteArray &fields) { rig.openVpn.say(">STATE:1798530525," + fields); }
+    void log(const QByteArray &text) { rig.openVpn.say(">LOG:1798530525," + text); }
+    void connecting()
+    {
+        state("TCP_CONNECT,,,,,,");
+        state("WAIT,,,,,,");
+    }
+    void answered()
+    {
+        state("AUTH,,,,,,");
+        log(",TLS: Initial packet from [AF_INET]10.0.0.1:443, sid=daf4a9c9 7f4db629");
+    }
+    // OpenVPN reports the end of its connection and pauses before it dials again by itself.
+    void restarts(const QByteArray &reason)
+    {
+        log("I,SIGUSR1[soft," + reason + "] received, process restarting");
+        state("RECONNECTING," + reason + ",,,,,");
+        rig.openVpn.say(kHoldLine);
+    }
+    void reset()
+    {
+        log("N,Connection reset, restarting [0]");
+        restarts("connection-reset");
+    }
+
+    RestartRig rig;
+    GreetingSocksProxy proxy;
+    FakeNetworkDetectionManager network;
+    Factory *factory;  // the manager's
+    DnsConfigurator dns;
+    ConnectionManager manager;
+};
+
+AdapterGatewayInfo tunnelAdapter()
+{
+    AdapterGatewayInfo info;
+    info.setAdapterName("tun0");
+    info.addGatewayIp(types::IpAddress("10.0.0.1"));
+    return info;
+}
+
+} // namespace
+
+#define START_TCP_SESSION(m, isProxied)                                                                      \
+    QVERIFY((m).proxy.listen());                                                                             \
+    QVERIFY2((m).rig.openVpn.listen(), qPrintable((m).rig.openVpn.errorString()));                           \
+    (m).rig.backend->setPort((m).rig.openVpn.port());                                                        \
+    ConnectRequest request;                                                                                  \
+    request.bli = QSharedPointer<FakeLocationInfo>::create();                                                \
+    if (isProxied) {                                                                                         \
+        request.proxySettings = types::ProxySettings(PROXY_OPTION_SOCKS, "127.0.0.1", (m).proxy.port(), "", ""); \
+    }                                                                                                        \
+    QSignalSpy errorSpy(&(m).manager, &ConnectionManager::errorDuringConnection);                            \
+    QSignalSpy disconnectedSpy(&(m).manager, &ConnectionManager::disconnected);                              \
+    /* The window answers this one with "Manual connection mode failed. Switch to Auto?" */                  \
+    QSignalSpy switchToAutoSpy(&(m).manager, &ConnectionManager::protocolStatusChanged);                     \
+    (m).manager.clickConnect(request);                                                                       \
+    QTRY_COMPARE((m).rig.openVpn.count(kRelease), 1)
+
+#define MAKE_CONNECTED(m)                                                                                    \
+    (m).connecting();                                                                                        \
+    (m).answered();                                                                                          \
+    QVERIFY((m).rig.openVpn.sync());                                                                         \
+    emit (m).factory->last->connected(tunnelAdapter());                                                      \
+    QTRY_COMPARE((m).manager.state_, ConnectionManager::State::kConnected)
+
+// The next OpenVPN process is released: attempt number `number` of the session dials.
+#define WAIT_FOR_ATTEMPT(m, number)                                                                          \
+    QTRY_COMPARE((m).factory->count(), number);                                                              \
+    QTRY_COMPARE((m).rig.openVpn.connectionCount(), number);                                                 \
+    QTRY_VERIFY((m).rig.openVpn.count(kRelease) >= number)
+
+// The wait runs out.
+#define END_THE_WAIT(m)                                                                                      \
+    QVERIFY((m).manager.connectTimer_.isActive());                                                           \
+    (m).manager.connectTimer_.stop();                                                                        \
+    (m).manager.onConnectTrigger()
+
+void TestOpenVPNConnection::testTcpRecoveryWaitsAndRetries()
+{
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+
+    m.reset();  // the outage begins; the first attempt follows at once, as before
+    int attempt = 2;
+    for (int wait : {5000, 10000, 20000, 30000, 30000}) {
+        WAIT_FOR_ATTEMPT(m, attempt);
+        m.connecting();
+        m.reset();
+        QTRY_VERIFY(m.manager.connectTimer_.isActive());
+        QCOMPARE(m.manager.connectTimer_.interval(), wait);
+        QCOMPARE(m.manager.state_, ConnectionManager::State::kReconnecting);
+        QVERIFY(m.manager.timerReconnection_.isActive());
+        QVERIFY(!m.manager.connector_);
+        QCOMPARE(m.factory->count(), attempt);
+        END_THE_WAIT(m);
+        ++attempt;
+    }
+    WAIT_FOR_ATTEMPT(m, attempt);
+    MAKE_CONNECTED(m);
+
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+    QCOMPARE(switchToAutoSpy.count(), 0);
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+    for (int i = 0; i < m.factory->count(); ++i) {
+        QCOMPARE(m.factory->protocols[i], types::Protocol(types::Protocol::OPENVPN_TCP));
+        QCOMPARE(m.factory->proxies[i], request.proxySettings);
+    }
+    m.manager.clickDisconnect();
+    QTRY_VERIFY(m.manager.isDisconnected());
+}
+
+void TestOpenVPNConnection::testTcpRecoveryRetriesOnlySilentResets_data()
+{
+    QTest::addColumn<QList<QByteArray>>("lines");  // after the proxy accepted the connection
+    QTest::addColumn<QByteArray>("reason");
+    QTest::addColumn<bool>("isProxied");
+    QTest::addColumn<bool>("wasConnected");
+    QTest::addColumn<bool>("isRetried");
+    const QByteArray wait = ">STATE:1798530525,WAIT,,,,,,";
+    const QByteArray auth = ">STATE:1798530525,AUTH,,,,,,";
+    const QByteArray resetLine = ">LOG:1798530525,N,Connection reset, restarting [0]";
+    using Lines = QList<QByteArray>;
+    QTest::newRow("reset, the server said nothing") << Lines{wait, resetLine} << QByteArray("connection-reset") << true << true << true;
+    QTest::newRow("reset after the server's answer") << Lines{wait, auth, resetLine} << QByteArray("connection-reset") << true << true << false;
+    QTest::newRow("reset after the server's first packet")
+        << Lines{wait, ">LOG:1798530525,,TLS: Initial packet from [AF_INET]10.0.0.1:443, sid=daf4a9c9 7f4db629", resetLine}
+        << QByteArray("connection-reset") << true << true << false;
+    QTest::newRow("something else than the server answers")
+        << Lines{wait, ">LOG:1798530525,W,WARNING: Bad encapsulated packet length from peer (18516), which must be > 0 and <= 1768", resetLine}
+        << QByteArray("connection-reset") << true << true << false;
+    QTest::newRow("certificate")
+        << Lines{wait, auth, ">LOG:1798530525,N,VERIFY ERROR: depth=0, error=certificate has expired: CN=node1",
+                 ">LOG:1798530525,N,TLS Error: TLS handshake failed"}
+        << QByteArray("tls-error") << true << true << false;
+    QTest::newRow("the proxy refuses") << Lines{">LOG:1798530525,N,recv_socks_reply: Socks proxy returned bad reply"}
+                                       << QByteArray("socks-error") << true << true << false;
+    QTest::newRow("another reason than a reset") << Lines{wait} << QByteArray("ping-restart") << true << true << false;
+    QTest::newRow("no proxy") << Lines{wait, resetLine} << QByteArray("connection-reset") << false << true << false;
+    QTest::newRow("the user's own connect") << Lines{wait, resetLine} << QByteArray("connection-reset") << true << false << false;
+}
+
+void TestOpenVPNConnection::testTcpRecoveryRetriesOnlySilentResets()
+{
+    // What is not retried ends as before: after a second attempt, with the question about the automatic mode.
+    QFETCH(QList<QByteArray>, lines);
+    QFETCH(QByteArray, reason);
+    QFETCH(bool, isProxied);
+    QFETCH(bool, wasConnected);
+    QFETCH(bool, isRetried);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, isProxied);
+    int attempt = 1;
+    if (wasConnected) {
+        MAKE_CONNECTED(m);
+        m.reset();
+        attempt = 2;
+    }
+    for (int i = 0; i < 2; ++i, ++attempt) {
+        WAIT_FOR_ATTEMPT(m, attempt);
+        m.state("TCP_CONNECT,,,,,,");
+        for (const QByteArray &line : lines) {
+            m.rig.openVpn.say(line);
+        }
+        m.restarts(reason);
+        if (isRetried) {
+            QTRY_VERIFY(m.manager.connectTimer_.isActive());
+            END_THE_WAIT(m);
+        }
+    }
+    if (isRetried) {
+        WAIT_FOR_ATTEMPT(m, attempt);
+        QCOMPARE(disconnectedSpy.count() + switchToAutoSpy.count(), 0);
+        m.manager.clickDisconnect();
+        QTRY_VERIFY(m.manager.isDisconnected());
+        return;
+    }
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(disconnectedSpy.first().first().value<DISCONNECT_REASON>(), DISCONNECTED_ITSELF);
+    QCOMPARE(switchToAutoSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(m.factory->count(), attempt - 1);
+    QVERIFY(!m.manager.connectTimer_.isActive());
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+}
+
+void TestOpenVPNConnection::testTcpRecoveryStopsOnPermanentError_data()
+{
+    QTest::addColumn<bool>("isProxyRefusal");
+    QTest::newRow("the proxy wants a login now") << true;
+    QTest::newRow("the VPN server refuses the account") << false;
+}
+
+void TestOpenVPNConnection::testTcpRecoveryStopsOnPermanentError()
+{
+    QFETCH(bool, isProxyRefusal);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    m.connecting();
+    m.reset();
+    QTRY_VERIFY(m.manager.connectTimer_.isActive());
+    if (isProxyRefusal) {
+        m.proxy.refuse();
+        END_THE_WAIT(m);
+        QTRY_COMPARE(errorSpy.count(), 1);
+        QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kProxyHandshakeFailed);
+        QCOMPARE(m.factory->count(), 3);
+    } else {
+        // Two attempts, as in any manual connection that asks for no credentials.
+        END_THE_WAIT(m);
+        for (int attempt : {3, 4}) {
+            WAIT_FOR_ATTEMPT(m, attempt);
+            m.connecting();
+            m.answered();
+            m.rig.openVpn.say(">PASSWORD:Verification Failed: 'Auth'");
+        }
+        QTRY_COMPARE(disconnectedSpy.count(), 1);
+        QCOMPARE(m.factory->count(), 4);
+    }
+    QTRY_VERIFY(m.manager.isDisconnected());
+    QVERIFY(!m.manager.connectTimer_.isActive());
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+}
+
+void TestOpenVPNConnection::testTcpRecoveryCancelledByDisconnect_data()
+{
+    QTest::addColumn<bool>("isDialing");
+    QTest::newRow("during the wait") << false;
+    QTest::newRow("while the retry dials") << true;
+}
+
+void TestOpenVPNConnection::testTcpRecoveryCancelledByDisconnect()
+{
+    QFETCH(bool, isDialing);
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    m.connecting();
+    m.reset();
+    QTRY_VERIFY(m.manager.connectTimer_.isActive());
+    int attempts = 2;
+    if (isDialing) {
+        END_THE_WAIT(m);
+        WAIT_FOR_ATTEMPT(m, 3);
+        m.connecting();
+        QVERIFY(m.rig.openVpn.sync());
+        attempts = 3;
+    }
+    m.manager.clickDisconnect();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(disconnectedSpy.first().first().value<DISCONNECT_REASON>(), DISCONNECTED_BY_USER);
+    QTest::qWait(100);
+    QVERIFY(m.manager.isDisconnected());
+    QVERIFY(!m.manager.connectTimer_.isActive());
+    QVERIFY(!m.manager.timerReconnection_.isActive());
+    QCOMPARE(m.factory->count(), attempts);
+    QCOMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(errorSpy.count() + switchToAutoSpy.count(), 0);
+}
+
+void TestOpenVPNConnection::testTcpRecoveryKeepsOneDeadline()
+{
+    // No retry starts at or after the hour's end, and no failure moves it.
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    m.connecting();
+    m.reset();
+    QTRY_VERIFY(m.manager.connectTimer_.isActive());
+    m.manager.timerReconnection_.start(9 * 1000);  // as if most of the hour had passed; the next wait is 10 s
+    END_THE_WAIT(m);
+    WAIT_FOR_ATTEMPT(m, 3);
+    m.connecting();
+    m.reset();
+    QTRY_VERIFY(m.manager.isDisconnected());
+    QCOMPARE(m.factory->count(), 3);
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kTransientTunnelFailure);
+    QCOMPARE(switchToAutoSpy.count() + disconnectedSpy.count(), 0);
+    QVERIFY(!m.manager.connectTimer_.isActive());
+}
+
+void TestOpenVPNConnection::testTcpRecoveryTakesTheNextServer()
+{
+    // One server may be the one that is gone. Also after a failure of another kind, which does not add up
+    // with the resets to the end of the connection.
+    TcpRecoveryRig m;
+    START_TCP_SESSION(m, true);
+    MAKE_CONNECTED(m);
+    m.reset();
+    WAIT_FOR_ATTEMPT(m, 2);
+    QString server = m.manager.currentConnectionDescr_.ip;
+    for (int attempt : {2, 3, 4, 5}) {
+        WAIT_FOR_ATTEMPT(m, attempt);
+        if (attempt > 2) {
+            QVERIFY(m.manager.currentConnectionDescr_.ip != server);
+            server = m.manager.currentConnectionDescr_.ip;
+        }
+        m.connecting();
+        if (attempt == 3) {
+            m.answered();
+            m.reset();  // not retried by the wait, but it is the first of its kind: the next one follows at once
+            continue;
+        }
+        m.reset();
+        QTRY_VERIFY(m.manager.connectTimer_.isActive());
+        END_THE_WAIT(m);
+    }
+    WAIT_FOR_ATTEMPT(m, 6);
+    QCOMPARE(disconnectedSpy.count() + errorSpy.count() + switchToAutoSpy.count(), 0);
+    m.manager.clickDisconnect();
+    QTRY_VERIFY(m.manager.isDisconnected());
 }
 
 #ifdef Q_OS_WIN

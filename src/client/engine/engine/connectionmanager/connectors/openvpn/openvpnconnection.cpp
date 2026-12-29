@@ -662,6 +662,7 @@ void OpenVPNConnection::run()
 {
     BIND_CRASH_HANDLER_FOR_THREAD();
     isEndedByHelperRecovery_ = false;
+    isResetBeforeServerAnswer_ = false;
 #ifdef Q_OS_WIN
     // NOTE: The emergency connect OpenVPN server is old-old and generates data packets not supported by the DCO driver.
     // DCO cannot carry OpenVPN's proxy support, so a proxied attempt always uses the regular adapter.
@@ -1179,6 +1180,9 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
         }
         else if (serverReply.startsWith(">STATE:", Qt::CaseInsensitive))
         {
+            // >STATE:<time>,<name>,<detail>,... WAIT: connected, waiting for the server's first answer.
+            const bool wasAwaitingServer = stateVariables_.isAwaitingServer;
+            stateVariables_.isAwaitingServer = serverReply.section(',', 1, 1) == "WAIT";
             if (serverReply.contains("CONNECTED,SUCCESS", Qt::CaseInsensitive))
             {
 #ifdef Q_OS_WIN
@@ -1258,11 +1262,19 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                     // leaves the connector alone.
                     armKillTimer();
                 }
+                isResetBeforeServerAnswer_ = wasAwaitingServer && isProxyForwarded() &&
+                                             descr_.protocol == types::Protocol::OPENVPN_TCP &&
+                                             serverReply.section(',', 2, 2) == "connection-reset";
                 emit reconnecting();
             }
         }
         else if (serverReply.startsWith(">LOG:", Qt::CaseInsensitive))
         {
+            // Something answered: the server, or what is no OpenVPN server (OpenVPN then reports a reset too).
+            if (serverReply.contains("TLS: Initial packet from") || serverReply.contains("Bad encapsulated packet length from peer"))
+            {
+                stateVariables_.isAwaitingServer = false;
+            }
             QString relayIp;
             uint relayPort = 0;
             if (isSocksUdpForwarded() && getCurrentState() != STATUS_CONNECTED && parseSocksUdpRelayLine(serverReply, relayIp, relayPort))

@@ -30,9 +30,14 @@ enum class FailureKind {
 
 // isReasonTemporary: what the connector says about the two errors that cover several reasons
 // (IConnection::isProxyFailureTemporary).
-inline FailureKind kindOf(ConnectError err, bool isReasonTemporary)
+// isResetBeforeAnswer: the proxy accepted the OpenVPN TCP connection and it was reset before the VPN
+// server answered (IConnection::isResetBeforeServerAnswer). Any other failure of the tunnel is not the
+// proxy's.
+inline FailureKind kindOf(ConnectError err, bool isReasonTemporary, bool isResetBeforeAnswer = false)
 {
     switch (err) {
+    case ConnectError::kTransientTunnelFailure:
+        return isResetBeforeAnswer ? FailureKind::kTemporary : FailureKind::kNotProxy;
     case ConnectError::kProxyUnreachable:
     case ConnectError::kSocksUdpNoResponse:
         return FailureKind::kTemporary;
@@ -104,6 +109,7 @@ public:
     // The reason of the last failure, to end with.
     ConnectError lastError() const { return lastError_; }
     bool isAppStart() const { return isAppStart_; }
+    bool wasConnected() const { return wasConnected_; }
 
     // Whether the retries end, without a new attempt: a connection with the new settings is started the
     // way it always is, by the user or by what the app does for them.

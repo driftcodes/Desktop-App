@@ -286,6 +286,12 @@ private slots:
     void testProxyRetrySurvivesSleep();
     void testProxyRetryConnectedClearsOutage();
     void testProxyRetryNotWithoutProxy();
+    void testProxyRetryTcpReset_data();
+    void testProxyRetryTcpReset();
+    void testProxyRetryTcpResetNotAtAppStart();
+    void testProxyRetryTcpResetIsNotRemembered();
+    void testProxyRetryTcpResetAfterWake_data();
+    void testProxyRetryTcpResetAfterWake();
     void testOutageDeadlineKeptWhenCredentialsAskedAgain();
 
 private:

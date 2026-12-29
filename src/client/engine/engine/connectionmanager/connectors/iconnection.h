@@ -117,6 +117,11 @@ public:
     // reported, read when it is handled. An unknown reason is not temporary.
     virtual bool isProxyFailureTemporary() const { return false; }
 
+    // OpenVPN TCP through the user's proxy: whether the last reconnecting() means that the connection was
+    // reset while the VPN server had not answered at all, which is how a proxy that has lost its own
+    // connection ends what it accepted. Set before reconnecting(), read when it is handled.
+    virtual bool isResetBeforeServerAnswer() const { return false; }
+
 signals:
     void prepared();
     void prepareFailed(ConnectError err);

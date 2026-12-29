@@ -100,7 +100,11 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-29, live tests of build #40)** (section 11.26). Build #40 (`e267b3db`) passed its tests on the second
+**Latest (2026-12-29, OpenVPN TCP recovery)** (section 11.27). The reviewer accepted build #40's results. Its one failure,
+OpenVPN TCP staying off after Throne's server was gone for a minute, is corrected. **Next: build #41 and seven targeted
+tests (authorized); then the review and the Linux test suite, both before a merge.**
+
+**Earlier (2026-12-29, live tests of build #40)** (section 11.26). Build #40 (`e267b3db`) passed its tests on the second
 VPS and all 26 tests planned for the main VPS, six restarts among them; no leak. It is installed on both. **Next, on
 the user's word: the review of `e267b3db`, which the reviewer has not seen, and the Linux test suite. Both before a
 merge.**
@@ -2975,8 +2979,38 @@ name questions stay blocked with Allow LAN off; the SOCKS5 UDP default, its opt-
 of the shared VPN addresses with "403"; recorded twice, assumed for the first), once only the extra analysis of the
 recording. All were repeated and passed.
 
-**Open:** the review of `e267b3db`; the Linux suite; the older Stage 4 tests were not repeated with #40 (R5, a sudden
-restart, and E6T among them); ICMPv6 errors with the finished installer.
+**Open then:** the review of `e267b3db`; the Linux suite; the older Stage 4 tests (R5 and E6T among them: 11.27); ICMPv6
+errors with the finished installer.
+
+### 11.27 The last tests of build #40, and OpenVPN TCP finds its way back (2026-12-29)
+
+**Build #40, main VPS, 13 more runs, no leak** (301 checks, 3,349 samples of the public address). R5, the sudden restart:
+passed. The profile in Throne changed to one whose server is a *name*, eight combinations (tunnel off or up, OpenVPN UDP or
+TCP, Throne's Direct DNS plain or encrypted): passed. **E6T and E6T-AO failed:** with Throne's server out of reach for a
+minute, OpenVPN TCP gave up about 7 s after the break and stayed off, without a leak. The reviewer accepted the rest.
+
+**Cause.** Throne accepts the connection and resets it about 2 s later. OpenVPN reports `RECONNECTING,connection-reset`
+while still in `WAIT`, the connector passes on `reconnecting()` without an error, and `proxy_retry` never saw it. The
+manual mode ends after two failures and offers "Switch to Auto" (inherited from the official app).
+
+**Correction.** The connector says whether a restart was such a reset (`IConnection::isResetBeforeServerAnswer`): OpenVPN
+TCP through the user's proxy, state `WAIT`, reason `connection-reset`, and no sign of an answer, be it the server's first
+packet or bytes that are not OpenVPN's. `ConnectionManager::handleProxiedTcpRestart` then waits 5, 10, 20, 30 s through the
+same proxy under the same one-hour deadline, for a session that was connected before. Each attempt takes the location's next
+server and does not count towards the end of the manual mode, so its question does not appear. In Automatic mode the walk
+goes on at once and waits only when it is over. `kTransientTunnelFailure` as such is still not the proxy's failure.
+
+**Unchanged:** no proxy, OpenVPN UDP, the user's own connect, the app's start, a restart after the server's answer,
+certificate, login and proxy refusals, Disconnect, firewall and DNS.
+
+**Known limits.** A proxy that accepts the connection and then stays *silent* ends in the 30 s connect timeout; two in a row
+still end a manual connection. At the app's start (Always On) the reset is not retried either. Both are outside what was asked.
+
+**Checked, without a build (Windows).** The new tests drive the real manager, manual mode and connector with OpenVPN's
+recorded lines; before the correction they failed where E6T did. `connectionmanager` 296, `openvpnconnection` 148 cases,
+`proxyprotocols`, `connectionattemptstrategy`, `emergencyconnectionattemptstrategy`, `ikev2connection`, `wireguardconnection`,
+`firewallpolicy`, `firewallcontrollerwin`, `connectivitydiagnostic`, `proxysettings`, `extraconfig` pass; 15 deliberate
+breaks, all noticed. Not run here: the Linux suite.
 
 ## 12. Building locally on Windows (only if the user asks)
 
@@ -2994,10 +3028,10 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-29, after the tests of build #40; supersedes the paragraphs below):** read section 1, section 4's
-first "Latest" paragraph and sections 11.21 to 11.26. Work on `phase3/throne-udp`; keep `adc34884` in its history. Wait
-for the review of `e267b3db` and the user's word. No build, PR, merge or upstream sync, F2 stays deferred, never cmake
-or ninja in the local `build/`. Run the Linux suite before a merge.
+**Current (2026-12-29, build #41 authorized; supersedes the paragraphs below):** read section 1, section 4's
+first "Latest" paragraph and sections 11.21 to 11.27. Work on `phase3/throne-udp`; keep `adc34884` in its history.
+Build #41 and seven targeted tests of the TCP recovery are authorized; build #40 stays available to go back to. No PR,
+merge or upstream sync, F2 stays deferred, never cmake or ninja in the local `build/`. Run the Linux suite before a merge.
 
 **Earlier (2026-12-28, after the tests of build #39):** read section 1, section 4's
 first "Latest" paragraph and sections 11.21 to 11.26. Work on `phase3/throne-udp`; keep `adc34884` in its history.

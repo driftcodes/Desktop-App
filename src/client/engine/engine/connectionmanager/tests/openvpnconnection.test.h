@@ -104,6 +104,15 @@ private slots:
     void testStopAndFailureAtOnce();
     void testManagerStopDuringCleanupFinishes_data();
     void testManagerStopDuringCleanupFinishes();
+    void testTcpRecoveryWaitsAndRetries();
+    void testTcpRecoveryRetriesOnlySilentResets_data();
+    void testTcpRecoveryRetriesOnlySilentResets();
+    void testTcpRecoveryStopsOnPermanentError_data();
+    void testTcpRecoveryStopsOnPermanentError();
+    void testTcpRecoveryCancelledByDisconnect_data();
+    void testTcpRecoveryCancelledByDisconnect();
+    void testTcpRecoveryKeepsOneDeadline();
+    void testTcpRecoveryTakesTheNextServer();
 #ifdef Q_OS_WIN
     void testIncompleteKillReplyIsRetried_data();
     void testIncompleteKillReplyIsRetried();

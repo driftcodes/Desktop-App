@@ -439,7 +439,38 @@ void ConnectionManager::onConnectionReconnecting()
         qCDebug(LOG_CONNECTION) << "ConnectionManager::onConnectionReconnecting(), ignored";
         return;
     }
-    handleReconnecting();
+    if (!handleProxiedTcpRestart()) {
+        handleReconnecting();
+    }
+}
+
+bool ConnectionManager::handleProxiedTcpRestart()
+{
+    // An attempt to recover a session that was connected; everything else is handled as before.
+    if (bIgnoreConnectionErrors_ || (state_ != State::kConnecting && state_ != State::kReconnecting) ||
+        reconnectCause_ == ReconnectCause::Wake || !proxyRetry_.wasConnected() || !isProxiedTcpAttempt()) {
+        return false;
+    }
+    // reconnecting() carries no error, and that of an earlier attempt says nothing about this one.
+    recordAttemptError(ConnectError::kTransientTunnelFailure, connector_->isResetBeforeServerAnswer());
+    // The automatic mode goes on with its next protocol; at the end of its walk handleAttemptFailed() decides.
+    if (!isLastFailureReset_ || attemptStrategy_->isAutomaticMode()) {
+        return false;
+    }
+    if (!retryThroughProxy(lastAttemptError_, proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_, isLastFailureReset_))) {
+        if (!proxyRetry_.isActive()) {
+            return false;
+        }
+        endWithLastProxyError();  // no time left for another attempt
+        return true;
+    }
+    // The next attempt takes the location's next server. The failure is the proxy's: neither it nor what
+    // failed before it counts towards the end of a manual connection, where the app offers to switch to the
+    // automatic mode. Between two resets, because the last failure of a count does not take another server.
+    attemptStrategy_->reset();
+    attemptStrategy_->recordFailureAndAdvance(false);
+    attemptStrategy_->reset();
+    return true;
 }
 
 void ConnectionManager::handleReconnecting()
@@ -1063,6 +1094,12 @@ bool ConnectionManager::isSocksUdpAttempt() const
            currentConnectionDescr_.protocol == types::Protocol::OPENVPN_UDP;
 }
 
+bool ConnectionManager::isProxiedTcpAttempt() const
+{
+    return lastRequest_.proxySettings.isProxyEnabled() && !lastRequest_.openVpn.isEmergencyConnect &&
+           currentConnectionDescr_.protocol == types::Protocol::OPENVPN_TCP;
+}
+
 ConnectError ConnectionManager::proxyRefusal() const
 {
     return proxy_carriage::refusalFor(lastRequest_.proxySettings.option(), lastRequest_.openVpn.isSocksUdpEnabled,
@@ -1133,7 +1170,7 @@ void ConnectionManager::handleAttemptFailed(bool bDisconnectConnector)
             if (retryThroughProxy(lastAttemptError_,
                                   proxyRetry_.isAppStart() && lastAttemptError_ == ConnectError::kTransientTunnelFailure
                                       ? proxy_retry::FailureKind::kTemporary
-                                      : proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_))) {
+                                      : proxy_retry::kindOf(lastAttemptError_, isLastFailureTemporary_, isLastFailureReset_))) {
                 attemptStrategy_->reset();
                 break;
             }
@@ -1419,9 +1456,10 @@ bool ConnectionManager::retryThroughProxy(ConnectError err, proxy_retry::Failure
     return true;
 }
 
-void ConnectionManager::recordAttemptError(ConnectError err)
+void ConnectionManager::recordAttemptError(ConnectError err, bool isResetBeforeAnswer)
 {
     lastAttemptError_ = err;
+    isLastFailureReset_ = isResetBeforeAnswer;
     isLastFailureTemporary_ = connector_ && connector_->isProxyFailureTemporary();
 }
 

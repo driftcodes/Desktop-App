@@ -183,6 +183,13 @@ public:
     bool isEndedByHelperRecovery() const override { return isEndedByHelperRecovery_; }
     bool isProxyFailureTemporary() const override { return isProxyFailureTemporary_; }
     void setProxyFailureTemporary(bool value) { isProxyFailureTemporary_ = value; }
+    bool isResetBeforeServerAnswer() const override { return isResetBeforeServerAnswer_; }
+    // The connector's restart is a reset of the proxied connection before the VPN server answered.
+    void driveResetBeforeServerAnswer()
+    {
+        isResetBeforeServerAnswer_ = true;
+        emit reconnecting();
+    }
     void setPrepareBehavior(PrepareBehavior behavior) { prepareBehavior_ = behavior; }
     void setPrepareFailure(ConnectError err) { prepareFailure_ = err; }
     void setPrepareInputType(UserInputType type) { prepareInputType_ = type; }
@@ -206,6 +213,7 @@ private:
     bool autoEmitDisconnected_ = true;
     bool isEndedByHelperRecovery_ = false;
     bool isProxyFailureTemporary_ = false;
+    bool isResetBeforeServerAnswer_ = false;
     bool dualStackEgress_ = false;
     bool allowFirewallAfterConnectionRuntime_ = true;
     int startConnectCount_ = 0;

@@ -453,6 +453,11 @@ void testProxyRetryKinds()
         VERIFY(kindOf(ConnectError::kProxyRequiresOpenVpn, reason) == FailureKind::kPermanent);
         VERIFY(kindOf(ConnectError::kAuthFailure, reason) == FailureKind::kNotProxy);
         VERIFY(kindOf(ConnectError::kTransientTunnelFailure, reason) == FailureKind::kNotProxy);
+        // Only a reset before the VPN server's answer, and it changes nothing for any other error.
+        VERIFY(kindOf(ConnectError::kTransientTunnelFailure, reason, true) == FailureKind::kTemporary);
+        VERIFY(kindOf(ConnectError::kProxyHandshakeFailed, reason, true) == byReason);
+        VERIFY(kindOf(ConnectError::kProxySettingsInvalid, reason, true) == FailureKind::kPermanent);
+        VERIFY(kindOf(ConnectError::kAuthFailure, reason, true) == FailureKind::kNotProxy);
         VERIFY(kindOf(ConnectError::kReservedEndpoint, reason) == FailureKind::kNotProxy);
         VERIFY(kindOf(ConnectError::kDnsLeakProtectionFailed, reason) == FailureKind::kNotProxy);
     }
@@ -467,7 +472,7 @@ void testProxyRetrySequence()
     // the user's connect: never
     s.onRequest(false);
     VERIFY(!s.onFailure(kErr, FailureKind::kTemporary, kHour));
-    VERIFY(!s.isActive());
+    VERIFY(!s.isActive() && !s.wasConnected());
     // the app's start, and a session that was connected
     for (bool isAppStart : {true, false}) {
         s.onRequest(isAppStart);
@@ -488,7 +493,7 @@ void testProxyRetrySequence()
         VERIFY(s.onFailure(kErr, FailureKind::kTemporary, 10001) == 10000);
         VERIFY(!s.onFailure(kErr, FailureKind::kTemporary, -1));
         s.onConnected();
-        VERIFY(!s.isActive() && !s.isAppStart());
+        VERIFY(!s.isActive() && !s.isAppStart() && s.wasConnected());
         VERIFY(s.onFailure(kErr, FailureKind::kTemporary, kHour) == 5000);
         s.onEnded();
         VERIFY(!s.isActive());

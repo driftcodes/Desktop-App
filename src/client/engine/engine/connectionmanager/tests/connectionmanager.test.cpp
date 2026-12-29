@@ -5300,6 +5300,139 @@ void TestConnectionManager::testProxyRetryNotWithoutProxy()
     QVERIFY(!cm_->connectTimer_.isActive());
 }
 
+void TestConnectionManager::testProxyRetryTcpReset_data()
+{
+    QTest::addColumn<bool>("isTcp");
+    QTest::addColumn<bool>("isAutomatic");
+    QTest::addColumn<bool>("isWalkOver");
+    QTest::addColumn<int>("wait");  // before the next attempt; 0: at once, -1: none
+    QTest::newRow("manual or imported profile") << true << false << false << 5000;
+    QTest::newRow("automatic, a protocol is left") << true << true << false << 0;
+    QTest::newRow("automatic, the last protocol") << true << true << true << 5000;
+    QTest::newRow("OpenVPN UDP") << false << false << false << 0;
+    QTest::newRow("OpenVPN UDP, the last attempt") << false << false << true << -1;
+}
+
+void TestConnectionManager::testProxyRetryTcpReset()
+{
+    QFETCH(bool, isTcp);
+    QFETCH(bool, isAutomatic);
+    QFETCH(bool, isWalkOver);
+    QFETCH(int, wait);
+    CONNECT_THROUGH_PROXY(isTcp ? makeOpenVpnTcpDescr() : makeOpenVpnUdpDescr());
+    conn->driveReconnecting();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != conn);
+    FakeConnection *next = connectionFactory_->lastCreated();
+    QTRY_COMPARE(next->startConnectCount(), 1);
+    attemptStrategyFactory_->lastCreated()->setAutomaticMode(isAutomatic);
+    attemptStrategyFactory_->lastCreated()->setFailed(isWalkOver);
+    const int before = connectionFactory_->createdCount();
+    const int failures = attemptStrategyFactory_->lastCreated()->putFailedConnectionCount();
+    next->driveResetBeforeServerAnswer();
+    if (wait > 0) {
+        QTRY_VERIFY(cm_->connectTimer_.isActive());
+        QCOMPARE(cm_->connectTimer_.interval(), wait);
+        QCOMPARE(connectionFactory_->createdCount(), before);
+    } else if (wait == 0) {
+        // Well before the shortest wait of a retry.
+        QTRY_COMPARE_WITH_TIMEOUT(connectionFactory_->createdCount(), before + 1, 2000);
+        QVERIFY(!cm_->connectTimer_.isActive());
+    } else {
+        QTRY_COMPARE(disconnectedSpy.count(), 1);
+        QCOMPARE(connectionFactory_->createdCount(), before);
+        QVERIFY(!cm_->connectTimer_.isActive());
+    }
+    QCOMPARE(attemptStrategyFactory_->lastCreated()->putFailedConnectionCount(), failures + 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QCOMPARE(disconnectedSpy.count(), wait < 0 ? 1 : 0);
+}
+
+void TestConnectionManager::testProxyRetryTcpResetNotAtAppStart()
+{
+    // Nothing was connected yet: ends as before.
+    attemptStrategyFactory_->setCurrentConnectionSettings(makeOpenVpnTcpDescr());
+    attemptStrategyFactory_->setAutomaticMode(false);
+    attemptStrategyFactory_->setFailed(true);
+    QSignalSpy disconnectedSpy(cm_, &ConnectionManager::disconnected);
+    ConnectRequest req = makeSocksUdpRequest(PROXY_OPTION_SOCKS, true);
+    req.isAppStart = true;
+    cm_->clickConnect(req);
+    FakeConnection *conn = connectionFactory_->lastCreated();
+    QTRY_COMPARE(conn->startConnectCount(), 1);
+    conn->driveResetBeforeServerAnswer();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
+void TestConnectionManager::testProxyRetryTcpResetIsNotRemembered()
+{
+    // Each failure is judged by itself: after retries for a reset and for an unreachable proxy, a restart that
+    // is neither ends the session if the strategy gives up.
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    conn->driveReconnecting();
+    QTRY_VERIFY(connectionFactory_->lastCreated() != conn);
+    FakeConnection *second = connectionFactory_->lastCreated();
+    QTRY_COMPARE(second->startConnectCount(), 1);
+    second->driveResetBeforeServerAnswer();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+    FIRE_RETRY();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 10000);
+    repairProxy(connectionFactory_);
+    const int before = connectionFactory_->createdCount();
+    FIRE_RETRY();
+    QCOMPARE(connectionFactory_->createdCount(), before + 1);
+    FakeConnection *third = connectionFactory_->lastCreated();
+    QTRY_COMPARE(third->startConnectCount(), 1);
+    attemptStrategyFactory_->lastCreated()->setFailed(true);
+    third->driveReconnecting();
+    QTRY_COMPARE(disconnectedSpy.count(), 1);
+    QCOMPARE(errorSpy.count(), 0);
+    QVERIFY(!cm_->connectTimer_.isActive());
+}
+
+void TestConnectionManager::testProxyRetryTcpResetAfterWake_data()
+{
+    QTest::addColumn<bool>("isAsleepDuringWait");
+    QTest::newRow("asleep while connected") << false;
+    QTest::newRow("asleep between two attempts") << true;
+}
+
+void TestConnectionManager::testProxyRetryTcpResetAfterWake()
+{
+    // Asleep between two attempts, there is no old connector to end: the first attempt after the wake is then
+    // left to its connector, which dials again by itself, as before.
+    QFETCH(bool, isAsleepDuringWait);
+    CONNECT_THROUGH_PROXY(makeOpenVpnTcpDescr());
+    if (isAsleepDuringWait) {
+        breakProxy(connectionFactory_, ConnectError::kProxyUnreachable);
+        conn->driveDisconnected();
+        QTRY_VERIFY(cm_->connectTimer_.isActive());
+        repairProxy(connectionFactory_);
+    }
+    sleepEvents_->driveSleep();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kSleeping);
+    const int before = connectionFactory_->createdCount();
+    sleepEvents_->driveWake();
+    QTRY_COMPARE(connectionFactory_->createdCount(), before + 1);
+    FakeConnection *next = connectionFactory_->lastCreated();
+    QTRY_COMPARE(next->startConnectCount(), 1);
+    QTRY_VERIFY(!cm_->connectTimer_.isActive());
+    next->driveResetBeforeServerAnswer();
+    if (isAsleepDuringWait) {
+        QTest::qWait(50);
+        QVERIFY(!cm_->connectTimer_.isActive());
+        QCOMPARE(next->startDisconnectCount(), 0);
+    } else {
+        QTRY_VERIFY(cm_->connectTimer_.isActive());
+        QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    }
+    QCOMPARE(connectionFactory_->createdCount(), before + 1);
+    QCOMPARE(errorSpy.count() + disconnectedSpy.count(), 0);
+}
+
 void TestConnectionManager::testOutageDeadlineKeptWhenCredentialsAskedAgain()
 {
     // The network goes away while an attempt of a running outage dials: its deadline is kept.

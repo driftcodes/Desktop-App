@@ -163,6 +163,9 @@ private:
     QString takeConnectErrorDetail() override;
     bool isEndedByHelperRecovery() const override { return isEndedByHelperRecovery_.load(); }
     bool isProxyFailureTemporary() const override { return isProxyFailureTemporary_; }
+    // Written on the connection thread before reconnecting().
+    std::atomic<bool> isResetBeforeServerAnswer_{false};
+    bool isResetBeforeServerAnswer() const override { return isResetBeforeServerAnswer_.load(); }
 
 #ifdef Q_OS_WIN
     using ManagementSocket = boost::asio::ip::tcp::socket;
@@ -187,6 +190,9 @@ private:
         // pause of a restart. They belong to the process: only a new launch clears them.
         bool isHoldReleased;
         bool isRestartStopSent;
+
+        // The connection is made (through the proxy, if any) and nothing came back from the server yet.
+        bool isAwaitingServer;
 
         bool bFirstCalcStat;
         quint64 prevBytesRcved;
@@ -221,6 +227,7 @@ private:
             isAcceptSigTermCommand_ = false;
             isHoldReleased = false;
             isRestartStopSent = false;
+            isAwaitingServer = false;
         }
     };
 

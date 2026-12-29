@@ -176,6 +176,7 @@ private:
     // Tests use real QTimers: they read timer state directly and simulate expiry by invoking the
     // timeout slots (stopping single-shot timers first, matching what a real expiry leaves behind).
     friend class TestConnectionManager;
+    friend class TestOpenVPNConnection;
 #endif
 
     enum class State {
@@ -244,6 +245,7 @@ private:
     // The failure being handled, for an attempt walk that gives up.
     ConnectError lastAttemptError_ = ConnectError::kNoError;
     bool isLastFailureTemporary_ = false;  // IConnection::isProxyFailureTemporary
+    bool isLastFailureReset_ = false;      // IConnection::isResetBeforeServerAnswer
 
     // this timer is used to cap the login attempt time; the interval comes from the connector's
     // capabilities
@@ -284,6 +286,9 @@ private:
     void startAttempt();
     void handleAttemptFailed(bool bDisconnectConnector);
     void handleReconnecting();
+    // An OpenVPN TCP attempt through the proxy restarts while a connected session is being recovered. true: its
+    // connection was reset before the VPN server answered, and the next attempt, or the end, is arranged.
+    bool handleProxiedTcpRestart();
 
     void enterReconnecting();
     void applyGaiIpv4Priority();
@@ -298,7 +303,7 @@ private:
     void connectOrStartConnectTimer();
     // The attempt failed with err: another one, through the same proxy, is scheduled (true), or not.
     bool retryThroughProxy(ConnectError err, proxy_retry::FailureKind kind);
-    void recordAttemptError(ConnectError err);
+    void recordAttemptError(ConnectError err, bool isResetBeforeAnswer = false);
     void endWithLastProxyError();
     void clearCachedConfigIfExhausted(bool isCachedConfigFailure);
     void startFailoverReconnect();
@@ -312,6 +317,7 @@ private:
     // error. Returns false for any other error.
     bool handleSocksUdpFailure(ConnectError err, bool isRuntime);
     bool isSocksUdpAttempt() const;
+    bool isProxiedTcpAttempt() const;
     void setHostnameLookup(bool isActive);
     bool isHostnameLookup_ = false;
 
