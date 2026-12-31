@@ -787,6 +787,17 @@ inline bool usesUdp(const std::string &config)
     return hasUdpRemote || ((hasRemoteWithoutProto || !hasRemote) && isGlobalUdp);
 }
 
+// Whether a remote is named by hostname, anything but an address. The client's own check is
+// customconfigs::hasHostnameRemote.
+inline bool hasHostnameRemote(const std::string &config)
+{
+    bool isFound = false;
+    forEachDirective(config, [&](const std::vector<std::string> &words) {
+        isFound = isFound || (words[0] == "remote" && words.size() > 1 && !isValidatedIpLiteral(words[1]));
+    });
+    return isFound;
+}
+
 // Whether the config dials a local wrapper (stunnel/wstunnel): an actual "remote 127.0.0.1" directive,
 // not the text anywhere (a comment, inline data such as an <auth-user-pass> block, or
 // "remote 127.0.0.10"). <connection> blocks hold directives, so their remote lines count. Run on the

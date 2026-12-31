@@ -93,7 +93,8 @@ inline std::size_t positionBeforeNextTcp(const std::vector<types::Protocol> &wal
 // The OpenVPN UDP through SOCKS5 failures that move an attempt walk on to OpenVPN TCP.
 inline bool isSocksUdpFailure(ConnectError err)
 {
-    return err == ConnectError::kSocksUdpUnavailable || err == ConnectError::kSocksUdpNoResponse;
+    return err == ConnectError::kSocksUdpUnavailable || err == ConnectError::kSocksUdpNoResponse ||
+           err == ConnectError::kProxiedLookupFailed;
 }
 
 } // namespace proxy_carriage

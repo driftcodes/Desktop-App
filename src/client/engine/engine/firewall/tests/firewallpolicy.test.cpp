@@ -103,7 +103,7 @@ void TestFirewallPolicy::testNotConnectedExceptionsUnderProxy()
     const QSet<QString> ips = exceptions.getIPAddressesForNotConnectedState(false, false);
 
     QVERIFY(ips.contains("127.0.0.1"));
-    // DNS stays: wsnet resolves API hostnames itself even through a proxy.
+    // macOS and Linux: DNS stays as it was.
     for (const QString &dns : HardcodedSettings::instance().cloudflareDns()) {
         QVERIFY(ips.contains(dns));
     }
@@ -116,20 +116,20 @@ void TestFirewallPolicy::testNotConnectedExceptionsUnderProxy()
     QCOMPARE(exceptions.getIPAddressesForNotConnectedState(true, false), exceptions.getIPAddressesForFirewallForConnectedState(false));
     QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, false).isEmpty());
 
-    // Windows: the DNS servers move to the Windscribe-only list, so other programs cannot reach them.
+    // Windows: nothing the app does through a proxy asks the App Internal DNS servers; they are not opened,
+    // not even for Windscribe's programs. ControlD's stay, for those only (ctrld, the Connected DNS program).
     const QSet<QString> scoped = exceptions.getIPAddressesForNotConnectedState(false, true);
     const QSet<QString> windscribeOnly = exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true);
     QVERIFY(scoped.contains("127.0.0.1"));
     for (const QString &dns : HardcodedSettings::instance().cloudflareDns()) {
         QVERIFY(!scoped.contains(dns));
-        QVERIFY(windscribeOnly.contains(dns));
+        QVERIFY(!windscribeOnly.contains(dns));
     }
     for (const QString &controld : HardcodedSettings::instance().controldDns()) {
         QVERIFY(!scoped.contains(controld));
         QVERIFY(windscribeOnly.contains(controld));
     }
-    QVERIFY(!windscribeOnly.contains("104.20.0.1"));
-    QVERIFY(!windscribeOnly.contains("127.0.0.1"));
+    QCOMPARE(windscribeOnly.size(), HardcodedSettings::instance().controldDns().size());
     // Always On+ scopes nothing (its list has no DNS servers at all).
     QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(true, true).isEmpty());
 }
@@ -297,9 +297,14 @@ void TestFirewallPolicy::testLeaveConnectionForgetsEndpointAndKeepsFirewallOn()
     QVERIFY(!controller.lastIsVpnConnected);
     QVERIFY(!controller.lastIps.contains("203.0.113.7"));
     QVERIFY(!controller.lastIps.contains("10.8.0.1"));
-    // The DNS servers reach the helper as Windscribe-only, not as an every-program permit.
-    for (const QString &dns : HardcodedSettings::instance().cloudflareDns()) {
+    // The DNS servers reach the helper as Windscribe-only, not as an every-program permit: with a proxy
+    // ControlD's alone, the App Internal DNS servers not at all.
+    for (const QString &dns : HardcodedSettings::instance().controldDns()) {
         QVERIFY(controller.lastWindscribeOnlyIps.contains(dns));
+        QVERIFY(!controller.lastIps.contains(dns));
+    }
+    for (const QString &dns : HardcodedSettings::instance().cloudflareDns()) {
+        QVERIFY(!controller.lastWindscribeOnlyIps.contains(dns));
         QVERIFY(!controller.lastIps.contains(dns));
     }
 }

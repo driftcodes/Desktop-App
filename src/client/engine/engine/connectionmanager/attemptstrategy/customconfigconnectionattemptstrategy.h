@@ -24,6 +24,7 @@ public:
     bool isAutomaticMode() override;
     void resolveHostnames() override;
     bool needsHostnameLookup() const override;
+    void cancelHostnameLookups() override;
     types::Protocol preResolveProtocol() const override;
     bool usesConnectTimeout() const override { return false; }
     bool surfacesTunnelTestFailure() const override { return true; }

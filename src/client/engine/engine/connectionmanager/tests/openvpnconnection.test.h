@@ -66,6 +66,7 @@ private slots:
     void testPrepareUdpWithSocksProbesUdpAssociate();
     void testPrepareUdpWithSocksUdpRefused_data();
     void testPrepareUdpWithSocksUdpRefused();
+    void testPrepareUdpWithSocksUdpRefusesHostname();
     void testPrepareUdpWithSocksUdpTimeout();
     void testPrepareUdpWithSocksLoginSilenceIsHandshakeFailure();
     void testSocksUdpNoResponseLine();

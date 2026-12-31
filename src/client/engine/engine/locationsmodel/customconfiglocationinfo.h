@@ -2,6 +2,8 @@
 
 #include <QHostInfo>
 #include <QSharedPointer>
+#include <memory>
+#include <vector>
 #include <wsnet/WSNet.h>
 #include "baselocationinfo.h"
 #include "engine/customconfigs/icustomconfig.h"
@@ -21,12 +23,22 @@ public:
     explicit CustomConfigLocationInfo(const LocationID &locationId,
                                       QSharedPointer<const customconfigs::ICustomConfig> config);
 
+    ~CustomConfigLocationInfo() override;
+
     bool isExistSelectedNode() const override;
     QString getLogString() const override;
     QString getVerifyX509name() const override { return ""; }
 
     // onlyProtocol (e.g. "tcp"): keep and resolve only the OpenVPN remotes using that protocol.
     void resolveHostnames(const QString &onlyProtocol = QString());
+    // The same for an OpenVPN config that is reached through a proxy. No hostname is ever looked up in plain
+    // DNS or outside the proxy: a TCP remote keeps its hostname, which OpenVPN gives to the proxy; the
+    // hostname of a UDP remote (SOCKS5) is looked up over HTTPS through the proxy, and only when that remote's
+    // turn comes. A remote whose lookup fails is skipped, and looked up again the next time its turn comes;
+    // with none left, no node is selected (isExistSelectedNode).
+    void resolveHostnamesThroughProxy(const QString &onlyProtocol);
+    // Ends the lookups under way: no hostnamesResolved() comes from them, and nothing more is sent.
+    void cancelLookups();
     // Whether that asks a DNS server (or already has, and waits): a remote it keeps is a hostname without
     // an address yet.
     bool needsHostnameLookup(const QString &onlyProtocol = QString()) const;
@@ -54,8 +66,11 @@ public:
 signals:
     void hostnamesResolved();
 
-private slots:
-    void onDnsRequestFinished(const std::string &hostname, std::shared_ptr<wsnet::WSNetDnsRequestResult> result);
+protected:
+    // Starts one lookup. encryptedServerUrl: empty for a direct lookup by the app's own DNS settings, else
+    // the DNS-over-HTTPS server to ask through the proxy. Virtual for the tests.
+    virtual std::shared_ptr<wsnet::WSNetCancelableCallback> startLookup(const QString &hostname, const QString &encryptedServerUrl,
+                                                                        wsnet::WSNetDnsResolverCallback callback);
 
 private:
 #ifdef WINDSCRIBE_BUILD_TESTS
@@ -74,10 +89,15 @@ private:
         QString remoteCmdLine;
         uint port;              // 0 if not set
         QString protocol;       // empty if not set
+        bool isNameForProxy = false;  // the proxy resolves the hostname: there is no address here
     };
 
     void resolveHostnamesForWireGuardConfig();
     void resolveHostnamesForOVPNConfig(const QString &onlyProtocol);
+    void lookUp(const QString &hostname, const QString &encryptedServerUrl);
+    void onDnsRequestFinished(const QString &hostname, std::shared_ptr<wsnet::WSNetDnsRequestResult> result);
+    void resolveSelectedNodeThroughProxy();
+    int nodeCount() const;
     QString getSelectedRemoteCommand() const;
     QString getOvpnData() const;
 
@@ -93,6 +113,11 @@ private:
 
     bool isAllResolved() const;
 
+    std::vector<std::shared_ptr<wsnet::WSNetCancelableCallback>> lookups_;
+    int lookupGeneration_ = 0;   // answers queued before cancelLookups() are of an earlier one
+    bool isThroughProxy_ = false;
+    QStringList failedProxiedLookups_;  // of this attempt
+    bool isProxiedLookupActive_ = false;
 };
 
 } //namespace locationsmodel

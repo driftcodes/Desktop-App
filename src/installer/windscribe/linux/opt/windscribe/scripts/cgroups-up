@@ -70,7 +70,10 @@ if [ ! -f "$net_cls_root/windscribe/net_cls.classid" ]; then
 
     # Create separate routing table for packets that should always go into tunnel
     ip route add default via "$vpn_gateway" dev "$vpn_interface" table windscribe_include
-    ip route add "$remote_ip" dev "$def_interface" table windscribe_include
+    # Empty when a proxy resolves the server's hostname: the proxy is what is dialed.
+    if [ -n "$remote_ip" ]; then
+        ip route add "$remote_ip" dev "$def_interface" table windscribe_include
+    fi
 
     # IPv6 sibling of the rules above. 10.255.255.0/24 and $remote_ip are v4-only
     # and have no v6 counterpart. Use the v6 default interface for the physical route;

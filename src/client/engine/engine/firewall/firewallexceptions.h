@@ -48,20 +48,20 @@ public:
     // - a proxy is set: the API and the OpenVPN TCP connection go through it, so the API hosts and the
     //   ping targets are left out (they are permitted for every program, and a reconnect would reopen
     //   them while the tunnel is down). Kept: loopback, the proxy, the advanced-parameters remote and
-    //   the DNS servers (incl. ControlD): imported hostnames are looked up before dialing, and ctrld
-    //   starts before the tunnel is up (API requests no longer resolve locally through a proxy: see
-    //   cmake/wsnet-patches). With scopeDnsToWindscribe (Windows) the DNS servers are
-    //   returned by getWindscribeOnlyIPAddressesForNotConnectedState() instead, so that only
-    //   Windscribe's own programs may reach them, not every program, and the advanced-parameters remote is
-    //   in ScopedEndpoints, for OpenVPN only;
+    //   the DNS servers (incl. ControlD). With scopeDnsToWindscribe (Windows) the only DNS servers left are
+    //   ControlD's (ctrld, the Connected DNS program, starts before the tunnel is up), in
+    //   getWindscribeOnlyIPAddressesForNotConnectedState(), and the advanced-parameters remote is in
+    //   ScopedEndpoints, for OpenVPN only. The App Internal DNS servers are not opened: nothing the app
+    //   does through a proxy asks them (API hosts: cmake/wsnet-patches; imported profiles' hostnames:
+    //   CustomConfigLocationInfo::resolveHostnamesThroughProxy);
     // - no proxy, scopeDnsToWindscribe (Windows): only loopback. The DNS servers, the API hosts and the
     //   locations' ping targets are for Windscribe's own programs (below): with the default DNS servers any
     //   program could otherwise reach 1.1.1.1:443 outside the tunnel in Always On;
     // - otherwise: the full list (getIPAddressesForFirewall).
     QSet<QString> getIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const;
     // The addresses only Windscribe's own programs may reach while not connected, with
-    // scopeDnsToWindscribe (otherwise none): the DNS servers and, without a proxy, the API hosts and the
-    // locations' ping targets. This covers measuring them over HTTP. Not an ICMP ping: Windows does not say
+    // scopeDnsToWindscribe (otherwise none): ctrld's DNS servers and, without a proxy, the App Internal DNS
+    // servers, the API hosts and the locations' ping targets. This covers measuring them over HTTP. Not an ICMP ping: Windows does not say
     // which program sends one, so it could only be permitted for all (ping_policy).
     QSet<QString> getWindscribeOnlyIPAddressesForNotConnectedState(bool isAlwaysOnPlus, bool scopeDnsToWindscribe) const;
 
@@ -78,6 +78,7 @@ public:
 
 private:
     void addDnsServers(UniqueIpList &ipList) const;
+    void addConnectionDnsServers(UniqueIpList &ipList) const;  // ctrld's and the tunnel's
     void addDnsPolicyServers(UniqueIpList &ipList) const;
 
     QSet<QString> hostIPs_;

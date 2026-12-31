@@ -5030,6 +5030,25 @@ void TestConnectionManager::testProxyRetryStopsOnUnknownReason()
     QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
 }
 
+void TestConnectionManager::testProxiedLookupFailure()
+{
+    // No remote's name could be looked up through the proxy: a connected session tries again through the same
+    // proxy; the first connection ends with that error, and nothing is dialed.
+    CONNECT_THROUGH_PROXY(makeOpenVpnUdpDescr());
+    CurrentConnectionDescr none;
+    none.nodeError = ConnectError::kProxiedLookupFailed;
+    none.protocol = types::Protocol::OPENVPN_UDP;  // known before the lookup, as with the real strategy
+    attemptStrategyFactory_->lastCreated()->setCurrentConnectionSettings(none);
+    conn->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
+    QCOMPARE(cm_->connectTimer_.interval(), 5000);
+    QCOMPARE(errorSpy.count(), 0);
+    const int canceled = attemptStrategyFactory_->lastCreated()->canceledLookups();
+    cm_->clickDisconnect();
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QVERIFY(attemptStrategyFactory_->lastCreated()->canceledLookups() > canceled);
+}
+
 void TestConnectionManager::testProxyRetryDeadlineNotMoved()
 {
     // One deadline for the whole outage: neither a failed attempt nor the network's return sets it anew.

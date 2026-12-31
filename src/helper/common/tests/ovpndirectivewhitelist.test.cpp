@@ -199,6 +199,13 @@ void testLoopbackWrapperRemote()
 // else udp. The helper refuses UDP over SOCKS sent without its restart protection by it.
 void testUsesUdp()
 {
+    using OvpnDirectiveWhitelist::hasHostnameRemote;
+    VERIFY(hasHostnameRemote("client\nremote vpn.example.com 443 udp\n"));
+    VERIFY(hasHostnameRemote("remote 5.6.7.8 443\n--remote \"vpn.example.com\" 443\n"));
+    VERIFY(hasHostnameRemote("<connection>\nremote vpn.example.com 443\n</connection>\n"));
+    VERIFY(!hasHostnameRemote("remote 5.6.7.8 443\n# remote vpn.example.com\n<ca>\nremote vpn.example.com\n</ca>\n"));
+    VERIFY(!hasHostnameRemote("client\n"));
+
     using OvpnDirectiveWhitelist::usesUdp;
     // what the client writes for its own locations
     VERIFY(usesUdp("client\r\nremote 5.6.7.8\r\nport 443\r\nproto udp\r\n"));

@@ -22,4 +22,10 @@ private slots:
     void testSharedHostnameResolvesEveryRemote();
     void testResolveOnlyProtocolKeepsMatchingRemotes();
     void testOvpnConfigDoesNotVetoFirewall();
+    void testProxiedTcpHostnameIsLeftToTheProxy();
+    void testProxiedUdpHostnameIsLookedUpThroughTheProxy();
+    void testProxiedLookupFailureNeverGoesDirect();
+    void testCanceledLookupsAreForgotten();
+    void testDirectAnswersAreNotUsedThroughTheProxy();
+    void testProxiedConfigHasNoRouteToTheServersName();
 };

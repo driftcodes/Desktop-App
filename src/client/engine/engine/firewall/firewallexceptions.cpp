@@ -141,7 +141,11 @@ void FirewallExceptions::addDnsPolicyServers(UniqueIpList &ipList) const
 void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
 {
     addDnsPolicyServers(ipList);
+    addConnectionDnsServers(ipList);
+}
 
+void FirewallExceptions::addConnectionDnsServers(UniqueIpList &ipList) const
+{
     // we should always add ControlD DNS servers because the ctrld-utility uses them
     for (const QString &s : HardcodedSettings::instance().controldDns()) {
         ipList.add(s);
@@ -218,8 +222,9 @@ QSet<QString> FirewallExceptions::getWindscribeOnlyIPAddressesForNotConnectedSta
         return QSet<QString>();
     }
     UniqueIpList ipList;
-    addDnsServers(ipList);
+    addConnectionDnsServers(ipList);
     if (!isProxySet()) {
+        addDnsPolicyServers(ipList);
         // Reached directly without a proxy: the API, and the locations' ping targets, measured over HTTP.
         // Not the imported profiles': those are only ever pinged (ping_policy).
         for (const QString &s : hostIPs_) {

@@ -1,6 +1,7 @@
 target_sources(client-common PRIVATE
     dns_utils/dnsserversconfiguration.cpp
     dns_utils/dnsserversconfiguration.h
+    dns_utils/encrypteddns.h
     dns_utils/dnsutils.h
     executable_signature/executable_signature.cpp
     executable_signature/executable_signature.h

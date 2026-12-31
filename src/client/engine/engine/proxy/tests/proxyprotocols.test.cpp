@@ -354,6 +354,7 @@ void testUdpToTcpPositions()
     VERIFY(!hasTcpAfter(tcpFirst, 2));
 
     VERIFY(proxy_carriage::isSocksUdpFailure(ConnectError::kSocksUdpUnavailable));
+    VERIFY(proxy_carriage::isSocksUdpFailure(ConnectError::kProxiedLookupFailed));
     VERIFY(proxy_carriage::isSocksUdpFailure(ConnectError::kSocksUdpNoResponse));
     VERIFY(!proxy_carriage::isSocksUdpFailure(ConnectError::kProxyUnreachable));
     VERIFY(!proxy_carriage::isSocksUdpFailure(ConnectError::kProxyHandshakeFailed));
@@ -449,6 +450,7 @@ void testProxyRetryKinds()
         VERIFY(kindOf(ConnectError::kSocksUdpNoResponse, reason) == FailureKind::kTemporary);
         VERIFY(kindOf(ConnectError::kProxyHandshakeFailed, reason) == byReason);
         VERIFY(kindOf(ConnectError::kSocksUdpUnavailable, reason) == byReason);
+        VERIFY(kindOf(ConnectError::kProxiedLookupFailed, reason) == byReason);
         VERIFY(kindOf(ConnectError::kProxySettingsInvalid, reason) == FailureKind::kPermanent);
         VERIFY(kindOf(ConnectError::kProxyRequiresTcp, reason) == FailureKind::kPermanent);
         VERIFY(kindOf(ConnectError::kProxyRequiresOpenVpn, reason) == FailureKind::kPermanent);

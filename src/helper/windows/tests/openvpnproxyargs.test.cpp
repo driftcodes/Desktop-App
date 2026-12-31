@@ -127,15 +127,21 @@ void testRestartGuardRefusals()
     const std::string none;
     const std::string socks = "127.0.0.1";
     // the UDP-over-SOCKS command needs a SOCKS proxy
-    VERIFY(checkRestartGuard(none, true, true) == Refusal::kRestartGuardWithoutSocks);
-    VERIFY(checkRestartGuard(none, true, false) == Refusal::kRestartGuardWithoutSocks);
-    VERIFY(checkRestartGuard(socks, true, true) == Refusal::kNone);
+    VERIFY(checkRestartGuard(none, true, true, false) == Refusal::kRestartGuardWithoutSocks);
+    VERIFY(checkRestartGuard(none, true, false, false) == Refusal::kRestartGuardWithoutSocks);
+    VERIFY(checkRestartGuard(socks, true, true, false) == Refusal::kNone);
     // an older client: UDP over SOCKS through the ordinary command, without the protection
-    VERIFY(checkRestartGuard(socks, false, true) == Refusal::kSocksUdpWithoutRestartGuard);
+    VERIFY(checkRestartGuard(socks, false, true, false) == Refusal::kSocksUdpWithoutRestartGuard);
     // everything else through the ordinary command is unchanged
-    VERIFY(checkRestartGuard(socks, false, false) == Refusal::kNone);
-    VERIFY(checkRestartGuard(none, false, true) == Refusal::kNone);
-    VERIFY(checkRestartGuard(none, false, false) == Refusal::kNone);
+    VERIFY(checkRestartGuard(socks, false, false, false) == Refusal::kNone);
+    VERIFY(checkRestartGuard(none, false, true, false) == Refusal::kNone);
+    VERIFY(checkRestartGuard(none, false, false, false) == Refusal::kNone);
+    // a server named by hostname: only UDP makes OpenVPN look it up itself
+    VERIFY(checkRestartGuard(socks, true, true, true) == Refusal::kSocksUdpHostname);
+    VERIFY(checkRestartGuard(socks, false, true, true) == Refusal::kSocksUdpWithoutRestartGuard);
+    VERIFY(checkRestartGuard(socks, false, false, true) == Refusal::kNone);
+    VERIFY(checkRestartGuard(none, false, true, true) == Refusal::kNone);
+    VERIFY(std::string(openvpn_proxy_args::toString(Refusal::kSocksUdpHostname)) != "unknown");
     VERIFY(std::string(openvpn_proxy_args::toString(Refusal::kRestartGuardWithoutSocks)) != "unknown");
     VERIFY(std::string(openvpn_proxy_args::toString(Refusal::kSocksUdpWithoutRestartGuard)) != "unknown");
 }

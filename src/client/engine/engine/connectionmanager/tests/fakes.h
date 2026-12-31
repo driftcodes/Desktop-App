@@ -391,6 +391,8 @@ public:
     bool needsHostnameLookup() const override { return needsHostnameLookup_; }
     void setNeedsHostnameLookup(bool value) { needsHostnameLookup_ = value; }
     bool hasProtocolChanged() override { return hasProtocolChanged_; }
+    void cancelHostnameLookups() override { canceledLookups_++; }
+    int canceledLookups() const { return canceledLookups_; }
     bool shouldWaitForNetwork() const override { return waitForNetwork_; }
     bool shouldRetryOnAttemptFailure() const override { return retryOnAttemptFailure_; }
     bool hasTcpAttemptAfterUdp() const override { return hasTcpAttemptAfterUdp_; }
@@ -430,6 +432,7 @@ public:
     int putFailedConnectionCount() const { return putFailedConnectionCount_; }
 
 private:
+    int canceledLookups_ = 0;
     CurrentConnectionDescr currentConnectionDescr_;
     bool isFailed_ = false;
     bool isAutomaticMode_ = false;

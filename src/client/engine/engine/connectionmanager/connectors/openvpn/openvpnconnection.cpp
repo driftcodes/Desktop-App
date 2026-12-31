@@ -219,6 +219,14 @@ void OpenVPNConnection::finishPrepare()
         return;
     }
 
+    // Only the advanced parameters can still bring one in here (an imported profile's was looked up).
+    if (isSocksUdpForwarded() && customconfigs::hasHostnameRemote(config_)) {
+        qCWarning(LOG_CONNECTION) << "The remote in the advanced parameters is a hostname; OpenVPN would look it up outside the proxy"
+                                     " for UDP. Refused; use an IP address, or OpenVPN TCP";
+        emit prepareFailed(ConnectError::kProxiedLookupFailed);
+        return;
+    }
+
     closeProxyProbe();
 
     const QString address = sessionParams_.proxySettings.address();

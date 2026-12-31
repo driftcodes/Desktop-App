@@ -745,7 +745,7 @@ void TestConnectionAttemptStrategy::testCustomConfigNeedsHostnameLookup()
     const auto name = makeOvpnCustomConfigLocationInfo(head + "remote 1.2.3.4 443 tcp\nremote vpn.example.com 1194 udp\n");
     QVERIFY(needs(name, false, false));
     QVERIFY(!needs(name, true, false));  // the proxy carries only the TCP remote, an address
-    QVERIFY(needs(name, true, true));
+    QVERIFY(!needs(name, true, true));   // looked up through the proxy: nothing to open in the firewall
     const auto udpOnly = makeOvpnCustomConfigLocationInfo(head + "remote vpn.example.com 1194 udp\n");
     QVERIFY(!needs(udpOnly, true, false));  // refused
     const auto addresses = makeOvpnCustomConfigLocationInfo(head + "remote 1.2.3.4 443 tcp\nremote 5.6.7.8 1194 udp\n");
@@ -755,6 +755,56 @@ void TestConnectionAttemptStrategy::testCustomConfigNeedsHostnameLookup()
     QVERIFY(needs(makeWireGuardCustomConfigLocationInfo("vpn.example.com:51820"), false, false));
     QVERIFY(!needs(makeWireGuardCustomConfigLocationInfo("1.2.3.4:51820"), false, false));
     QVERIFY(!needs(makeWireGuardCustomConfigLocationInfo("vpn.example.com:51820"), true, true));
+}
+
+void TestConnectionAttemptStrategy::testCustomConfigHostnamesUnderProxy()
+{
+    using customconfig_fixtures::makeRecordedLookupsLocationInfo;
+    // TCP: the proxy gets the name, no address is known here.
+    auto tcp = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote vpn.example.com 1194 udp\nremote vpn.example.com 443 tcp\n");
+    CustomConfigConnectionAttemptStrategy http(tcp, true, false);
+    http.resolveHostnames();
+    CurrentConnectionDescr descr = http.getCurrentConnectionSettings();
+    QCOMPARE(descr.connectionNodeType, CONNECTION_NODE_CUSTOM_CONFIG);
+    QCOMPARE(descr.protocol, types::Protocol(types::Protocol::OPENVPN_TCP));
+    QVERIFY(descr.ip.isEmpty());
+    QVERIFY(descr.openVpn.customConfig.contains("remote vpn.example.com 443 tcp"));
+    QVERIFY(tcp->lookups.isEmpty());
+
+    // SOCKS5 with UDP: UDP by the address found through the proxy; after its relay failed, TCP by name.
+    auto both = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote vpn.example.com 1194 udp\nremote vpn.example.com 443 tcp\n");
+    CustomConfigConnectionAttemptStrategy socks(both, true, true);
+    QSignalSpy resolvedSpy(&socks, &IConnectionAttemptStrategy::hostnamesResolved);
+    socks.resolveHostnames();
+    QCOMPARE(resolvedSpy.count(), 0);
+    both->lookups[0]->answer({"5.6.7.8"});
+    QTRY_COMPARE(resolvedSpy.count(), 1);
+    descr = socks.getCurrentConnectionSettings();
+    QCOMPARE(descr.ip, QString("5.6.7.8"));
+    QCOMPARE(descr.protocol, types::Protocol(types::Protocol::OPENVPN_UDP));
+    socks.dropRemainingUdpAttempts();
+    for (int i = 0; i < 3; ++i) {
+        socks.putFailedConnection();
+        socks.resolveHostnames();
+        descr = socks.getCurrentConnectionSettings();
+        QCOMPARE(descr.protocol, types::Protocol(types::Protocol::OPENVPN_TCP));
+        QVERIFY(descr.ip.isEmpty());
+    }
+    QCOMPARE(both->lookups.count(), 1);
+
+    // Nothing left to dial: its own error, not "the location does not exist".
+    auto udp = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote vpn.example.com 1194 udp\n");
+    CustomConfigConnectionAttemptStrategy udpOnly(udp, true, true);
+    QSignalSpy failedSpy(&udpOnly, &IConnectionAttemptStrategy::hostnamesResolved);
+    udpOnly.resolveHostnames();
+    udp->lookups[0]->answer({});
+    QTRY_COMPARE(failedSpy.count(), 1);
+    QCOMPARE(udpOnly.getCurrentConnectionSettings().connectionNodeType, CONNECTION_NODE_ERROR);
+    QCOMPARE(udpOnly.getCurrentConnectionSettings().nodeError, ConnectError::kProxiedLookupFailed);
+    udpOnly.resolveHostnames();
+    udpOnly.cancelHostnameLookups();
+    QVERIFY(udp->lookups.last()->isCanceled);
+    QCOMPARE(tcp->directLookups() + both->directLookups() + udp->directLookups(), 0);
 }
 
 void TestConnectionAttemptStrategy::testCustomConfigUnderSocksUdpDropsToTcpRemotes()

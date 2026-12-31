@@ -3847,8 +3847,8 @@ QString Engine::customRemoteExceptionIp(bool isLookupAllowed)
     if (isDomain && isProxySelected && isLookupAllowed) {
         // Phase 2.1 F6 audit: no direct lookup by the engine while a proxy is selected. The connection
         // reaches this remote through the proxy, whose address has the firewall exception, so the
-        // remote needs none of its own. (How OpenVPN itself resolves the name is a separate,
-        // documented limitation: docs/fork-handoff.md.)
+        // remote needs none of its own. OpenVPN gives the name to the proxy for TCP; for UDP the
+        // attempt is refused (OpenVPNConnection::finishPrepare), since it would look it up itself.
         qCInfo(LOG_BASIC) << "A proxy is selected: the extra-config remote hostname is not resolved directly";
     }
     const std::function<QString()> resolve = [this, &host]() {

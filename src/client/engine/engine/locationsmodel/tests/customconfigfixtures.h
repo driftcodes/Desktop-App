@@ -3,6 +3,9 @@
 #include <QDir>
 #include <QTemporaryFile>
 #include <QTextStream>
+#include <algorithm>
+#include <memory>
+#include <vector>
 
 #include "engine/customconfigs/ovpncustomconfig.h"
 #include "engine/customconfigs/wireguardcustomconfig.h"
@@ -66,6 +69,61 @@ inline QSharedPointer<locationsmodel::CustomConfigLocationInfo> makeWireGuardCus
     }
     return QSharedPointer<locationsmodel::CustomConfigLocationInfo>::create(
         LocationID::createCustomConfigLocationId(config->filename()), config);
+}
+
+class FakeDnsResult : public wsnet::WSNetDnsRequestResult
+{
+public:
+    explicit FakeDnsResult(std::vector<std::string> ips) : ips_(std::move(ips)) {}
+    std::vector<std::string> ips() const override { return ips_; }
+    std::uint32_t elapsedMs() const override { return 0; }
+    std::shared_ptr<wsnet::WSNetRequestError> error() const override { return nullptr; }
+
+private:
+    std::vector<std::string> ips_;
+};
+
+// Records the lookups an imported profile asks for instead of sending them; the test answers.
+class RecordedLookupsLocationInfo : public locationsmodel::CustomConfigLocationInfo
+{
+public:
+    using CustomConfigLocationInfo::CustomConfigLocationInfo;
+
+    struct Lookup : wsnet::WSNetCancelableCallback
+    {
+        QString hostname;
+        QString encryptedServerUrl;  // empty: a direct lookup
+        wsnet::WSNetDnsResolverCallback callback;
+        bool isCanceled = false;
+        void cancel() override { isCanceled = true; }
+        // ips empty: the lookup failed. Delivered from the event loop, as in the app.
+        void answer(const std::vector<std::string> &ips) const { callback(0, hostname.toStdString(), std::make_shared<FakeDnsResult>(ips)); }
+    };
+    QVector<std::shared_ptr<Lookup>> lookups;
+
+    int directLookups() const
+    {
+        return static_cast<int>(std::count_if(lookups.begin(), lookups.end(), [](const auto &l) { return l->encryptedServerUrl.isEmpty(); }));
+    }
+
+protected:
+    std::shared_ptr<wsnet::WSNetCancelableCallback> startLookup(const QString &hostname, const QString &encryptedServerUrl,
+                                                                wsnet::WSNetDnsResolverCallback callback) override
+    {
+        auto lookup = std::make_shared<Lookup>();
+        lookup->hostname = hostname;
+        lookup->encryptedServerUrl = encryptedServerUrl;
+        lookup->callback = callback;
+        lookups << lookup;
+        return lookup;
+    }
+};
+
+inline QSharedPointer<RecordedLookupsLocationInfo> makeRecordedLookupsLocationInfo(const QString &body)
+{
+    auto config = loadOvpnConfig(body);
+    return config ? QSharedPointer<RecordedLookupsLocationInfo>::create(LocationID::createCustomConfigLocationId(config->filename()), config)
+                  : nullptr;
 }
 
 } // namespace customconfig_fixtures

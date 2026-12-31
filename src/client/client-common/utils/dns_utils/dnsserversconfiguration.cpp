@@ -7,6 +7,7 @@
 void DnsServersConfiguration::setDnsServersPolicy(DNS_POLICY_TYPE policy)
 {
     QMutexLocker locker(&mutex_);
+    policy_ = policy;
     ips = dnsPolicyTypeToStringList(policy);
     if (ips.isEmpty())
     {
@@ -34,6 +35,12 @@ std::vector<std::string> DnsServersConfiguration::getCurrentDnsServers() const
     } else {
         return toStdVector(ips);
     }
+}
+
+encrypted_dns::Server DnsServersConfiguration::serverForProxiedLookups() const
+{
+    QMutexLocker locker(&mutex_);
+    return encrypted_dns::forProxiedLookups(policy_);
 }
 
 void DnsServersConfiguration::setConnectedState(const QStringList &vpnDnsServers)

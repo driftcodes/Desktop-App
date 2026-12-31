@@ -1,4 +1,5 @@
 #include "classifyconnecterror.h"
+#include "engine/proxy/proxycarriage.h"
 
 ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomaticMode, bool emitAuthError, bool retryOnAttemptFailure)
 {
@@ -62,6 +63,7 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
         // the strategy's TCP fallback) before this classifier is consulted.
         case ConnectError::kSocksUdpUnavailable:
         case ConnectError::kSocksUdpNoResponse:
+        case ConnectError::kProxiedLookupFailed:
             return ConnectErrorClassification::Unknown;
     }
     return ConnectErrorClassification::Unknown;
@@ -76,7 +78,7 @@ PrepareErrorRouting classifyPrepareError(ConnectError err, bool isAutomaticMode,
     // The SOCKS5 proxy cannot carry OpenVPN UDP (its relay, not the node): an automatic walk moves on
     // (to OpenVPN TCP through the same proxy when one follows), an imported profile to its TCP
     // remotes; a manually chosen UDP or a UDP-only profile stops with the error.
-    if (err == ConnectError::kSocksUdpUnavailable || err == ConnectError::kSocksUdpNoResponse) {
+    if (proxy_carriage::isSocksUdpFailure(err)) {
         return (isAutomaticMode || hasTcpFallback) ? PrepareErrorRouting::Failover : PrepareErrorRouting::HardStop;
     }
     if (err == ConnectError::kLocalConfigGenerationFailure ||

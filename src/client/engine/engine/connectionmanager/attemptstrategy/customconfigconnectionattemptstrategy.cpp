@@ -111,6 +111,9 @@ CurrentConnectionDescr CustomConfigConnectionAttemptStrategy::getCurrentConnecti
         }
     } else {
         ccd.connectionNodeType = CONNECTION_NODE_ERROR;
+        if (isProxied_) {
+            ccd.nodeError = ConnectError::kProxiedLookupFailed;  // the hostname of every remote left
+        }
     }
 
     return ccd;
@@ -128,14 +131,22 @@ void CustomConfigConnectionAttemptStrategy::resolveHostnames()
         emit hostnamesResolved();
         return;
     }
-    // Under a proxy only the remotes it carries are kept and looked up (TCP; all OpenVPN remotes when
-    // it carries UDP too, the filter being on TCP and UDP alike).
-    locationInfo_->resolveHostnames(isTcpOnly() ? QString("tcp") : QString());
+    if (isProxied_) {
+        // Only the remotes the proxy carries are kept (TCP; all OpenVPN remotes when it carries UDP too).
+        locationInfo_->resolveHostnamesThroughProxy(isTcpOnly() ? QString("tcp") : QString());
+        return;
+    }
+    locationInfo_->resolveHostnames();
+}
+
+void CustomConfigConnectionAttemptStrategy::cancelHostnameLookups()
+{
+    locationInfo_->cancelLookups();
 }
 
 bool CustomConfigConnectionAttemptStrategy::needsHostnameLookup() const
 {
-    return !hasNoProxyUsableRemote() && locationInfo_->needsHostnameLookup(isTcpOnly() ? QString("tcp") : QString());
+    return !isProxied_ && locationInfo_->needsHostnameLookup();
 }
 
 types::Protocol CustomConfigConnectionAttemptStrategy::preResolveProtocol() const

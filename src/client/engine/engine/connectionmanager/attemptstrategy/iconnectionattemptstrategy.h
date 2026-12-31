@@ -5,6 +5,7 @@
 #include "api_responses/portmap.h"
 #include "api_responses/servercredentials.h"
 #include "api_responses/staticips.h"
+#include "types/enums.h"
 #include "types/protocolstatus.h"
 #include "engine/wireguardconfig/wireguardconfig.h"
 
@@ -22,12 +23,14 @@ enum CONNECTION_NODE_TYPE {
 struct CurrentConnectionDescr
 {
     CONNECTION_NODE_TYPE connectionNodeType = CONNECTION_NODE_ERROR;
+    // Why there is no node to dial (CONNECTION_NODE_ERROR).
+    ConnectError nodeError = ConnectError::kLocationUnavailable;
 
     // Identity of the selected API node; custom configs have no node.
     int nodeId = 0;
 
     // Endpoint fields, filled for every node type (custom configs leave verifyX509name and
-    // isIpv6Support at their defaults).
+    // isIpv6Support at their defaults). ip is empty when the proxy resolves the server's hostname.
     QString ip;
     uint port = 0;
     types::Protocol protocol;
@@ -36,7 +39,8 @@ struct CurrentConnectionDescr
     bool isIpv6Support = false;
 
     // OpenVPN payload; filled only for custom-config attempts. The finished .ovpn text: body plus
-    // the single selected remote line with the resolved IP substituted, assembled upstream.
+    // the single selected remote line with the resolved IP substituted (through a proxy, TCP: the
+    // hostname itself), assembled upstream.
     struct OpenVpn {
         QString customConfig;
     } openVpn;
@@ -74,8 +78,11 @@ public:
     // Nothing to resolve for API-location strategies; custom-config and emergency strategies
     // override with their async resolve/fetch.
     virtual void resolveHostnames() { emit hostnamesResolved(); }
-    // Whether resolveHostnames() asks a DNS server for the VPN server's name (an imported profile's).
+    // Whether resolveHostnames() asks a DNS server for the VPN server's name (an imported profile's). Not
+    // for a lookup through the proxy, which needs nothing opened in the firewall.
     virtual bool needsHostnameLookup() const { return false; }
+    // The attempt that asked has ended: what is under way is given up.
+    virtual void cancelHostnameLookups() {}
     // Only the automatic walk changes protocol between attempts.
     virtual bool hasProtocolChanged() { return false; }
 

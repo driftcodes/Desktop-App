@@ -1,5 +1,6 @@
 #include "ovpnroutingpolicy.h"
 
+#include <QHostAddress>
 #include <QtGlobal>
 #include <algorithm>
 #include <utility>
@@ -184,6 +185,29 @@ bool hasLoopbackWrapperRemote(const QString &config)
         }
     });
     return found;
+}
+
+bool hasHostnameRemote(const QString &config)
+{
+    bool found = false;
+    forEachDirective(config, true, [&found](const QStringList &tokens) {
+        if (directiveName(tokens) == "remote" && tokens.size() > 1 && QHostAddress(tokens[1]).isNull()) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+QString removeRoutesTo(const QString &config, const QStringList &hosts)
+{
+    QStringList lines = config.split('\n');
+    lines.erase(std::remove_if(lines.begin(), lines.end(), [&hosts](const QString &line) {
+        const QStringList tokens = tokenizeOvpnLine(line);
+        const QString name = directiveName(tokens);
+        return (name == "route" || name == "route-ipv6") && QHostAddress(tokens.value(1)).isNull() &&
+               hosts.contains(tokens.value(1), Qt::CaseInsensitive);
+    }), lines.end());
+    return lines.join('\n');
 }
 
 bool OvpnRoutingPolicy::isPushedOptionAccepted(const QString &option) const

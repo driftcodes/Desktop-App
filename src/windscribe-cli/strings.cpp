@@ -157,6 +157,8 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
             return QString("Error: The SOCKS5 proxy does not offer a usable UDP relay, so OpenVPN UDP cannot go through it. Choose OpenVPN TCP (or a TCP remote)");
         case ConnectError::kSocksUdpNoResponse:
             return QString("Error: No answer from the VPN server through the SOCKS5 proxy over UDP (the proxy or its upstream may not carry UDP). Choose OpenVPN TCP (or a TCP remote)");
+        case ConnectError::kProxiedLookupFailed:
+            return QString("Error: The VPN server's name could not be looked up through the SOCKS5 proxy, and Windscribe never looks it up outside the proxy. Check that the proxy is running, or use OpenVPN TCP or a server given by its IP address");
         default:
             if (!state.connectErrorDetail.isEmpty()) {
                 return QString("Error: %1").arg(static_cast<int>(state.connectError)) + QString(". ") + state.connectErrorDetail;

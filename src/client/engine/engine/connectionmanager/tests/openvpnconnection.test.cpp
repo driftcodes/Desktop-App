@@ -1053,6 +1053,34 @@ void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefused()
     QCOMPARE(preparedSpy.count(), 0);
 }
 
+void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefusesHostname()
+{
+    // OpenVPN would look the name up itself, outside the proxy. Refused before the proxy is even asked.
+    ScriptedSocksServer proxy({3, 13}, {QByteArray::fromHex("0500"), QByteArray::fromHex("050000017f0000011f90")});
+    QVERIFY(proxy.listen());
+    OpenVpnSessionParams params = makeSocksSessionParams(proxy.port(), "", "");
+    params.isSocksUdpEnabled = true;
+    CurrentConnectionDescr descr = makeUdpDescr();
+    descr.connectionNodeType = CONNECTION_NODE_CUSTOM_CONFIG;
+    for (const bool isTcp : {false, true}) {
+        descr.protocol = isTcp ? types::Protocol::OPENVPN_TCP : types::Protocol::OPENVPN_UDP;
+        descr.openVpn.customConfig = QString("dev tun\nremote vpn.example.com 443 %1\r\n").arg(isTcp ? "tcp" : "udp");
+        OpenVPNConnection conn(nullptr, helper_, descr.protocol, params);
+        QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+        QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+        conn.prepare(descr, makeEnv());
+        if (isTcp) {  // the proxy gets the name
+            QVERIFY(preparedSpy.wait(5000));
+            QCOMPARE(failedSpy.count(), 0);
+        } else {
+            QTRY_COMPARE(failedSpy.count(), 1);
+            QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kProxiedLookupFailed);
+            QCOMPARE(preparedSpy.count(), 0);
+            QVERIFY(proxy.received().isEmpty());
+        }
+    }
+}
+
 void TestOpenVPNConnection::testPrepareUdpWithSocksUdpTimeout()
 {
     // method accepted, then no answer to UDP ASSOCIATE within the probe timeout: UDP unavailable (the

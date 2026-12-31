@@ -271,6 +271,7 @@ private slots:
     void testProxyRetryUdpAssociationIsFresh();
     void testProxyRetryStopsOnPermanentError();
     void testProxyRetryStopsOnUnknownReason();
+    void testProxiedLookupFailure();
     void testProxyRetryDeadlineNotMoved();
     void testProxyRetryDeadlineEndsWithLastError();
     void testProxyRetryNoAttemptPastDeadline();

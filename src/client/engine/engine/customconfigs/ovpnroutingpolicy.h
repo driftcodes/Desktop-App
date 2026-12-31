@@ -69,4 +69,12 @@ QStringList tokenizeOvpnLine(const QString &line);
 // 0.0.0.0/1 and 128.0.0.0/1 through the tunnel.
 bool hasLoopbackWrapperRemote(const QString &config);
 
+// Whether a "remote" directive names its server by hostname. OpenVPN looks such a name up by itself, in plain
+// DNS, to reach it over UDP through a SOCKS5 proxy (over TCP the proxy gets the name). The helper refuses
+// that launch by the same rule (OvpnDirectiveWhitelist::hasHostnameRemote).
+bool hasHostnameRemote(const QString &config);
+
+// The config without its "route" and "route-ipv6" lines to one of these hosts.
+QString removeRoutesTo(const QString &config, const QStringList &hosts);
+
 } // namespace customconfigs

@@ -944,8 +944,15 @@ void ConnectionManager::onHostnamesResolved()
     currentConnectionDescr_ = attemptStrategy_->getCurrentConnectionSettings();
 
     if (currentConnectionDescr_.connectionNodeType == CONNECTION_NODE_ERROR) {
-        qCWarning(LOG_CONNECTION) << "attemptStrategy_.getCurrentConnectionSettings returned incorrect value";
-        failWithError(ConnectError::kLocationUnavailable);
+        qCWarning(LOG_CONNECTION) << "No server to connect to, error" << static_cast<int>(currentConnectionDescr_.nodeError);
+        if (currentConnectionDescr_.nodeError == ConnectError::kProxiedLookupFailed) {
+            recordAttemptError(ConnectError::kProxiedLookupFailed);
+            // The proxy may be starting, or have lost its own connection.
+            if (retryThroughProxy(ConnectError::kProxiedLookupFailed, proxy_retry::FailureKind::kTemporary)) {
+                return;
+            }
+        }
+        failWithError(currentConnectionDescr_.nodeError);
         return;
     }
 
@@ -969,7 +976,7 @@ void ConnectionManager::onHostnamesResolved()
         return;
     }
 
-    qCInfo(LOG_CONNECTION) << "Connecting to IP:" << currentConnectionDescr_.ip << " protocol:" << currentConnectionDescr_.protocol.toLongString() << " port:" << currentConnectionDescr_.port;
+    qCInfo(LOG_CONNECTION) << "Connecting to IP:" << (currentConnectionDescr_.ip.isEmpty() ? QString("(resolved by the proxy)") : currentConnectionDescr_.ip) << " protocol:" << currentConnectionDescr_.protocol.toLongString() << " port:" << currentConnectionDescr_.port;
     emit attemptStarting(isSocksUdpAttempt());
     if (!lastRequest_.openVpn.amneziawgPreset.isEmpty()) {
         qCInfo(LOG_CONNECTION) << "Using protocol tweaks, preset:" << lastRequest_.openVpn.amneziawgPreset;
@@ -1530,6 +1537,9 @@ void ConnectionManager::setState(State state, ReconnectCause cause)
     state_ = state;
     reconnectCause_ = cause;
     setHostnameLookup(false);  // whatever the attempt was waiting for
+    if (attemptStrategy_) {
+        attemptStrategy_->cancelHostnameLookups();
+    }
 }
 
 void ConnectionManager::enterStopping()

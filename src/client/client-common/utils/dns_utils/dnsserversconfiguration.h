@@ -2,6 +2,7 @@
 
 #include <QStringList>
 #include <QMutex>
+#include "encrypteddns.h"
 #include "types/enums.h"
 
 // singleton, global current DNS-servers configuration
@@ -20,11 +21,15 @@ public:
 
     std::vector<std::string> getCurrentDnsServers() const;
 
+    // The encrypted service for a lookup through the proxy.
+    encrypted_dns::Server serverForProxiedLookups() const;
+
     void setConnectedState(const QStringList &vpnDnsServers);
     void setDisconnectedState();
 
 private:
     QStringList ips;
+    DNS_POLICY_TYPE policy_ = DNS_TYPE_CLOUDFLARE;
 
     QStringList vpnDnsServers_;
     bool isConnectedToVpn_ = false;

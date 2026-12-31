@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <QSet>
 #include "engine/customconfigs/ovpncustomconfig.h"
+#include "engine/customconfigs/ovpnroutingpolicy.h"
 #include "engine/customconfigs/wireguardcustomconfig.h"
+#include "utils/dns_utils/dnsserversconfiguration.h"
 #include "utils/log/categories.h"
 #include "utils/networkingvalidation.h"
 #include "utils/ws_assert.h"
@@ -18,6 +20,11 @@ CustomConfigLocationInfo::CustomConfigLocationInfo(const LocationID &locationId,
 {
 }
 
+CustomConfigLocationInfo::~CustomConfigLocationInfo()
+{
+    cancelLookups();
+}
+
 bool CustomConfigLocationInfo::isExistSelectedNode() const
 {
     if (!config_->isCorrect())
@@ -29,7 +36,7 @@ bool CustomConfigLocationInfo::isExistSelectedNode() const
     {
         if (selected_ >= 0 && selected_ < remotes_.count())
         {
-            if (!remotes_[selected_].isHostname)
+            if (!remotes_[selected_].isHostname || remotes_[selected_].isNameForProxy)
             {
                 return true;
             }
@@ -114,6 +121,115 @@ void CustomConfigLocationInfo::resolveHostnames(const QString &onlyProtocol)
     }
 }
 
+void CustomConfigLocationInfo::cancelLookups()
+{
+    ++lookupGeneration_;
+    const auto lookups = std::move(lookups_);
+    lookups_.clear();
+    for (const auto &lookup : lookups) {
+        if (lookup) {
+            lookup->cancel();
+        }
+    }
+    isProxiedLookupActive_ = false;
+    if (!bAllResolved_) {
+        remotes_.clear();  // the next resolveHostnames() starts from the beginning
+    }
+}
+
+std::shared_ptr<WSNetCancelableCallback> CustomConfigLocationInfo::startLookup(const QString &hostname, const QString &encryptedServerUrl,
+                                                                              WSNetDnsResolverCallback callback)
+{
+    auto resolver = WSNet::instance()->dnsResolver();
+    if (!encryptedServerUrl.isEmpty()) {
+        return resolver->lookupThroughProxy(hostname.toStdString(), 0, IpFamily::kIpv4, encryptedServerUrl.toStdString(), callback);
+    }
+    // Custom configs may legitimately point at v6-only or dual-stack hostnames. We must ask for both
+    // families so we can see when the resolver returns only IPv6 and warn the user clearly instead of
+    // silently failing the firewall path. The actual connection still uses IPv4 only (see
+    // onDnsRequestFinished()).
+    return resolver->lookup(hostname.toStdString(), 0, IpFamily::kBoth, callback);
+}
+
+void CustomConfigLocationInfo::lookUp(const QString &hostname, const QString &encryptedServerUrl)
+{
+    const int generation = lookupGeneration_;
+    // The callback runs on wsnet's thread. `this` is valid there: the destructor cancels it first.
+    lookups_.push_back(startLookup(hostname, encryptedServerUrl,
+        [this, hostname, generation](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> result) {
+            QMetaObject::invokeMethod(this, [this, hostname, generation, result] { // NOLINT: false positive for memory leak
+                if (generation == lookupGeneration_) {
+                    onDnsRequestFinished(hostname, result);
+                }
+            }, Qt::QueuedConnection);
+        }));
+}
+
+void CustomConfigLocationInfo::resolveHostnamesThroughProxy(const QString &onlyProtocol)
+{
+    auto *config = dynamic_cast<customconfigs::OvpnCustomConfig const *>(config_.data());
+    if (!config) {
+        WS_ASSERT(false);  // only OpenVPN goes through a proxy
+        return;
+    }
+    if (isProxiedLookupActive_) {
+        return;  // its answer is for this attempt too
+    }
+    if (!isThroughProxy_) {
+        // Nothing found out without the proxy is used with it.
+        cancelLookups();
+        remotes_.clear();
+        selected_ = selectedHostname_ = 0;
+        isThroughProxy_ = true;
+        bAllResolved_ = true;
+        globalPort_ = config->globalPort();
+        globalProtocol_ = config->globalProtocol();
+        for (const auto &remote : config->remotes()) {
+            const bool isTcp = remote.protocol.compare("tcp", Qt::CaseInsensitive) == 0;
+            if (NetworkingValidation::isIpv6(remote.hostname) ||
+                (!onlyProtocol.isEmpty() && remote.protocol.compare(onlyProtocol, Qt::CaseInsensitive) != 0)) {
+                continue;
+            }
+            RemoteDescr rd;
+            rd.ipOrHostname_ = remote.hostname;
+            rd.isHostname = !NetworkingValidation::isIp(remote.hostname);
+            rd.isResolved = false;
+            rd.isNameForProxy = rd.isHostname && isTcp;
+            rd.port = remote.port;
+            rd.protocol = remote.protocol;
+            rd.remoteCmdLine = remote.originalRemoteCommand;
+            remotes_ << rd;
+        }
+    }
+    failedProxiedLookups_.clear();
+    resolveSelectedNodeThroughProxy();
+}
+
+void CustomConfigLocationInfo::resolveSelectedNodeThroughProxy()
+{
+    for (int i = nodeCount(); i > 0 && !isExistSelectedNode(); --i) {
+        if (!failedProxiedLookups_.contains(remotes_[selected_].ipOrHostname_)) {
+            isProxiedLookupActive_ = true;
+            const auto server = DnsServersConfiguration::instance().serverForProxiedLookups();
+            qCInfo(LOG_CONNECTION) << "Looking up" << remotes_[selected_].ipOrHostname_ << "over HTTPS, through the proxy, with" << server.name;
+            lookUp(remotes_[selected_].ipOrHostname_, server.url);
+            return;
+        }
+        selectNextNode();
+    }
+    emit hostnamesResolved();
+}
+
+int CustomConfigLocationInfo::nodeCount() const
+{
+    // selectNextNode() visits every IP of every remote; a hostname without one still takes one step.
+    int count = 0;
+    for (const auto &remote : remotes_) {
+        count += remote.isHostname ? std::max(1, static_cast<int>(remote.ipsForHostname_.count())) : 1;
+    }
+    return count;
+}
+
 void CustomConfigLocationInfo::resolveHostnamesForWireGuardConfig()
 {
     auto *config = dynamic_cast<customconfigs::WireguardCustomConfig const *>(config_.data());
@@ -149,17 +265,7 @@ void CustomConfigLocationInfo::resolveHostnamesForWireGuardConfig()
             rd.isResolved = false;
             isExistsHostnames = true;
 
-            auto callback = [this] (std::uint64_t requestId, const std::string &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
-            {
-                QMetaObject::invokeMethod(this, [this, hostname, result] { // NOLINT: false positive for memory leak
-                    onDnsRequestFinished(hostname, result);
-                });
-            };
-            // Custom configs may legitimately point at v6-only or dual-stack hostnames. We must
-            // ask for both families so we can see when the resolver returns only IPv6 and warn
-            // the user clearly instead of silently failing the firewall path. The actual
-            // connection still uses IPv4 only — see onDnsRequestFinished().
-            WSNet::instance()->dnsResolver()->lookup(remote.toStdString(), 0, IpFamily::kBoth, callback);
+            lookUp(remote, QString());
         }
         remotes_ << rd;
     }
@@ -187,8 +293,6 @@ void CustomConfigLocationInfo::resolveHostnamesForOVPNConfig(const QString &only
     const QVector<customconfigs::RemoteCommandLine> remotes = config->remotes();
     for (const auto &remote : remotes)
     {
-        // Under a proxy only TCP remotes can be used: the others are not kept, so their hostnames
-        // are never looked up.
         if (!onlyProtocol.isEmpty() && remote.protocol.compare(onlyProtocol, Qt::CaseInsensitive) != 0)
         {
             continue;
@@ -234,13 +338,7 @@ void CustomConfigLocationInfo::resolveHostnamesForOVPNConfig(const QString &only
             }
             requestedHostnames.insert(remote.hostname);
 
-            auto callback = [this] (std::uint64_t requestId, const std::string &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
-            {
-                QMetaObject::invokeMethod(this, [this, hostname, result] { // NOLINT: false positive for memory leak
-                    onDnsRequestFinished(hostname, result);
-                });
-            };
-            WSNet::instance()->dnsResolver()->lookup(remote.hostname.toStdString(), 0, IpFamily::kBoth, callback);
+            lookUp(remote.hostname, QString());
         }
     }
     if (!isExistsHostnames)
@@ -257,6 +355,10 @@ QString CustomConfigLocationInfo::getSelectedIp() const
     if (!remotes_[selected_].isHostname)
     {
         return remotes_[selected_].ipOrHostname_;
+    }
+    else if (remotes_[selected_].isNameForProxy)
+    {
+        return QString();
     }
     else
     {
@@ -310,8 +412,16 @@ QString CustomConfigLocationInfo::getOvpnData() const
 QString CustomConfigLocationInfo::getOvpnConfigForSelectedEndpoint() const
 {
     QString line = getSelectedRemoteCommand();
-    line.replace(remotes_[selected_].ipOrHostname_, getSelectedIp());
-    return getOvpnData() + line + "\r\n";
+    if (!remotes_[selected_].isNameForProxy) {
+        line.replace(remotes_[selected_].ipOrHostname_, getSelectedIp());
+    }
+    QString data = getOvpnData();
+    if (isThroughProxy_) {
+        // OpenVPN looks up a hostname in a route by itself. A route around the tunnel to the server is not
+        // needed with a proxy, which is what is dialed.
+        data = customconfigs::removeRoutesTo(data, config_->hostnames());
+    }
+    return data + line + "\r\n";
 }
 
 QString CustomConfigLocationInfo::getFilename() const
@@ -338,6 +448,9 @@ bool CustomConfigLocationInfo::isAllowFirewallAfterConnection() const
 
 void CustomConfigLocationInfo::selectNextNode()
 {
+    if (remotes_.isEmpty()) {
+        return;  // a lookup was given up (cancelLookups)
+    }
     if (remotes_[selected_].isHostname)
     {
         if (selectedHostname_ < (remotes_[selected_].ipsForHostname_.count() - 1))
@@ -376,16 +489,9 @@ bool CustomConfigLocationInfo::selectNodeWithProtocol(const QString &protocol)
         return false;
     }
 
-    // selectNextNode() cycles through every IP of every remote and wraps to the start, so this many
-    // steps visit each node once. A hostname that resolved to nothing still takes one step.
-    int nodeCount = 0;
-    for (const auto &remote : remotes_) {
-        nodeCount += remote.isHostname ? std::max(1, static_cast<int>(remote.ipsForHostname_.count())) : 1;
-    }
-
     const int startSelected = selected_;
     const int startSelectedHostname = selectedHostname_;
-    for (int i = 0; i < nodeCount; ++i) {
+    for (int i = nodeCount(); i > 0; --i) {
         if (isExistSelectedNode() && getSelectedProtocol().compare(protocol, Qt::CaseInsensitive) == 0) {
             return true;
         }
@@ -412,15 +518,14 @@ QString CustomConfigLocationInfo::getLogString() const
     return ret;
 }
 
-void CustomConfigLocationInfo::onDnsRequestFinished(const std::string &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
+void CustomConfigLocationInfo::onDnsRequestFinished(const QString &qHostname, std::shared_ptr<WSNetDnsRequestResult> result)
 {
-    const QString qHostname = QString::fromStdString(hostname);
     // Several remote lines can share a hostname (e.g. "remote vpn.example.com 1194 udp" and
     // "remote vpn.example.com 443 tcp"); every one of them takes this answer. Stopping at the first
     // match left the others unresolved, so hostnamesResolved() was never emitted and the connect hung.
     bool logged = false;
     for (int i = 0; i < remotes_.count(); ++i) {
-        if (remotes_[i].isHostname && remotes_[i].ipOrHostname_ == qHostname) {
+        if (remotes_[i].isHostname && !remotes_[i].isNameForProxy && remotes_[i].ipOrHostname_ == qHostname) {
             // We requested kBoth so we can detect v6-only / dual-stack cases explicitly. The
             // VPN data path is still v4-only today, so we filter to v4 here. When v6 was the
             // only answer, log a clear warning and leave ipsForHostname_ empty — that drives
@@ -458,6 +563,16 @@ void CustomConfigLocationInfo::onDnsRequestFinished(const std::string &hostname,
                 qCWarning(LOG_CONNECTION) << "Hostname:" << qHostname << "did not resolve to any IP";
             }
         }
+    }
+
+    if (isThroughProxy_) {
+        isProxiedLookupActive_ = false;
+        if (!isExistSelectedNode()) {
+            qCWarning(LOG_CONNECTION) << "The lookup through the proxy failed; it is not repeated outside the proxy";
+            failedProxiedLookups_ << qHostname;
+        }
+        resolveSelectedNodeThroughProxy();
+        return;
     }
 
     // Emit once, on the answer that completes the set; a late duplicate answer must not start the
