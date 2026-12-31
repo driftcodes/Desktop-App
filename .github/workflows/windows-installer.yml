@@ -55,6 +55,22 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # As cmake/fetch_wsnet.cmake does it, but now: the build itself comes to it only after vcpkg, up to an hour later.
+      - name: Check that the wsnet patches apply
+        shell: pwsh
+        run: |
+          $fetch = Get-Content cmake/fetch_wsnet.cmake -Raw
+          $url = [regex]::Match($fetch, 'GIT_REPOSITORY\s+(\S+)').Groups[1].Value
+          $commit = [regex]::Match($fetch, 'GIT_TAG\s+(\S+)').Groups[1].Value
+          $config = [regex]::Match($fetch, 'GIT_CONFIG\s+([^\r\n]+)').Groups[1].Value.Trim() -split '\s+' | ForEach-Object { '-c'; $_ }
+          $root = (Get-Location).Path.Replace('\', '/')
+          git clone -q @config $url "$env:RUNNER_TEMP/wsnet-check"
+          Set-Location "$env:RUNNER_TEMP/wsnet-check"
+          git checkout -q --detach $commit
+          if ($LASTEXITCODE -ne 0) { throw "wsnet $commit was not found" }
+          cmake "-DPATCH_DIR=$root/cmake/wsnet-patches" -P "$root/cmake/apply_wsnet_patches.cmake"
+          if ($LASTEXITCODE -ne 0) { throw "The wsnet patches do not apply" }
+
       - name: Choose signing mode
         shell: pwsh
         run: |

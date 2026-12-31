@@ -3237,6 +3237,11 @@ tunnel. Now `routeAddresses_` holds the answers of the present attempt only, and
 A reconnect through a proxy tries again through the same proxy as for any other temporary failure (5 s and more, at most one hour); without a proxy,
 with encrypted DNS, the connection ends with the message as before. Nothing is asked elsewhere, and no route is left out.
 
+**Build run #43 (52982146093, `acc672e7`, 2026-12-31) failed, no installer.** The patched OpenVPN was built. Then wsnet patches 0005 and 0006
+did not apply: they had CRLF lines for three files that are LF in the build (`core.eol=lf` in `cmake/fetch_wsnet.cmake`) once
+patches 0003 and 0004 have written them. The local check had left that setting out. Both are LF now and give the same source as before; the
+workflow tries the patches at its start. When you make a wsnet patch, test it with `git clone -c core.autocrlf=false -c core.eol=lf`.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
