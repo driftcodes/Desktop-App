@@ -214,6 +214,15 @@ void testUsesUdp()
     VERIFY(!hasNameToLookUp("client\nremote 5.6.7.8 443\nroute 10.0.0.0 255.0.0.0 vpn_gateway 5\nroute remote_host 255.255.255.255 net_gateway\n"
                             "route 10.0.0.0 255.0.0.0 default\nlocal 192.168.1.5\nlocal *\n# route files.example.com\n<ca>\nroute nas\n</ca>\n"));
 
+    // OpenVPN looks a name in these up as well, but they never reach it: not on the list, with a name or an address.
+    // hasNameToLookUp() has to know them before one is put there.
+    for (const char *line : {"route-ipv6 files.example.com/64", "route-ipv6 2001:db8::/32", "ifconfig-ipv6 files.example.com/64 2001:db8::1",
+                             "route-gateway gw.example.com", "route-ipv6-gateway gw.example.com"}) {
+        std::string filtered;
+        VERIFY(filters(std::string("client\nremote 5.6.7.8 443\n") + line + "\n", filtered));
+        VERIFY(contains(filtered, "remote 5.6.7.8 443") && !contains(filtered, "ipv6") && !contains(filtered, "gateway"));
+    }
+
     using OvpnDirectiveWhitelist::usesUdp;
     // what the client writes for its own locations
     VERIFY(usesUdp("client\r\nremote 5.6.7.8\r\nport 443\r\nproto udp\r\n"));
