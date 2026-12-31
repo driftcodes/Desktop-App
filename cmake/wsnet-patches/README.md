@@ -267,6 +267,22 @@ callback takes it: the app ended with an uncaught lock error (0xC0000409) at its
 - `WSNET_PATCH_TEST_HOOKS`: `setDnsServers` accepts `address:port`, for hosts where port 53 is not available
   (`WSNET_TEST_DNS_PORT` of the tests). Not in the app.
 
+## 0006-dns-answers-belong-to-their-server.patch
+
+Review of build #43 (finding 3). `DnsCache` kept answers by name and address family alone. After a change of the DNS
+servers the previous ones' answers were still used, and an answer that came after the change was kept for the new ones.
+
+- `WSNetDnsResolver::configurationNumber()` goes up when other servers are set, plain or encrypted (the URL or an
+  address is enough). `DnsCache` empties itself when the number is another one, and keeps an answer only if the number is
+  still the one from before its lookup.
+- A request whose answer, or failure, is an outdated one does not connect to that address: its lookup is repeated with
+  the servers set now, once per change, within the request's own time limit. This is checked again after the wait for the
+  firewall. A proxy set in the meantime has priority: then nothing is looked up directly (0001).
+- Another encrypted server set: the previous one is not asked any more (not its second address either), and its late
+  failure does not mark the new one as failing.
+- Encryption turned on: the plain lookups under way and waiting end at once with an error. They would have gone on in
+  plain text, the waiting ones to the system's servers. The requests that wait for them repeat them encrypted.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
@@ -275,7 +291,7 @@ and with `ApiResourcesManager` and a real libcurl against a TLS server of its ow
 (`certificate_failure.test.cpp`: trusted, untrusted, wrong host name, cut-off handshake, closed port), and
 with the whole HTTP layer through a proxy of its own on 127.0.0.1, HTTP CONNECT and SOCKS5
 (`proxied_login.test.cpp`: the first login and signup of a new installation, 0003), and the resolver with a
-DNS-over-HTTPS server, a proxy and a counting plain DNS server of its own (`encrypted_dns.test.cpp`, 0004;
+DNS-over-HTTPS server, a proxy and a counting plain DNS server of its own (`encrypted_dns.test.cpp`, 0004 to 0006;
 `dns_tests.exe --live` asks the four real services that the app offers).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP

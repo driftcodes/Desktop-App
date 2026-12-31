@@ -413,6 +413,68 @@ void TestCustomConfigLocationInfo::testDirectAnswersAreNotUsedThroughTheProxy()
     QVERIFY(!info->lookups[1]->encryptedServerUrl.isEmpty());
 }
 
+void TestCustomConfigLocationInfo::testAnswersOfAnotherDnsSettingAreNotUsed_data()
+{
+    QTest::addColumn<bool>("isProxied");
+    QTest::newRow("direct") << false;
+    QTest::newRow("through the proxy") << true;
+}
+
+void TestCustomConfigLocationInfo::testAnswersOfAnotherDnsSettingAreNotUsed()
+{
+    QFETCH(bool, isProxied);
+    auto &config = DnsServersConfiguration::instance();
+    config.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, "https://a.example.com/dns-query", "192.168.1.53");
+    auto info = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote vpn.example.com 1194 udp\n");
+    QSignalSpy resolvedSpy(info.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+    const auto resolve = [&]() { isProxied ? info->resolveHostnamesThroughProxy(QString()) : info->resolveHostnames(); };
+    resolve();
+    info->lookups[0]->answer({"5.6.7.8", "5.6.7.9"});
+    QTRY_COMPARE(resolvedSpy.count(), 1);
+    info->selectNextNode();
+
+    // The same setting, also through a connection and back: the answer is kept.
+    config.setConnectedState(QStringList{"127.0.0.1"});
+    config.setDisconnectedState();
+    ++info->configurationNumberNow;
+    resolve();
+    QCOMPARE(resolvedSpy.count(), 2);
+    QCOMPARE(info->lookups.count(), 1);
+    QCOMPARE(info->getSelectedIp(), QString("5.6.7.9"));
+
+    // Changed between two attempts, only in the server's address.
+    config.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, "https://a.example.com/dns-query", "192.168.1.54");
+    resolve();
+    QCOMPARE(resolvedSpy.count(), 2);
+    QCOMPARE(info->lookups.count(), 2);
+
+    // Changed while the lookup runs: the late answer, or failure, is the previous server's.
+    for (const bool isAnswered : {true, false}) {
+        const auto late = info->lookups.last();
+        const int count = info->lookups.count();
+        config.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, isAnswered ? "https://b.example.com/dns-query" : "https://c.example.com/dns-query", "192.168.1.54");
+        late->answer(isAnswered ? std::vector<std::string>{"5.6.7.10"} : std::vector<std::string>{});
+        QTRY_COMPARE(info->lookups.count(), count + 1);
+        QCOMPARE(resolvedSpy.count(), 2);
+        if (isProxied) {
+            QCOMPARE(info->lookups.last()->encryptedServerUrl, config.serverForProxiedLookups().url);
+        }
+    }
+    info->lookups.last()->answer({"5.6.7.11"});
+    QTRY_COMPARE(resolvedSpy.count(), 3);
+    QCOMPARE(info->getSelectedIp(), QString("5.6.7.11"));
+    QCOMPARE(info->directLookups(), isProxied ? 0 : info->lookups.count());
+
+    // The tunnel's DNS went while a direct lookup ran: once more. A proxied one does not depend on it.
+    auto other = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote vpn.example.com 1194 udp\n");
+    isProxied ? other->resolveHostnamesThroughProxy(QString()) : other->resolveHostnames();
+    ++other->configurationNumberNow;
+    other->lookups[0]->answer({"5.6.7.8"});
+    QTRY_VERIFY(isProxied ? other->isExistSelectedNode() : other->lookups.count() == 2);
+    QCOMPARE(other->lookups.count(), isProxied ? 1 : 2);
+    config.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
+}
+
 void TestCustomConfigLocationInfo::testProxiedLookupUsesTheEncryptedSetting()
 {
     const QString body = "dev tun\nauth-user-pass\nremote a.example.com 1194 udp\nremote c.example.com 443 tcp\n";

@@ -2002,6 +2002,7 @@ void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
     if (isDnsPolicyChanged) {
         internal_dns::change(engineSettings_, DnsServersConfiguration::instance(), firewallExceptions_, *WSNet::instance()->dnsResolver(),
                              [this] { updateFirewallOnBoot(); }, [this] { updateFirewallSettings(); });
+        locationsModel_->onDnsSettingChanged();
         updateDiagnosticProxyState();
     } else {
         updateFirewallOnBoot();

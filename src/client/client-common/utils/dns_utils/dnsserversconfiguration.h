@@ -50,6 +50,9 @@ public:
     // The encrypted service for a lookup through the proxy; no url: none, the custom one is incomplete.
     encrypted_dns::Server serverForProxiedLookups() const;
 
+    // Which setting it is, connected or not: other than before, and what was looked up with it is not used any more.
+    QString settingId() const;
+
     void setConnectedState(const QStringList &vpnDnsServers);
     void setDisconnectedState();
 

@@ -65,6 +65,15 @@ encrypted_dns::Server DnsServersConfiguration::getCurrentEncryptedServer() const
     return server;
 }
 
+QString DnsServersConfiguration::settingId() const
+{
+    QMutexLocker locker(&mutex_);
+    if (policy_ != DNS_TYPE_CUSTOM_ENCRYPTED) {
+        return QString::number(policy_);
+    }
+    return QString::number(policy_) + ' ' + customEncryptedUrl_ + ' ' + customEncryptedIp_;
+}
+
 void DnsServersConfiguration::setConnectedState(const QStringList &vpnDnsServers)
 {
     QMutexLocker locker(&mutex_);

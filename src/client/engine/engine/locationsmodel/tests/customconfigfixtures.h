@@ -109,7 +109,10 @@ public:
         return static_cast<int>(std::count_if(lookups.begin(), lookups.end(), [](const auto &l) { return l->encryptedServerUrl.isEmpty(); }));
     }
 
+    std::uint64_t configurationNumberNow = 0;
+
 protected:
+    std::uint64_t dnsConfigurationNumber() const override { return configurationNumberNow; }
     std::shared_ptr<wsnet::WSNetCancelableCallback> startLookup(const QString &hostname, const QString &encryptedServerUrl,
                                                                 wsnet::WSNetDnsResolverCallback callback) override
     {

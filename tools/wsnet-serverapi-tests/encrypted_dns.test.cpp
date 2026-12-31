@@ -1,4 +1,4 @@
-// Build #43: DNS over HTTPS in wsnet (cmake/wsnet-patches/0004, 0005), for the app's own lookups and for the
+// Build #43: DNS over HTTPS in wsnet (cmake/wsnet-patches/0004 to 0006), for the app's own lookups and for the
 // lookups of VPN servers that are reached through a proxy.
 //
 // The real resolver (DnsResolver, with c-ares behind it), HTTP layer and libcurl against servers of the test
@@ -32,7 +32,9 @@
 
 #include "dnsresolver/dnsresolver.h"
 #include "dnsresolver/dohmessage.h"
+#include "httpnetworkmanager/dnscache.h"
 #include "httpnetworkmanager/httpnetworkmanager.h"
+#include "utils/requesterror.h"
 #include "utils/wsnet_logger.h"
 
 using namespace wsnet;
@@ -103,7 +105,8 @@ public:
     unsigned short port() const { return port_; }
     std::string url() const { return "https://dns.fake.test:" + std::to_string(port_) + "/dns-query"; }
 
-    std::atomic<Behaviour> behaviour{Behaviour::kAnswer};
+    std::atomic<Behaviour> behaviour{Behaviour::kAnswer};  // kHold: until it is set to another
+    std::atomic<std::uint32_t> address{0xc0000207};        // the A record: 192.0.2.7
     std::atomic<int> connections{0};
     std::atomic<int> tunnels{0};        // through HTTP CONNECT or SOCKS5
     std::atomic<int> queries{0};
@@ -195,16 +198,20 @@ private:
     void answer(SSL *ssl, const std::string &head, const std::string &query)
     {
         ++queries;
-        if (head.rfind("POST /dns-query ", 0) != 0 || head.find("application/dns-message") == std::string::npos ||
+        if ((head.rfind("POST /dns-query ", 0) != 0 && head.rfind("POST /dns-query?b ", 0) != 0) || head.find("application/dns-message") == std::string::npos ||
             head.find("Windscribe") != std::string::npos || query.size() < 17) {
             ++badRequests;
             return;
         }
-        const Behaviour b = behaviour;
-        while (b == Behaviour::kHold && !stop_) std::this_thread::sleep_for(2ms);
+        Behaviour b = behaviour;
+        while (b == Behaviour::kHold && !stop_) {
+            std::this_thread::sleep_for(2ms);
+            b = behaviour;
+        }
+        const std::uint32_t ip = address;
         if (b == Behaviour::kHold || b == Behaviour::kDrop) return;
         const bool isA = query[query.size() - 3] == 1;
-        const std::string data = isA ? record("\xc0\x0c", 1, std::string("\xc0\x00\x02\x07", 4))
+        const std::string data = isA ? record("\xc0\x0c", 1, u16(static_cast<int>(ip >> 16)) + u16(static_cast<int>(ip & 0xffff)))
                                      : record("\xc0\x0c", 28, std::string("\x20\x01\x0d\xb8", 4) + std::string(11, '\0') + '\x07');
         std::string body = b == Behaviour::kNoSuchName ? answerTo(query, {}, 3)
                          : b == Behaviour::kServfail   ? answerTo(query, {}, 2)
@@ -254,6 +261,7 @@ public:
                     continue;
                 }
                 ++queries;
+                if (isSilent) continue;
                 d.resize(n);
                 const size_t end = d.find('\0', 12) + 5;
                 const bool isA = d[end - 3] == 1;
@@ -269,6 +277,7 @@ public:
         thread_.join();
     }
     std::atomic<int> queries{0};
+    std::atomic<bool> isSilent{false};
 
 private:
     boost::asio::io_context io_;
@@ -366,6 +375,86 @@ struct Rig
 };
 
 const std::vector<std::string> kIp{"192.0.2.7"};
+const std::vector<std::string> kPlainIp{"192.0.2.99"};
+
+// A server of the app at several addresses of this computer and one port: which of them is connected to.
+class Targets
+{
+public:
+    explicit Targets(const std::vector<std::string> &addresses) : counts_(addresses.size())
+    {
+        for (const std::string &address : addresses) {
+            tcp::acceptor a(io_);
+            a.open(tcp::v4());
+            a.bind({boost::asio::ip::make_address(address), port_});
+            a.listen();
+            a.non_blocking(true);
+            port_ = a.local_endpoint().port();
+            acceptors_.push_back(std::move(a));
+        }
+        thread_ = std::thread([this] {
+            while (!stop_) {
+                for (size_t i = 0; i < acceptors_.size(); ++i) {
+                    tcp::socket s(io_);
+                    boost::system::error_code ec;
+                    acceptors_[i].accept(s, ec);
+                    if (!ec) ++counts_[i];
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+        });
+    }
+    ~Targets()
+    {
+        stop_ = true;
+        thread_.join();
+    }
+    std::string url() const { return "https://api.example.com:" + std::to_string(port_) + "/"; }
+    int connections(size_t i) const { return counts_[i]; }
+
+private:
+    boost::asio::io_context io_;
+    unsigned short port_ = 0;
+    std::vector<tcp::acceptor> acceptors_;
+    std::vector<std::atomic<int>> counts_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+constexpr std::uint32_t loopback(int last) { return 0x7f000000u + static_cast<std::uint32_t>(last); }
+// Asks nobody; other DNS servers are set in the middle of lookup() if asked for.
+class SettableResolver : public WSNetDnsResolver
+{
+public:
+    void setDnsServers(const std::vector<std::string> &) override {}
+    std::uint64_t configurationNumber() const override { return number; }
+    std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &, std::uint64_t userDataId, IpFamily, WSNetDnsResolverCallback callback) override
+    {
+        id = userDataId;
+        answer = callback;
+        if (isChangedMeanwhile) ++number;
+        return std::make_shared<CancelableCallback<WSNetDnsResolverCallback>>(callback);
+    }
+    std::shared_ptr<WSNetDnsRequestResult> lookupBlocked(const std::string &, IpFamily) override { return nullptr; }
+    std::uint64_t number = 0, id = 0;
+    bool isChangedMeanwhile = false;
+    WSNetDnsResolverCallback answer;
+};
+class Answer : public WSNetDnsRequestResult
+{
+public:
+    std::vector<std::string> ips() const override { return kIp; }
+    std::uint32_t elapsedMs() const override { return 1; }
+    std::shared_ptr<WSNetRequestError> error() const override { return RequestError::createCaresSuccess(); }
+};
+template <typename F>
+bool eventually(F f, std::chrono::milliseconds limit = 5s)
+{
+    for (const auto end = std::chrono::steady_clock::now() + limit; !f();) {
+        if (std::chrono::steady_clock::now() > end) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
 
 template <typename F>
 void test(const char *name, F f)
@@ -732,6 +821,248 @@ int main(int argc, char **argv)
         VERIFY(!rig.resolver.lookupBlocked("vpn.example.com", IpFamily::kIpv4)->error()->isSuccess());
         VERIFY(std::chrono::steady_clock::now() - start < 1s);
         release.set_value();
+    });
+
+    // Patch 0006. Answers were kept by the name alone, whoever had given them.
+    test("another DNS setting: nothing kept from the previous one is used, and its own is kept", [&] {
+        DohServer first(good), second(good);
+        second.address = 0xc0000208;  // 192.0.2.8
+        const std::string other = first.url() + "/other";
+        struct Setting { const char *name; std::string url; std::vector<std::string> ips; };
+        const std::vector<Setting> settings{{"plain", "", {}}, {"first", first.url(), {"127.0.0.1"}}, {"second", second.url(), {"127.0.0.1"}},
+                                            {"only the address differs", second.url(), {"127.0.0.1", "127.0.0.2"}},
+                                            {"only the URL differs", "https://dns.fake.test:" + std::to_string(first.port()) + "/dns-query?b", {"127.0.0.1"}}};
+        for (const Setting &before : settings) {
+            for (const Setting &after : settings) {
+                Rig rig;
+                std::mutex m;
+                std::map<std::uint64_t, DnsCacheResult> results;
+                DnsCache cache(&rig.resolver, [&](const DnsCacheResult &r) {
+                    std::lock_guard<std::mutex> l(m);
+                    results[r.id] = r;
+                });
+                std::uint64_t id = 0;
+                const auto resolve = [&](bool &isFromCache) {
+                    const DnsCacheResult r = cache.resolve(++id, "api.example.com", IpFamily::kIpv4);
+                    isFromCache = r.bFromCache;
+                    if (r.bFromCache) return r.ips;
+                    VERIFY(eventually([&] { std::lock_guard<std::mutex> l(m); return results.count(id) == 1; }));
+                    std::lock_guard<std::mutex> l(m);
+                    return results[id].ips;
+                };
+                const auto expected = [&](const Setting &s) {
+                    return s.url.empty() ? kPlainIp : s.url.find(std::to_string(second.port())) != std::string::npos ? std::vector<std::string>{"192.0.2.8"} : kIp;
+                };
+                bool isFromCache = false;
+                rig.resolver.setEncryptedServer(before.url, before.ips);
+                VERIFY(resolve(isFromCache) == expected(before) && !isFromCache);
+                VERIFY(resolve(isFromCache) == expected(before) && isFromCache);
+                rig.resolver.setEncryptedServer(after.url, after.ips);
+                const bool isSame = &before == &after;
+                VERIFY(resolve(isFromCache) == expected(after));
+                if (isFromCache != isSame) std::printf("  %s -> %s\n", before.name, after.name);
+                VERIFY(isFromCache == isSame);
+                VERIFY(resolve(isFromCache) == expected(after) && isFromCache);
+            }
+        }
+        // other plain servers
+        Rig rig;
+        const std::uint64_t number = rig.resolver.configurationNumber();
+        rig.resolver.setDnsServers({plainServer()});
+        VERIFY(rig.resolver.configurationNumber() == number);
+        rig.resolver.setDnsServers({plainServer(), "127.0.0.78"});
+        VERIFY(rig.resolver.configurationNumber() != number);
+        plain.queries = 0;
+    });
+    test("an answer that comes after the change: no connection to its address, not kept, the request goes on", [&] {
+        for (const bool isFailure : {false, true}) {
+            DohServer first(good), second(good);
+            Targets targets({"127.0.0.21", "127.0.0.22"});
+            first.address = loopback(21);
+            second.address = loopback(22);
+            first.behaviour = Behaviour::kHold;
+            Rig rig;
+            rig.resolver.setEncryptedServer(first.url(), {"127.0.0.1"});
+            const auto r = rig.request(targets.url(), 8000);
+            VERIFY(eventually([&] { return first.queries == 1; }));
+            rig.resolver.setEncryptedServer(second.url(), {"127.0.0.1"});
+            // one with the new setting meanwhile: its answer is there before the late one
+            const auto meanwhile = rig.request(targets.url(), 8000);
+            VERIFY(meanwhile->wait() && !meanwhile->isDnsError);
+            VERIFY(targets.connections(1) == 1 && r->completions == 0);
+            first.behaviour = isFailure ? Behaviour::kDrop : Behaviour::kAnswer;
+            VERIFY(r->wait() && !r->isDnsError);
+            VERIFY(!rig.resolver.isEncryptedServerFailing());  // the previous one's failure is not the new one's
+            VERIFY(second.queries == 1);                       // kept, and the late answer has not removed it
+            const auto next = rig.request(targets.url(), 8000);
+            VERIFY(next->wait());
+            rig.onThread();
+            VERIFY(second.queries == 1 && first.queries == 1);
+            VERIFY(targets.connections(0) == 0 && targets.connections(1) == 3);
+            VERIFY(r->completions == 1 && meanwhile->completions == 1 && next->completions == 1);
+        }
+        VERIFY(plain.queries == 0);
+    });
+    test("changed while the firewall is being opened for the old address: that address is given up", [&] {
+        DohServer first(good), second(good);
+        Targets targets({"127.0.0.21", "127.0.0.22"});
+        first.address = loopback(21);
+        second.address = loopback(22);
+        Rig rig;
+        rig.resolver.setEncryptedServer(first.url(), {"127.0.0.1"});
+        std::mutex m;
+        std::vector<std::set<std::string>> permitted;
+        std::atomic<bool> isAsked{false}, mayGoOn{false};
+        rig.http->setWhitelistIpsCallback([&](const std::set<std::string> &ips) {
+            {
+                std::lock_guard<std::mutex> l(m);
+                permitted.push_back(ips);
+            }
+            isAsked = true;
+            while (!mayGoOn) std::this_thread::sleep_for(1ms);
+        });
+        const auto r = rig.request(targets.url(), 8000);
+        VERIFY(eventually([&] { return isAsked.load(); }));
+        rig.resolver.setEncryptedServer(second.url(), {"127.0.0.1"});
+        mayGoOn = true;
+        VERIFY(r->wait() && !r->isDnsError);
+        VERIFY(targets.connections(0) == 0 && targets.connections(1) == 1 && r->completions == 1);
+        std::lock_guard<std::mutex> l(m);
+        VERIFY(permitted.size() == 3 && permitted[0] == std::set<std::string>{"127.0.0.21"} && permitted[1].empty() && permitted[2] == std::set<std::string>{"127.0.0.22"});
+    });
+    test("changed in the moment the lookup starts: its answer is not kept either", [&] {
+        for (const bool isChanged : {true, false}) {
+            SettableResolver resolver;
+            DnsCacheResult delivered{};
+            DnsCache cache(&resolver, [&delivered](const DnsCacheResult &r) { delivered = r; });
+            resolver.isChangedMeanwhile = isChanged;
+            VERIFY(!cache.resolve(1, "api.example.com", IpFamily::kIpv4).bFromCache);
+            resolver.answer(resolver.id, "api.example.com", std::make_shared<Answer>());
+            VERIFY(delivered.id == 1 && delivered.ips == kIp && cache.isOutdated(delivered) == isChanged);
+            resolver.isChangedMeanwhile = false;
+            VERIFY(cache.resolve(2, "api.example.com", IpFamily::kIpv4).bFromCache == !isChanged);
+        }
+    });
+    test("both changed while the firewall is being opened: no new direct lookup, the request goes through the proxy", [&] {
+        DohServer first(good), second(good), proxy(good);
+        Targets targets({"127.0.0.21", "127.0.0.22"});
+        first.address = loopback(21);
+        second.address = loopback(22);
+        Rig rig;
+        rig.resolver.setEncryptedServer(first.url(), {"127.0.0.1"});
+        std::atomic<bool> isAsked{false}, mayGoOn{false};
+        rig.http->setWhitelistIpsCallback([&](const std::set<std::string> &) {
+            isAsked = true;
+            while (!mayGoOn) std::this_thread::sleep_for(1ms);
+        });
+        const auto r = rig.request(targets.url(), 8000);
+        VERIFY(eventually([&] { return isAsked.load(); }));
+        rig.resolver.setEncryptedServer(second.url(), {"127.0.0.1"});
+        std::thread other([&] { rig.proxy("http", proxy.port()); });
+        std::this_thread::sleep_for(100ms);
+        mayGoOn = true;
+        other.join();
+        VERIFY(r->wait());
+        VERIFY(proxy.tunnels == 1 && proxy.target() == "api.example.com" && r->completions == 1);
+        VERIFY(second.connections == 0 && targets.connections(0) == 0 && targets.connections(1) == 0);
+    });
+    test("changes again and again: one completion, within the request's own time limit", [&] {
+        DohServer first(good), second(good);
+        first.behaviour = second.behaviour = Behaviour::kHold;
+        Rig rig;
+        const auto start = std::chrono::steady_clock::now();
+        rig.resolver.setEncryptedServer(first.url(), {"127.0.0.1"});
+        const auto r = rig.request("https://api.example.com/", 1500);
+        for (int i = 0; r->completions == 0 && std::chrono::steady_clock::now() - start < 10s; ++i) {
+            rig.resolver.setEncryptedServer(i % 2 ? first.url() : second.url(), {"127.0.0.1"});
+            // each lookup ends soon after its server was replaced
+            (i % 2 ? second : first).behaviour = Behaviour::kDrop;
+            std::this_thread::sleep_for(60ms);
+            (i % 2 ? second : first).behaviour = Behaviour::kHold;
+        }
+        VERIFY(r->completions == 1);
+        VERIFY(std::chrono::steady_clock::now() - start < 6s);
+        rig.onThread();
+        VERIFY(r->completions == 1 && plain.queries == 0);
+    });
+    test("a proxy set together with another DNS server: the waiting request goes through the proxy, not directly", [&] {
+        DohServer first(good), second(good), proxy(good);
+        Targets targets({"127.0.0.21", "127.0.0.22"});
+        first.address = loopback(21);
+        second.address = loopback(22);
+        first.behaviour = Behaviour::kHold;
+        Rig rig;
+        rig.resolver.setEncryptedServer(first.url(), {"127.0.0.1"});
+        const auto r = rig.request(targets.url(), 8000);
+        VERIFY(eventually([&] { return first.queries == 1; }));
+        rig.resolver.setEncryptedServer(second.url(), {"127.0.0.1"});
+        rig.proxy("http", proxy.port());
+        first.behaviour = Behaviour::kAnswer;
+        VERIFY(r->wait());
+        VERIFY(proxy.tunnels == 1 && proxy.target() == "api.example.com");
+        VERIFY(second.queries == 0 && targets.connections(0) == 0 && targets.connections(1) == 0 && r->completions == 1);
+        plain.queries = 0;
+    });
+    test("the previous server's second address is not tried after the change", [&] {
+        DohServer first(good), second(good);
+        first.behaviour = Behaviour::kHold;
+        Rig rig;
+        rig.resolver.setEncryptedServer(first.url(), {"127.0.0.1", "127.0.0.1"});
+        const auto r = rig.request("https://api.example.com/", 8000);
+        VERIFY(eventually([&] { return first.queries == 1; }));
+        rig.resolver.setEncryptedServer(second.url(), {"127.0.0.1"});
+        first.behaviour = Behaviour::kDrop;
+        VERIFY(eventually([&] { return second.queries == 1; }));
+        std::this_thread::sleep_for(100ms);
+        VERIFY(first.connections == 1 && first.queries == 1);
+        r->handle->cancel();
+    });
+    test("encryption turned on: the plain lookups under way and waiting end, none is sent or repeated in plain text", [&] {
+        for (const bool isRequest : {false, true}) {
+            DohServer server(good);
+            Targets targets({"127.0.0.21"});
+            server.address = loopback(21);
+            Rig rig;
+            plain.isSilent = true;
+            plain.queries = 0;
+            struct Pending { std::atomic<int> calls{0}, failures{0}; } pending;
+            std::vector<std::shared_ptr<WSNetCancelableCallback>> handles;
+            std::vector<std::shared_ptr<Rig::Request>> requests;
+            const int count = 6;
+            for (int i = 0; i < count; ++i) {
+                // the first one is sent, the others wait behind it
+                if (isRequest)
+                    requests.push_back(rig.request(targets.url() + std::to_string(i), 8000));
+                else
+                    handles.push_back(rig.resolver.lookup("n" + std::to_string(i) + ".example.com", 5, IpFamily::kIpv4,
+                                                          [&pending](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> r) {
+                                                              pending.failures += !r->error()->isSuccess();
+                                                              ++pending.calls;
+                                                          }));
+                if (i == 0) VERIFY(eventually([&] { return plain.queries > 0; }));
+            }
+            // in the order of DnsServersConfiguration::applyTo(): then the system's servers, which must not get them
+            rig.resolver.setEncryptedServer(server.url(), {"127.0.0.1"});
+            std::this_thread::sleep_for(20ms);  // what was sent just before arrives
+            const int before = plain.queries;
+            VERIFY(before == 1);
+            rig.resolver.setDnsServers({plainServer(), "127.0.0.78"});
+            plain.isSilent = false;
+            if (isRequest) {
+                for (const auto &r : requests) VERIFY(r->wait(3s) && !r->isDnsError && r->completions == 1);
+                VERIFY(targets.connections(0) == count);
+            } else {
+                VERIFY(eventually([&] { return pending.calls == count; }, 2s));
+            }
+            std::this_thread::sleep_for(2500ms);  // c-ares repeats after 2 s
+            VERIFY(plain.queries == before);
+            if (!isRequest) VERIFY(pending.calls == count && pending.failures == count);
+            VERIFY(rig.direct().isAnswered && plain.queries == before);
+            // and off again: plain works
+            rig.resolver.setEncryptedServer("", {});
+            VERIFY(rig.direct("again.example.com").ips == kPlainIp);
+        }
+        plain.queries = 0;
     });
 
     if (g_failures) {

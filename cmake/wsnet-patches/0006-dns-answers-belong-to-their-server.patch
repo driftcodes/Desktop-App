@@ -1,0 +1,616 @@
+diff --git a/include/wsnet/WSNetDnsResolver.h b/include/wsnet/WSNetDnsResolver.h
+index 2949185..a73c267 100644
+--- a/include/wsnet/WSNetDnsResolver.h
++++ b/include/wsnet/WSNetDnsResolver.h
+@@ -34,6 +34,9 @@ public:
+     virtual void setEncryptedServer(const std::string &/*url*/, const std::vector<std::string> &/*ips*/) {}
+     // Whether that server did not answer the last time (blocked, unreachable, its certificate refused).
+     virtual bool isEncryptedServerFailing() const { return false; }
++    // Goes up when lookup() starts to ask another server than before (either setting above). An answer to a lookup
++    // begun at an earlier number is the previous server's: not to be kept or used any more. Read it before lookup().
++    virtual std::uint64_t configurationNumber() const { return 0; }
+     // Looks a name up over HTTPS at url through the proxy in force, whatever the settings above are. Without a
+     // proxy it fails and sends nothing. The proxy gets the server's name and resolves it.
+     // Null: not supported by this resolver, the callback is not called.
+diff --git a/src/dnsresolver/dnsresolver.cpp b/src/dnsresolver/dnsresolver.cpp
+index 1a00640..bacdfda 100644
+--- a/src/dnsresolver/dnsresolver.cpp
++++ b/src/dnsresolver/dnsresolver.cpp
+@@ -69,9 +69,9 @@ public:
+     }
+ 
+     DohLookup(WSNetHttpNetworkManager *http, Server server, std::string hostname, std::uint64_t userDataId, IpFamily family,
+-              WSNetDnsResolverCallback callback, std::shared_ptr<std::atomic_bool> isFailing) :
++              WSNetDnsResolverCallback callback, std::shared_ptr<EncryptedServerState> state) :
+         http_(http), server_(std::move(server)), hostname_(std::move(hostname)), userDataId_(userDataId),
+-        callback_(std::move(callback)), isFailing_(std::move(isFailing))
++        callback_(std::move(callback)), state_(std::move(state))
+     {
+         if (family != IpFamily::kIpv6)
+             queries_.push_back({ doh::RecordType::kA });
+@@ -88,7 +88,7 @@ public:
+         if (error != ARES_SUCCESS) {
+             g_logger->warn("DNS over HTTPS: nothing sent, {}", error == ARES_ENOSERVER ? "the server's settings are not complete" : "not a valid name");
+             if (error == ARES_ENOSERVER)
+-                *isFailing_ = true;
++                state_->isFailing = true;
+             boost::asio::post(io_context, [self = shared_from_this(), error] {
+                 for (std::size_t i = 0; i < self->queries_.size(); ++i)
+                     self->finish(i, error, {});
+@@ -143,7 +143,7 @@ private:
+         const std::weak_ptr<DohLookup> weak = weak_from_this();
+         request->setObsoleteCheck([weak] {
+             const auto self = weak.lock();
+-            return !self || self->isCanceled_;
++            return !self || self->isCanceled_ || self->state_->isReplaced;
+         });
+ 
+         std::lock_guard<std::mutex> lock(mutex_);
+@@ -162,7 +162,7 @@ private:
+         if (error->isSuccess() && error->httpResponseCode() == 200) {
+             const doh::Answer answer = doh::parseAnswer(data, hostname_, queries_[index].type);
+             if (answer.status != doh::Status::kBadAnswer) {
+-                *isFailing_ = false;
++                state_->isFailing = false;
+                 finish(index, codeOf(answer.status), answer.ips);
+                 return;
+             }
+@@ -170,12 +170,13 @@ private:
+         // Never the name: it is what the encryption hides.
+         g_logger->info("DNS over HTTPS: no answer from the server ({}, HTTP status {})", error->toString(), error->httpResponseCode());
+         // A request stopped because the proxy changed is not repeated either: its caller decides what is next.
+-        const bool isStopped = error->toString() == RequestError::createProxyChanged()->toString();
++        // Nor one of a server that is no longer the one to ask.
++        const bool isStopped = error->toString() == RequestError::createProxyChanged()->toString() || state_->isReplaced;
+         if (!isStopped && !server_.isProxyRequired && ipIndex + 1 < server_.ips.size()) {
+             send(index, ipIndex + 1);
+             return;
+         }
+-        *isFailing_ = true;
++        state_->isFailing = true;
+         // As a DNS error whatever it was: the DNS server's certificate, say, is not the certificate of the
+         // server that the caller wants to reach.
+         finish(index, error->isNoNetworkError() ? ARES_ECONNREFUSED : error->isSuccess() ? ARES_EBADRESP : ARES_ETIMEOUT, {});
+@@ -210,7 +211,7 @@ private:
+     const std::string hostname_;
+     const std::uint64_t userDataId_;
+     CancelableCallback<WSNetDnsResolverCallback> callback_;
+-    std::shared_ptr<std::atomic_bool> isFailing_;
++    std::shared_ptr<EncryptedServerState> state_;
+     const std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();
+     std::atomic_bool isCanceled_ = false;
+     std::mutex mutex_;  // queries_, pending_
+@@ -227,39 +228,63 @@ bool DnsResolver::init()
+ 
+ void DnsResolver::setDnsServers(const std::vector<std::string> &dnsServers)
+ {
+-    plain_.setDnsServers(dnsServers);
++    bool isChanged = false;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        isChanged = dnsServers_ != dnsServers;
++        dnsServers_ = dnsServers;
++    }
++    plain_.setDnsServers(dnsServers);  // without mutex_: it can wait for a callback that starts a lookup
++    // After the change: a lookup of the new servers may still get the old number, and is repeated for nothing. The
++    // other way round an answer of the old ones would pass for a new one.
++    if (isChanged)
++        ++configurationNumber_;
+ }
+ 
+ void DnsResolver::setEncryptedServer(const std::string &url, const std::vector<std::string> &ips)
+ {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    if (encryptedServer_.url != url || encryptedServer_.ips != ips) {
++    bool isTurnedOn = false;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (encryptedServer_.url == url && encryptedServer_.ips == ips)
++            return;
+         g_logger->info("DNS over HTTPS for the app's own lookups: {}", url.empty() ? "off" : "on");
+-        *isFailing_ = false;
++        isTurnedOn = encryptedServer_.url.empty();
++        serverState_->isReplaced = true;
++        serverState_ = std::make_shared<EncryptedServerState>();
++        encryptedServer_ = { url, ips };
++        ++configurationNumber_;
+     }
+-    encryptedServer_ = { url, ips };
++    // The plain lookups still under way or waiting would go on in plain text, the waiting ones to the servers set
++    // now (the system's). None does once this has returned. Without mutex_: a callback may start a lookup.
++    if (isTurnedOn)
++        plain_.stopLookups();
+ }
+ 
+ bool DnsResolver::isEncryptedServerFailing() const
+ {
+-    return *isFailing_;
++    std::lock_guard<std::mutex> lock(mutex_);
++    return serverState_->isFailing;
+ }
+ 
+ std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback)
+ {
+     DohLookup::Server server;
++    std::shared_ptr<EncryptedServerState> state;
+     {
+         std::lock_guard<std::mutex> lock(mutex_);
++        // With the lock held, so that setEncryptedServer() finds it to stop. It only joins a queue here.
++        if (encryptedServer_.url.empty())
++            return plain_.lookup(hostname, userDataId, ipFamily, callback);
+         server.url = encryptedServer_.url;
+         server.ips = encryptedServer_.ips;
++        state = serverState_;
+     }
+-    if (server.url.empty())
+-        return plain_.lookup(hostname, userDataId, ipFamily, callback);
+ 
+     if (server.ips.size() > 2)
+         server.ips.resize(2);
+     server.timeoutMs = kDirectTimeoutMs;
+-    auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, isFailing_);
++    auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, state);
+     request->start(io_context_);
+     return request;
+ }
+@@ -271,7 +296,7 @@ std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookupThroughProxy(const s
+     server.isProxyRequired = true;
+     server.timeoutMs = kProxiedTimeoutMs;
+     // Says nothing about the server of the app's own lookups.
+-    auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, std::make_shared<std::atomic_bool>(false));
++    auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, std::make_shared<EncryptedServerState>());
+     request->start(io_context_);
+     return request;
+ }
+@@ -279,18 +304,21 @@ std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookupThroughProxy(const s
+ std::shared_ptr<WSNetDnsRequestResult> DnsResolver::lookupBlocked(const std::string &hostname, IpFamily ipFamily)
+ {
+     DohLookup::Server server;
++    std::shared_ptr<EncryptedServerState> state;
+     {
+         std::lock_guard<std::mutex> lock(mutex_);
+-        if (encryptedServer_.url.empty())
+-            return plain_.lookupBlocked(hostname, ipFamily);
+         server.url = encryptedServer_.url;
+         server.ips = encryptedServer_.ips;
++        state = serverState_;
+     }
+-    // Known at once: no need for the event loop, which may be waiting for the calling thread.
+-    if (const int error = DohLookup::errorBeforeSending(httpNetworkManager_, server, hostname); error != ARES_SUCCESS) {
+-        if (error == ARES_ENOSERVER)
+-            *isFailing_ = true;
+-        return std::make_shared<DohResult>(std::vector<std::string>(), 0, dnsError(error));
++    const bool isEncrypted = !server.url.empty();
++    if (isEncrypted) {
++        // Known at once: no need for the event loop, which may be waiting for the calling thread.
++        if (const int error = DohLookup::errorBeforeSending(httpNetworkManager_, server, hostname); error != ARES_SUCCESS) {
++            if (error == ARES_ENOSERVER)
++                state->isFailing = true;
++            return std::make_shared<DohResult>(std::vector<std::string>(), 0, dnsError(error));
++        }
+     }
+     struct Wait
+     {
+@@ -304,8 +332,9 @@ std::shared_ptr<WSNetDnsRequestResult> DnsResolver::lookupBlocked(const std::str
+         wait->result = result;
+         wait->condition.notify_all();
+     });
+-    // Bounded: the network thread may itself be waiting for the calling thread (a firewall change).
+-    const auto limit = std::chrono::milliseconds(2 * kDirectTimeoutMs + 1000);
++    // Bounded: the network thread may itself be waiting for the calling thread (a firewall change). Plain DNS has a
++    // thread and time limits of its own, which are normally far below the bound here.
++    const auto limit = std::chrono::milliseconds(isEncrypted ? 2 * kDirectTimeoutMs + 1000 : 60000);
+     std::shared_ptr<WSNetDnsRequestResult> result;
+     {
+         std::unique_lock<std::mutex> lock(wait->mutex);
+diff --git a/src/dnsresolver/dnsresolver.h b/src/dnsresolver/dnsresolver.h
+index b09c5bb..f69c0b0 100644
+--- a/src/dnsresolver/dnsresolver.h
++++ b/src/dnsresolver/dnsresolver.h
+@@ -12,6 +12,12 @@
+ 
+ namespace wsnet {
+ 
++struct EncryptedServerState
++{
++    std::atomic_bool isFailing = false;   // it did not answer the last time
++    std::atomic_bool isReplaced = false;  // another one, or plain DNS, is set: it is not asked any more
++};
++
+ // The resolver the rest of wsnet and the app use: plain DNS (DnsResolver_cares) or, with an encrypted server
+ // set, DNS over HTTPS. There is no way from one to the other: a lookup that cannot be answered over HTTPS
+ // fails, it is never repeated in plain text.
+@@ -31,6 +37,7 @@ public:
+     void setDnsServers(const std::vector<std::string> &dnsServers) override;
+     void setEncryptedServer(const std::string &url, const std::vector<std::string> &ips) override;
+     bool isEncryptedServerFailing() const override;
++    std::uint64_t configurationNumber() const override { return configurationNumber_; }
+ 
+     std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback) override;
+     std::shared_ptr<WSNetCancelableCallback> lookupThroughProxy(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, const std::string &url, WSNetDnsResolverCallback callback) override;
+@@ -50,9 +57,12 @@ private:
+     DnsResolver_cares plain_;
+     WSNetHttpNetworkManager *httpNetworkManager_ = nullptr;
+     mutable std::mutex mutex_;
++    std::vector<std::string> dnsServers_;  // the ones plain_ has
+     EncryptedServer encryptedServer_;
++    std::atomic<std::uint64_t> configurationNumber_ = 0;
++    // Of encryptedServer_: another one gets its own, which a late failure of the previous one does not reach.
+     // Shared with the lookups under way, which may finish later than this object.
+-    std::shared_ptr<std::atomic_bool> isFailing_ = std::make_shared<std::atomic_bool>(false);
++    std::shared_ptr<EncryptedServerState> serverState_ = std::make_shared<EncryptedServerState>();
+ };
+ 
+ } // namespace wsnet
+diff --git a/src/dnsresolver/dnsresolver_cares.cpp b/src/dnsresolver/dnsresolver_cares.cpp
+index 6a88034..fe0b3a1 100644
+--- a/src/dnsresolver/dnsresolver_cares.cpp
++++ b/src/dnsresolver/dnsresolver_cares.cpp
+@@ -77,6 +77,14 @@ void DnsResolver_cares::setDnsServers(const std::vector<std::string> &dnsServers
+     dnsServers_ = DnsServers(dnsServers);
+ }
+ 
++void DnsResolver_cares::stopLookups()
++{
++    // The gate: the worker is not in the middle of a step that sends, and the next one sees this.
++    std::lock_guard<std::recursive_mutex> gate(gate_->mutex);
++    std::lock_guard locker(mutex_);
++    stoppedBefore_ = curRequestId_;
++}
++
+ std::shared_ptr<WSNetCancelableCallback> DnsResolver_cares::lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback)
+ {
+     std::lock_guard locker(mutex_);
+@@ -189,8 +197,8 @@ void DnsResolver_cares::run()
+             while (!localQueue.empty()) {
+                 QueueItem qi = localQueue.front();
+                 localQueue.pop();
+-                if (qi.callback->isCanceled()) {
+-                    forgetRequest(qi.requestId);
++                if (qi.callback->isCanceled() || isStopped(qi)) {
++                    drop(qi);
+                     continue;
+                 }
+                 submit(channel, qi);
+@@ -294,6 +302,17 @@ void DnsResolver_cares::submit(ares_channel channel, const QueueItem &qi)
+     ares_getaddrinfo(channel, arg->qi.hostname.c_str(), nullptr, &hints, caresAddrInfoCallback, arg);
+ }
+ 
++void DnsResolver_cares::drop(const QueueItem &qi)
++{
++    forgetRequest(qi.requestId);
++    if (qi.callback->isCanceled())
++        return;
++    auto result = std::make_shared<DnsRequestResult>();
++    result->elapsedMs_ = qi.startTime.time_since_epoch().count() == 0 ? 0 : (unsigned int)utils::since(qi.startTime).count();
++    result->error_ = std::make_shared<RequestError>(ARES_ECANCELLED, RequestErrorType::kCares);
++    qi.callback->call(qi.userDataId, qi.hostname, result);
++}
++
+ void DnsResolver_cares::forgetRequest(std::uint64_t requestId)
+ {
+     std::lock_guard locker(mutex_);
+@@ -304,7 +323,7 @@ bool DnsResolver_cares::restartAfterCancellations(ares_channel channel, DnsServe
+ {
+     bool anyCancelled = false;
+     for (const auto &it : submitted_) {
+-        if (it.second.callback->isCanceled()) {
++        if (it.second.callback->isCanceled() || isStopped(it.second)) {
+             anyCancelled = true;
+             break;
+         }
+@@ -327,8 +346,8 @@ bool DnsResolver_cares::restartAfterCancellations(ares_channel channel, DnsServe
+     std::vector<QueueItem> restart;
+     restart.swap(restart_);
+     for (const QueueItem &qi : restart) {
+-        if (qi.callback->isCanceled())      // cancelled meanwhile
+-            forgetRequest(qi.requestId);
++        if (qi.callback->isCanceled() || isStopped(qi))      // cancelled meanwhile, or stopped
++            drop(qi);
+         else
+             submit(channel, qi);
+     }
+diff --git a/src/dnsresolver/dnsresolver_cares.h b/src/dnsresolver/dnsresolver_cares.h
+index b714ed6..a836831 100644
+--- a/src/dnsresolver/dnsresolver_cares.h
++++ b/src/dnsresolver/dnsresolver_cares.h
+@@ -65,6 +65,10 @@ public:
+     // called with a lock held that a completion callback takes (as for cancel()).
+     static void cancelTogether(const std::vector<std::shared_ptr<WSNetCancelableCallback>> &handles);
+ 
++    // Ends the lookups under way and waiting: they fail (ARES_ECANCELLED), and once this has returned none of them
++    // sends anything more. As cancel(), not to be called with a lock held that a completion callback takes.
++    void stopLookups();
++
+ private:
+     void run();
+     static void caresAddrInfoCallback(void *arg, int status, int timeouts, struct ares_addrinfo *result);
+@@ -120,6 +124,7 @@ private:
+     std::set<std::uint64_t> activeRequests_;
+     DnsServers dnsServers_;
+     std::uint64_t curRequestId_;
++    std::atomic<std::uint64_t> stoppedBefore_ = 0;  // stopLookups(): the request ids below this one
+ 
+     // Worker-thread only (run() and the c-ares callback, which c-ares calls on that thread).
+     // Lookups handed to c-ares and not finished yet.
+@@ -131,7 +136,10 @@ private:
+ 
+     std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
+ 
++    bool isStopped(const QueueItem &qi) const { return qi.requestId < stoppedBefore_; }
+     void submit(ares_channel channel, const QueueItem &qi);
++    // Instead of sending it: cancelled, no callback; stopped, its failure.
++    void drop(const QueueItem &qi);
+     void forgetRequest(std::uint64_t requestId);
+     // A cancelled lookup must stop producing DNS traffic. c-ares cannot cancel one query, so when a
+     // submitted lookup has been cancelled, all outstanding queries are cancelled and the others are
+diff --git a/src/httpnetworkmanager/dnscache.cpp b/src/httpnetworkmanager/dnscache.cpp
+index ae72382..e1e0f44 100644
+--- a/src/httpnetworkmanager/dnscache.cpp
++++ b/src/httpnetworkmanager/dnscache.cpp
+@@ -26,15 +26,16 @@ DnsCacheResult DnsCache::resolve(std::uint64_t id, const std::string &hostname,
+     std::lock_guard locker(mutex_);
+     assert(activeRequests_.find(id) == activeRequests_.end());
+ 
++    const std::uint64_t configuration = checkConfiguration();  // before the lookup: see configurationNumber()
+     if (!bypassCache) {
+         auto it = cache_.find({hostname, ipFamily});
+         if (it != cache_.end()) {
+-            return DnsCacheResult { id, true, it->second, 0, RequestError::createCaresSuccess() };
++            return DnsCacheResult { id, true, it->second, 0, RequestError::createCaresSuccess(), configuration };
+         }
+     }
+     auto asyncRequest = dnsResolver_->lookup(hostname, id, ipFamily, std::bind(&DnsCache::onDnsResolved, this, std::placeholders::_1, std::placeholders::_2, ipFamily, std::placeholders::_3));
+-    activeRequests_[id] = asyncRequest;
+-    return DnsCacheResult { id, false, std::vector<std::string>(), 0, RequestError::createCaresSuccess() };
++    activeRequests_[id] = { asyncRequest, configuration };
++    return DnsCacheResult { id, false, std::vector<std::string>(), 0, RequestError::createCaresSuccess(), configuration };
+ }
+ 
+ void DnsCache::cancel(std::uint64_t id)
+@@ -45,7 +46,7 @@ void DnsCache::cancel(std::uint64_t id)
+         auto it = activeRequests_.find(id);
+         if (it == activeRequests_.end())
+             return;
+-        pending = it->second;
++        pending = it->second.handle;
+         activeRequests_.erase(it);
+     }
+     // Outside mutex_: the resolver may be inside this callback right now, waiting for mutex_ in
+@@ -61,7 +62,7 @@ void DnsCache::cancelGroup(const std::vector<std::uint64_t> &ids)
+         for (std::uint64_t id : ids) {
+             auto it = activeRequests_.find(id);
+             if (it != activeRequests_.end()) {
+-                pending.push_back(it->second);
++                pending.push_back(it->second.handle);
+                 activeRequests_.erase(it);
+             }
+         }
+@@ -77,12 +78,24 @@ void DnsCache::cancelAll()
+     {
+         std::lock_guard locker(mutex_);
+         for (auto &it : activeRequests_)
+-            pending.push_back(it.second);
++            pending.push_back(it.second.handle);
+         activeRequests_.clear();
+     }
+     DnsResolver_cares::cancelTogether(pending);
+ }
+ 
++std::uint64_t DnsCache::checkConfiguration()
++{
++    const std::uint64_t configuration = dnsResolver_->configurationNumber();
++    if (cacheConfiguration_ != configuration) {
++        if (!cache_.empty())
++            g_logger->info("Other DNS servers are set: clear DNS cache");
++        cache_.clear();
++        cacheConfiguration_ = configuration;
++    }
++    return configuration;
++}
++
+ void DnsCache::clear()
+ {
+     std::lock_guard locker(mutex_);
+@@ -97,12 +110,15 @@ void DnsCache::onDnsResolved(std::uint64_t id, const std::string &hostname, IpFa
+     if (it == activeRequests_.end())
+         return;     // cancelled (cancel()) after the resolver had already answered
+ 
+-    if (result->error()->isSuccess()) {
++    const std::uint64_t configuration = it->second.configuration;
++    if (checkConfiguration() != configuration) {
++        // the previous servers' answer: not kept, and nothing of the current ones' is removed
++    } else if (result->error()->isSuccess()) {
+         cache_[{hostname, ipFamily}] = result->ips();
+     } else {
+         cache_.erase({hostname, ipFamily});
+     }
+-    callback_(DnsCacheResult { id, false, result->ips(), result->elapsedMs(), result->error() } );
++    callback_(DnsCacheResult { id, false, result->ips(), result->elapsedMs(), result->error(), configuration } );
+ 
+     activeRequests_.erase(it);
+ }
+diff --git a/src/httpnetworkmanager/dnscache.h b/src/httpnetworkmanager/dnscache.h
+index 1ed433d..1f48b3b 100644
+--- a/src/httpnetworkmanager/dnscache.h
++++ b/src/httpnetworkmanager/dnscache.h
+@@ -2,6 +2,7 @@
+ #include <string>
+ #include <map>
+ #include <mutex>
++#include <optional>
+ #include <vector>
+ #include "WSNetDnsResolver.h"
+ 
+@@ -14,10 +15,14 @@ struct DnsCacheResult
+     std::vector<std::string> ips;
+     std::uint32_t elapsedMs;
+     std::shared_ptr<WSNetRequestError> error;
++    // The DNS settings it was looked up with (WSNetDnsResolver::configurationNumber()); none: not looked up.
++    std::optional<std::uint64_t> configuration = std::nullopt;
+ };
+ 
+ typedef std::function<void(const DnsCacheResult &result)> DnsCacheCallback;
+ 
++// The answers belong to the DNS servers that gave them: with other servers set (another App Internal DNS setting, the
++// tunnel's DNS) nothing kept from before is used, and an answer that comes later is delivered but not kept.
+ // TODO: add TTL support, remove from cache + whitelist ips handler
+ class DnsCache final
+ {
+@@ -27,6 +32,8 @@ public:
+ 
+     DnsCacheResult resolve(std::uint64_t id, const std::string &hostname, IpFamily ipFamily, bool bypassCache = false);
+     void clear();
++    // Whether other DNS servers have been set since this lookup began.
++    bool isOutdated(const DnsCacheResult &result) const { return result.configuration && *result.configuration != dnsResolver_->configurationNumber(); }
+     // Drops a pending lookup: its answer is not delivered (no-op for an unknown or finished id).
+     void cancel(std::uint64_t id);
+     // Drop several pending lookups (these ids / all of them) as one group: the resolver takes no step
+@@ -39,7 +46,17 @@ private:
+     DnsCacheCallback callback_;
+     std::mutex mutex_;
+     std::map<std::pair<std::string, IpFamily>, std::vector<std::string> > cache_;
+-    std::map<std::uint64_t, std::shared_ptr<WSNetCancelableCallback> > activeRequests_;
++    std::uint64_t cacheConfiguration_ = 0;  // of all in cache_
++
++    struct ActiveRequest
++    {
++        std::shared_ptr<WSNetCancelableCallback> handle;
++        std::uint64_t configuration;
++    };
++    std::map<std::uint64_t, ActiveRequest> activeRequests_;
++
++    // The current number; empties cache_ if it is not cache_'s. With mutex_ held.
++    std::uint64_t checkConfiguration();
+ 
+     void onDnsResolved(std::uint64_t id, const std::string &hostname, IpFamily ipFamily, std::shared_ptr<WSNetDnsRequestResult> result);
+ };
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+index 7bceb7a..cf11a25 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+@@ -79,13 +79,7 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+         if (testHookBeforeLocalLookup_)
+             testHookBeforeLocalLookup_();
+ #endif
+-        DnsCacheResult result;
+-        // take into account that a SNI domain can be specified
+-        if (!request->sniDomain().empty()) {
+-            result = dnsCache_.resolve(requestId, request->sniDomain(), request->ipFamily(), !request->isUseDnsCache());
+-        } else {
+-            result = dnsCache_.resolve(requestId, request->hostname(), request->ipFamily(), !request->isUseDnsCache());
+-        }
++        const DnsCacheResult result = startLookup(requestId, *request);
+         proxyLock.unlock();
+         if (result.bFromCache) {
+             onDnsResolvedImpl(result);
+@@ -216,6 +210,43 @@ void HttpNetworkManager_impl::clearDnsCache()
+     dnsCache_.clear();
+ }
+ 
++DnsCacheResult HttpNetworkManager_impl::startLookup(std::uint64_t requestId, const WSNetHttpRequest &request)
++{
++    // take into account that a SNI domain can be specified
++    const std::string hostname = request.sniDomain().empty() ? request.hostname() : request.sniDomain();
++    return dnsCache_.resolve(requestId, hostname, request.ipFamily(), !request.isUseDnsCache());
++}
++
++// Each repetition follows a change of the DNS servers, and all of them share the request's own time limit.
++void HttpNetworkManager_impl::repeatLookup(std::uint64_t requestId)
++{
++    auto request = requestsMap_.find(requestId);
++    if (request == requestsMap_.end())
++        return;
++    RequestData &rd = request->second;
++    const auto elapsedMs = static_cast<std::uint32_t>(utils::since(rd.startTime).count());
++    if (rd.request->timeoutMs() <= elapsedMs) {
++        std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = rd.callbacks;
++        const std::uint64_t userDataId = rd.userDataId;
++        requestsMap_.erase(request);
++        callbacks->callFinished(userDataId, elapsedMs, RequestError::createCaresTimeout(), std::string());
++        return;
++    }
++    rd.elapsedBeforeLookupMs = elapsedMs;
++    DnsCacheResult result;
++    {
++        // As in executeRequest(): no lookup is handed over under a decision that is no longer valid; the
++        // transition, already posted, sends the request through the proxy or refuses it.
++        std::lock_guard<std::mutex> lock(proxyMutex_);
++        if (proxy_policy::isDirectDecisionObsolete(rd.proxy, rd.decidedAt, restrictions_))
++            return;
++        result = startLookup(requestId, *rd.request);
++    }
++    g_logger->info("HttpNetworkManager: other DNS servers were set during a lookup; it is repeated with them");
++    if (result.bFromCache)
++        onDnsResolvedImpl(result);
++}
++
+ void HttpNetworkManager_impl::onDnsResolvedCallback(const DnsCacheResult &result)
+ {
+     boost::asio::post(io_context_, [this, result] {
+@@ -244,13 +275,19 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+             return;
+     }
+ 
++    if (dnsCache_.isOutdated(result)) {
++        repeatLookup(result.id);
++        return;
++    }
++
+     if (!result.error->isSuccess()) {
+         request->second.callbacks->callFinished(request->second.userDataId, (std::uint32_t)utils::since(request->second.startTime).count(), result.error, std::string());
+         requestsMap_.erase(request);
+         return;
+     }
+ 
+-    if (request->second.request->timeoutMs() <= result.elapsedMs) {
++    const std::uint32_t lookupMs = request->second.elapsedBeforeLookupMs + result.elapsedMs;
++    if (request->second.request->timeoutMs() <= lookupMs) {
+         request->second.callbacks->callFinished(request->second.userDataId, (std::uint32_t)utils::since(request->second.startTime).count(), RequestError::createCaresTimeout(), std::string());
+         requestsMap_.erase(request);
+         return;
+@@ -281,9 +318,18 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+             callbacks->callFinished(userDataId, elapsedMs, RequestError::createProxyChanged(), std::string());
+             return;
+         }
+-        if (!proxy_policy::isDirectDecisionObsolete(request->second.proxy, request->second.decidedAt, restrictions_)) {
++        const bool isOutdated = dnsCache_.isOutdated(result);  // other DNS servers set during that wait
++        if (!isOutdated && !proxy_policy::isDirectDecisionObsolete(request->second.proxy, request->second.decidedAt, restrictions_)) {
+             request->second.isDispatched = true;
+-            curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs, request->second.proxy);
++            curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - lookupMs, request->second.proxy);
++            return;
++        }
++        if (isOutdated) {
++            lock.unlock();
++            request->second.ips.clear();
++            if (!addedToWhitelist.empty())
++                removeWhitelistIps(addedToWhitelist);
++            repeatLookup(result.id);
+             return;
+         }
+     }
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.h b/src/httpnetworkmanager/httpnetworkmanager_impl.h
+index a59203a..a8280b7 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.h
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.h
+@@ -68,6 +68,8 @@ private:
+         bool isDispatched = false;
+         // restrictions_ when the proxy decision was taken (see proxy_policy::isDirectDecisionObsolete)
+         std::uint64_t decidedAt = 0;
++        // time spent before the DNS lookup under way (it is repeated when other DNS servers are set meanwhile)
++        std::uint32_t elapsedBeforeLookupMs = 0;
+     };
+ 
+     // the proxy for requests started from now on; set from any thread (setProxySettingsFromCaller), read
+@@ -92,6 +94,10 @@ private:
+ 
+     std::set<std::string> whitelistIps_;
+ 
++    // With proxyMutex_ held. For the server's name or the SNI domain in its place.
++    DnsCacheResult startLookup(std::uint64_t requestId, const WSNetHttpRequest &request);
++    // The answer is the previous DNS servers': the same lookup again, with the ones set now.
++    void repeatLookup(std::uint64_t requestId);
+     void onDnsResolvedCallback(const DnsCacheResult &result);
+     void onDnsResolvedImpl(const DnsCacheResult &result);
+ 

@@ -28,6 +28,8 @@ public:
     // model does not resolve their hostnames, ping them or add them to the firewall exceptions: each
     // of those would contact the endpoint (or a resolver) directly over the physical connection.
     void setDirectProbesAllowed(bool allowed);
+    // App Internal DNS was changed: the addresses found with the previous setting are looked up again.
+    void onDnsSettingChanged();
     void setIcmpAllowed(std::function<bool()> isIcmpAllowed) { pingManager_.setIcmpAllowed(std::move(isIcmpAllowed)); }
 
     QSharedPointer<BaseLocationInfo> getMutableLocationInfoById(const LocationID &locationId);
@@ -74,11 +76,13 @@ private:
     QVector<CustomConfigWithPingInfo> pingInfos_;
     QVector<QSharedPointer<const customconfigs::ICustomConfig>> customConfigs_;
     bool directProbesAllowed_ = true;
+    int lookupGeneration_ = 0;  // the answers to an earlier one are not used
 
 
     bool isAllResolved() const;
     void startPingAndWhitelistIps();
     void generateLocationsUpdated();
+    void lookUp(const QString &hostname);
     void onDnsRequestFinished(const QString &hostname, std::shared_ptr<wsnet::WSNetDnsRequestResult> result);
 };
 

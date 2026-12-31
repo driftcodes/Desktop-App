@@ -93,8 +93,34 @@ bool CustomConfigLocationInfo::needsHostnameLookup(const QString &onlyProtocol) 
     return false;
 }
 
+void CustomConfigLocationInfo::dropAnswersOfAnotherSetting()
+{
+    const QString setting = DnsServersConfiguration::instance().settingId();
+    if (dnsSetting_ == setting) {
+        return;
+    }
+    dnsSetting_ = setting;
+    if (std::none_of(remotes_.cbegin(), remotes_.cend(), [](const RemoteDescr &rd) { return rd.isHostname; })) {
+        return;
+    }
+    cancelLookups();
+    if (isThroughProxy_) {
+        for (RemoteDescr &rd : remotes_) {
+            rd.ipsForHostname_.clear();
+            rd.isResolved = false;
+        }
+    } else {
+        remotes_.clear();  // resolveHostnames() starts from the beginning
+        bAllResolved_ = false;
+        selected_ = 0;
+    }
+    selectedHostname_ = 0;
+}
+
 void CustomConfigLocationInfo::resolveHostnames(const QString &onlyProtocol)
 {
+    dropAnswersOfAnotherSetting();
+    onlyProtocol_ = onlyProtocol;
     if (bAllResolved_)
     {
         emit hostnamesResolved();
@@ -151,14 +177,28 @@ std::shared_ptr<WSNetCancelableCallback> CustomConfigLocationInfo::startLookup(c
     return resolver->lookup(hostname.toStdString(), 0, IpFamily::kBoth, callback);
 }
 
+std::uint64_t CustomConfigLocationInfo::dnsConfigurationNumber() const
+{
+    return WSNet::instance()->dnsResolver()->configurationNumber();
+}
+
 void CustomConfigLocationInfo::lookUp(const QString &hostname, const QString &encryptedServerUrl)
 {
     const int generation = lookupGeneration_;
+    const std::uint64_t configurationNumber = dnsConfigurationNumber();
     // The callback runs on wsnet's thread. `this` is valid there: the destructor cancels it first.
     lookups_.push_back(startLookup(hostname, encryptedServerUrl,
-        [this, hostname, generation](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> result) {
-            QMetaObject::invokeMethod(this, [this, hostname, generation, result] { // NOLINT: false positive for memory leak
-                if (generation == lookupGeneration_) {
+        [this, hostname, encryptedServerUrl, generation, configurationNumber](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> result) {
+            QMetaObject::invokeMethod(this, [this, hostname, encryptedServerUrl, generation, configurationNumber, result] { // NOLINT: false positive for memory leak
+                if (generation != lookupGeneration_) {
+                    return;
+                }
+                if (dnsSetting_ != DnsServersConfiguration::instance().settingId()) {
+                    qCInfo(LOG_CONNECTION) << "App Internal DNS was changed during the lookup; it is repeated";
+                    isThroughProxy_ ? resolveHostnamesThroughProxy(onlyProtocol_) : resolveHostnames(onlyProtocol_);
+                } else if (!isThroughProxy_ && configurationNumber != dnsConfigurationNumber()) {
+                    lookUp(hostname, encryptedServerUrl);  // the tunnel's DNS came or went
+                } else {
                     onDnsRequestFinished(hostname, result);
                 }
             }, Qt::QueuedConnection);
@@ -172,6 +212,8 @@ void CustomConfigLocationInfo::resolveHostnamesThroughProxy(const QString &onlyP
         WS_ASSERT(false);  // only OpenVPN goes through a proxy
         return;
     }
+    dropAnswersOfAnotherSetting();
+    onlyProtocol_ = onlyProtocol;
     if (isProxiedLookupActive_) {
         return;  // its answer is for this attempt too
     }

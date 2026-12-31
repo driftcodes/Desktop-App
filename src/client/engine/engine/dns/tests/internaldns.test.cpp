@@ -9,7 +9,10 @@
 #include <wsnet/WSNet.h>
 
 #include "engine/dns/internaldns.h"
+#include "engine/connectstatecontroller/iconnectstatecontroller.h"
 #include "engine/firewall/firewallexceptions.h"
+#include "engine/locationsmodel/customconfiglocationsmodel.h"
+#include "engine/locationsmodel/tests/customconfigfixtures.h"
 
 namespace {
 
@@ -69,6 +72,28 @@ struct Request
     };
     const std::shared_ptr<State> state = std::make_shared<State>();
     std::shared_ptr<wsnet::WSNetCancelableCallback> handle;
+};
+
+class DisconnectedState : public IConnectStateController
+{
+public:
+    DisconnectedState() : IConnectStateController(nullptr) {}
+    CONNECT_STATE currentState() override { return CONNECT_STATE_DISCONNECTED; }
+    CONNECT_STATE prevState() override { return CONNECT_STATE_DISCONNECTED; }
+    DISCONNECT_REASON disconnectReason() override { return DISCONNECTED_ITSELF; }
+    ConnectError connectionError() override { return ConnectError::kNoError; }
+    const LocationID &locationId() override { return id_; }
+
+private:
+    LocationID id_;
+};
+
+class OfflineNetwork : public INetworkDetectionManager
+{
+public:
+    OfflineNetwork() : INetworkDetectionManager(nullptr) {}
+    void getCurrentNetworkInterface(types::NetworkInterface &, bool) override {}
+    bool isOnline() override { return false; }
 };
 
 wsnet::WSNetDnsResolver &resolver() { return *wsnet::WSNet::instance()->dnsResolver(); }
@@ -244,6 +269,36 @@ void TestInternalDns::testIncompleteCustomServer()
         QVERIFY(service.connections > before);
         QCOMPARE(request.state->completions.load(), 1);
     }
+}
+
+// The list of imported profiles looks their servers' names up (for the ping times and the firewall's exceptions).
+void TestInternalDns::testNamesOfImportedProfilesAreAskedAgain()
+{
+    auto &configuration = DnsServersConfiguration::instance();
+    FirewallExceptions exceptions;
+    Service first("a"), second("b"), third("c");
+    configuration.setDisconnectedState();
+    internal_dns::change(first.settings(), configuration, exceptions, resolver(), [] {}, [] {});
+
+    DisconnectedState state;
+    OfflineNetwork network;
+    locationsmodel::CustomConfigLocationsModel model(nullptr, &state, &network);
+    const auto config = customconfig_fixtures::loadOvpnConfig("dev tun\nauth-user-pass\nremote vpn.example.test 443 tcp\n");
+    QVERIFY(config);
+    model.setCustomConfigs({config});
+    QTRY_VERIFY(first.connections > 0);
+    QTRY_VERIFY(resolver().isEncryptedServerFailing());
+
+    internal_dns::change(second.settings(), configuration, exceptions, resolver(), [] {}, [] {});
+    model.onDnsSettingChanged();
+    QTRY_VERIFY(second.connections > 0);
+
+    // Not with a proxy, where nothing is looked up directly.
+    model.setDirectProbesAllowed(false);
+    internal_dns::change(third.settings(), configuration, exceptions, resolver(), [] {}, [] {});
+    model.onDnsSettingChanged();
+    QTest::qWait(300);
+    QCOMPARE(third.connections, 0);
 }
 
 QTEST_MAIN(TestInternalDns)

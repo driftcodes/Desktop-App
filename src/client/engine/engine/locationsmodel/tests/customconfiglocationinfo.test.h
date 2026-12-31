@@ -28,5 +28,7 @@ private slots:
     void testProxiedLookupUsesTheEncryptedSetting();
     void testCanceledLookupsAreForgotten();
     void testDirectAnswersAreNotUsedThroughTheProxy();
+    void testAnswersOfAnotherDnsSettingAreNotUsed_data();
+    void testAnswersOfAnotherDnsSettingAreNotUsed();
     void testProxiedConfigHasNoRouteToTheServersName();
 };

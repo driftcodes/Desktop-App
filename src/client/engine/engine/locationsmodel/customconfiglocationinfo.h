@@ -37,6 +37,8 @@ public:
     // turn comes. A remote whose lookup fails is skipped, and looked up again the next time its turn comes;
     // with none left, no node is selected (isExistSelectedNode).
     void resolveHostnamesThroughProxy(const QString &onlyProtocol);
+    // Both: what was looked up with another App Internal DNS setting is not used, also when the setting is changed
+    // while the lookup runs; it is looked up again.
     // Ends the lookups under way: no hostnamesResolved() comes from them, and nothing more is sent.
     void cancelLookups();
     // Whether that asks a DNS server (or already has, and waits): a remote it keeps is a hostname without
@@ -74,6 +76,8 @@ protected:
     // the DNS-over-HTTPS server to ask through the proxy. Virtual for the tests.
     virtual std::shared_ptr<wsnet::WSNetCancelableCallback> startLookup(const QString &hostname, const QString &encryptedServerUrl,
                                                                         wsnet::WSNetDnsResolverCallback callback);
+    // wsnet's: other DNS servers are asked than at an earlier number.
+    virtual std::uint64_t dnsConfigurationNumber() const;
 
 private:
 #ifdef WINDSCRIBE_BUILD_TESTS
@@ -100,6 +104,7 @@ private:
     void lookUp(const QString &hostname, const QString &encryptedServerUrl);
     void onDnsRequestFinished(const QString &hostname, std::shared_ptr<wsnet::WSNetDnsRequestResult> result);
     void resolveSelectedNodeThroughProxy();
+    void dropAnswersOfAnotherSetting();
     int nodeCount() const;
     QString getSelectedRemoteCommand() const;
     QString getOvpnData() const;
@@ -118,6 +123,8 @@ private:
 
     std::vector<std::shared_ptr<wsnet::WSNetCancelableCallback>> lookups_;
     int lookupGeneration_ = 0;   // answers queued before cancelLookups() are of an earlier one
+    QString dnsSetting_;         // DnsServersConfiguration::settingId() of the answers and the lookups under way
+    QString onlyProtocol_;
     bool isThroughProxy_ = false;
     QStringList failedProxiedLookups_;  // of this attempt
     bool isProxiedLookupActive_ = false;

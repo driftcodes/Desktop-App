@@ -1,5 +1,6 @@
 #include "customconfiglocationsmodel.h"
 
+#include <algorithm>
 #include <QFile>
 #include <QTextStream>
 
@@ -26,6 +27,7 @@ void CustomConfigLocationsModel::setCustomConfigs(const QVector<QSharedPointer<c
     // todo: check if configs actually changed
     // todo: dns-resolver cache
 
+    ++lookupGeneration_;
     customConfigs_ = customConfigs;
     QStringList hostnamesForResolve;
     // fill pingInfos_ array
@@ -77,14 +79,6 @@ void CustomConfigLocationsModel::setCustomConfigs(const QVector<QSharedPointer<c
         return;
     }
 
-    auto callback = [this] (std::uint64_t requestId, const std::string &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
-    {
-        QMetaObject::invokeMethod(this, [this, hostname, result] { // NOLINT: false positive for memory leak
-            onDnsRequestFinished(QString::fromStdString(hostname), result);
-        });
-
-    };
-
     if (hostnamesForResolve.isEmpty())
     {
         startPingAndWhitelistIps();
@@ -93,11 +87,41 @@ void CustomConfigLocationsModel::setCustomConfigs(const QVector<QSharedPointer<c
     {
         for (const QString &hostname : hostnamesForResolve)
         {
-            // Custom configs may legitimately point at v6-only or dual-stack hostnames. Ask for
-            // both families so we can surface a clear warning when only IPv6 is returned; the
-            // VPN data path is still IPv4-only — see onDnsRequestFinished().
-            WSNet::instance()->dnsResolver()->lookup(hostname.toStdString(), 0, IpFamily::kBoth, callback);
+            lookUp(hostname);
         }
+    }
+}
+
+void CustomConfigLocationsModel::lookUp(const QString &hostname)
+{
+    const int generation = lookupGeneration_;
+    const std::uint64_t configurationNumber = WSNet::instance()->dnsResolver()->configurationNumber();
+    auto callback = [this, generation, configurationNumber] (std::uint64_t requestId, const std::string &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
+    {
+        QMetaObject::invokeMethod(this, [this, generation, configurationNumber, hostname, result] { // NOLINT: false positive for memory leak
+            if (generation != lookupGeneration_ || !directProbesAllowed_) {
+                return;
+            }
+            if (configurationNumber != WSNet::instance()->dnsResolver()->configurationNumber()) {
+                lookUp(QString::fromStdString(hostname));  // other DNS servers were set meanwhile
+                return;
+            }
+            onDnsRequestFinished(QString::fromStdString(hostname), result);
+        });
+    };
+    // Custom configs may legitimately point at v6-only or dual-stack hostnames. Ask for
+    // both families so we can surface a clear warning when only IPv6 is returned; the
+    // VPN data path is still IPv4-only — see onDnsRequestFinished().
+    WSNet::instance()->dnsResolver()->lookup(hostname.toStdString(), 0, IpFamily::kBoth, callback);
+}
+
+void CustomConfigLocationsModel::onDnsSettingChanged()
+{
+    const bool hasHostname = std::any_of(pingInfos_.cbegin(), pingInfos_.cend(), [](const CustomConfigWithPingInfo &info) {
+        return std::any_of(info.remotes.cbegin(), info.remotes.cend(), [](const RemoteItem &remote) { return remote.isHostname; });
+    });
+    if (directProbesAllowed_ && hasHostname) {
+        setCustomConfigs(customConfigs_);
     }
 }
 
@@ -118,6 +142,7 @@ void CustomConfigLocationsModel::setDirectProbesAllowed(bool allowed)
 
 void CustomConfigLocationsModel::clear()
 {
+    ++lookupGeneration_;
     customConfigs_.clear();
     pingInfos_.clear();
     pingManager_.clearIps();

@@ -21,6 +21,8 @@ public:
     void setCustomConfigLocations(const QVector<QSharedPointer<const customconfigs::ICustomConfig>> &customConfigs);
     // See CustomConfigLocationsModel::setDirectProbesAllowed.
     void setCustomConfigDirectProbesAllowed(bool allowed);
+    // See CustomConfigLocationsModel::onDnsSettingChanged.
+    void onDnsSettingChanged();
     // See PingManager::setIcmpAllowed.
     void setIcmpAllowed(const std::function<bool()> &isIcmpAllowed);
     void clear();

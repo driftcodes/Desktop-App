@@ -14,4 +14,5 @@ private slots:
     void testServerAskedAfterReconnect_data();
     void testServerAskedAfterReconnect();
     void testIncompleteCustomServer();
+    void testNamesOfImportedProfilesAreAskedAgain();
 };
