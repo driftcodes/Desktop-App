@@ -1,0 +1,13 @@
+diff --git a/src/openvpn/ssl_openssl.c b/src/openvpn/ssl_openssl.c
+index 09f23964..cfc7a915 100644
+--- a/src/openvpn/ssl_openssl.c
++++ b/src/openvpn/ssl_openssl.c
+@@ -71,7 +71,7 @@
+ #include <openssl/store.h>
+ #endif
+ 
+-#if defined(_MSC_VER) && !defined(_M_ARM64)
++#if defined(_MSC_VER) && !defined(_M_ARM64) && defined(OPENSSL_USE_APPLINK)
+ #include <openssl/applink.c>
+ #endif
+ 

@@ -89,6 +89,10 @@ jobs:
           git init -q $registry
           git -C $registry fetch -q --depth 1 https://github.com/Windscribe/ws-vcpkg-registry.git $baseline
           git -C $registry checkout -q FETCH_HEAD
+          # tools/vcpkg/ports/openvpn is the registry's port with one patch more. Once the registry's changes, the
+          # copy would keep the old OpenVPN without a word: stop here and renew it (tools/vcpkg/ports/README.md).
+          python tools/vcpkg/check_ports.py $registry
+          if ($LASTEXITCODE -ne 0) { throw "tools/vcpkg/ports does not match the registry" }
           New-Item -ItemType Directory -Force -Path C:\vcpkg-bincache | Out-Null
           # The script changes into VCPKG_ROOT with a plain "cd", which does not switch drives. The
           # checkout is on D:, so start on C: (where VCPKG_ROOT is) or it clones into the checkout.
@@ -100,9 +104,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\vcpkg-bincache
-          key: vcpkg-bin-win-x64-${{ hashFiles('tools/vcpkg/vcpkg.json', 'tools/vcpkg/vcpkg-configuration.json') }}-${{ github.run_id }}
+          key: vcpkg-bin-win-x64-${{ hashFiles('tools/vcpkg/vcpkg.json', 'tools/vcpkg/vcpkg-configuration.json', 'tools/vcpkg/ports/**') }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-bin-win-x64-${{ hashFiles('tools/vcpkg/vcpkg.json', 'tools/vcpkg/vcpkg-configuration.json') }}-
+            vcpkg-bin-win-x64-${{ hashFiles('tools/vcpkg/vcpkg.json', 'tools/vcpkg/vcpkg-configuration.json', 'tools/vcpkg/ports/**') }}-
             vcpkg-bin-win-x64-
 
       - name: Download and build bundled dependencies (OpenVPN DCO, Wintun, WSTunnel)
@@ -161,7 +165,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: C:\vcpkg-bincache
-          key: vcpkg-bin-win-x64-${{ hashFiles('tools/vcpkg/vcpkg.json', 'tools/vcpkg/vcpkg-configuration.json') }}-${{ github.run_id }}
+          key: vcpkg-bin-win-x64-${{ hashFiles('tools/vcpkg/vcpkg.json', 'tools/vcpkg/vcpkg-configuration.json', 'tools/vcpkg/ports/**') }}-${{ github.run_id }}
 
       - name: Check signatures
         if: env.WS_BUILD_MODE == 'signed'
@@ -207,6 +211,7 @@ jobs:
             'route 10.20.0.0 255.255.0.0'
             'pull-filter ignore "dhcp-option DNS"'
             'dhcp-option DNS 10.255.255.2'
+            'ws-numeric-ipv6'
             '<ca>'
             '-----BEGIN CERTIFICATE-----'
             'MIIBAAAAAAAAAAAA'
@@ -252,6 +257,20 @@ jobs:
             }
           }
           Write-Output "The packaged OpenVPN accepted the proxy (HTTP, SOCKS; TCP and UDP profiles) and route options."
+
+      # The option by which it takes only numeric IPv6 addresses from a server (tools/vcpkg/ports). Not by its
+      # version: real sessions on 127.0.0.1, with the names that Windows is asked for. A package from an old cache,
+      # or a patch that is not in, fails here.
+      - name: Check that the packaged OpenVPN looks no pushed name up
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build/temp/InstallerFiles -Filter '*openvpn.exe' | Select-Object -First 1
+          if (-not $exe) { throw "OpenVPN executable not found in build/temp/InstallerFiles" }
+          $triplet = 'ws-x64-windows-static-release'
+          $openssl = "$env:VCPKG_ROOT\installed-$triplet\$triplet\tools\openssl\openssl.exe"
+          Write-Output "$($exe.Name) SHA-256 $((Get-FileHash $exe.FullName).Hash)"
+          python tools/openvpn-tests/pushed_names_test.py --openvpn $exe.FullName --openssl $openssl
+          if ($LASTEXITCODE -ne 0) { throw "the packaged OpenVPN failed the test of pushed names" }
 
       - name: Upload installer
         uses: actions/upload-artifact@v4

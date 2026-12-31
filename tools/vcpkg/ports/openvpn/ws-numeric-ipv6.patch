@@ -1,0 +1,96 @@
+diff --git a/src/openvpn/options.c b/src/openvpn/options.c
+index d2b869c..3d89cc7 100644
+--- a/src/openvpn/options.c
++++ b/src/openvpn/options.c
+@@ -7051,6 +7051,12 @@ add_option(struct options *options, char *p[], bool is_inline, const char *file,
+         f->pattern = p[2];
+         f->size = strlen(p[2]);
+     }
++    else if (streq(p[0], "ws-numeric-ipv6") && !p[1])
++    {
++        /* Windscribe: the app writes this where no name may reach the system's DNS */
++        VERIFY_PERMISSION(OPT_P_GENERAL);
++        set_ipv6_numeric_only();
++    }
+     else if (streq(p[0], "allow-pull-fqdn") && !p[1])
+     {
+         VERIFY_PERMISSION(OPT_P_GENERAL);
+diff --git a/src/openvpn/socket.c b/src/openvpn/socket.c
+index 8082efc..9ac7a12 100644
+--- a/src/openvpn/socket.c
++++ b/src/openvpn/socket.c
+@@ -70,6 +70,15 @@ sf2gaf(const unsigned int getaddr_flags, const unsigned int sockflags)
+     }
+ }
+ 
++/* Windscribe: --ws-numeric-ipv6, for the whole life of the process */
++static bool ipv6_numeric_only = false;
++
++void
++set_ipv6_numeric_only(void)
++{
++    ipv6_numeric_only = true;
++}
++
+ /*
+  * Functions related to the translation of DNS names to IP addresses.
+  */
+@@ -135,6 +144,15 @@ get_addr_generic(sa_family_t af, unsigned int flags, const char *hostname, void
+ 
+     ret = openvpn_getaddrinfo(flags & ~GETADDR_HOST_ORDER, var_host, NULL, resolve_retry_seconds,
+                               sig_info, af, &ai);
++    if (ret != 0 && af == AF_INET6 && !(flags & GETADDR_RESOLVE))
++    {
++        /* Windscribe: only with --ws-numeric-ipv6. The app stops the session on
++         * this line. The error codes are positive on Windows, and get_ipv6_addr()
++         * takes only a negative value for a failure. */
++        msg(M_WARN, "Windscribe: not a numeric IPv6 address, and no name is looked up: '%s'", hostname);
++        ret = -1;
++        goto out;
++    }
+     if ((ret == 0) && network)
+     {
+         struct in6_addr *ip6;
+@@ -222,7 +240,15 @@ bool
+ get_ipv6_addr(const char *hostname, struct in6_addr *network, unsigned int *netbits,
+               msglvl_t msglevel)
+ {
+-    if (get_addr_generic(AF_INET6, GETADDR_RESOLVE, hostname, network, netbits, 0, NULL, msglevel)
++    unsigned int flags = GETADDR_RESOLVE;
++    struct in6_addr unused;
++
++    if (ipv6_numeric_only)
++    {
++        flags = 0;
++        network = network ? network : &unused; /* the address family is checked only with one */
++    }
++    if (get_addr_generic(AF_INET6, flags, hostname, network, netbits, 0, NULL, msglevel)
+         < 0)
+     {
+         return false;
+diff --git a/src/openvpn/socket_util.h b/src/openvpn/socket_util.h
+index 13deeaa..3c51772 100644
+--- a/src/openvpn/socket_util.h
++++ b/src/openvpn/socket_util.h
+@@ -138,6 +138,9 @@ void setenv_link_socket_actual(struct env_set *es, const char *name_prefix,
+ in_addr_t getaddr(unsigned int flags, const char *hostname, int resolve_retry_seconds,
+                   bool *succeeded, struct signal_info *sig_info);
+ 
++/* Windscribe: from now on get_ipv6_addr() takes numeric addresses only and looks no name up */
++void set_ipv6_numeric_only(void);
++
+ /**
+  * Translate an IPv6 addr or hostname from string form to in6_addr
+  */
+diff --git a/src/openvpn/ws_directive_policy.c b/src/openvpn/ws_directive_policy.c
+index 66e301d..b20ba57 100644
+--- a/src/openvpn/ws_directive_policy.c
++++ b/src/openvpn/ws_directive_policy.c
+@@ -89,6 +89,7 @@ static const char *const ws_config_allowed[] = {
+     "dhcp-option",
+     "dns",
+     "allow-pull-fqdn",
++    "ws-numeric-ipv6",
+     "topology",
+     "ifconfig",
+     "allow-recursive-routing",
