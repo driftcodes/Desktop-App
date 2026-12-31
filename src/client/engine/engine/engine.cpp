@@ -26,6 +26,7 @@
 #include "connectstatecontroller/connectstatecontroller.h"
 #include "crossplatformobjectfactory.h"
 #include "dns/dnsconfigurator.h"
+#include "dns/internaldns.h"
 #include "firewall/firewallexceptions.h"
 #include "firewall/firewallpolicy.h"
 #include "getdeviceid.h"
@@ -668,13 +669,8 @@ void Engine::initPart2()
     ISleepEvents *sleepEvents = CrossPlatformObjectFactory::createSleepEvents(this);
     networkDetectionManager_ = CrossPlatformObjectFactory::createNetworkDetectionManager(this, helper_, sleepEvents);
 
-    DnsServersConfiguration::instance().setDnsServersPolicy(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
-                                                                engineSettings_.customEncryptedDnsIp());
+    internal_dns::store(engineSettings_, DnsServersConfiguration::instance(), firewallExceptions_);
     applyDnsServers();
-
-    firewallExceptions_.setDnsPolicy(engineSettings_.dnsPolicy(),
-                                     encrypted_dns::forSetting(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
-                                                               engineSettings_.customEncryptedDnsIp()).ips);
 
     types::MacAddrSpoofing macAddrSpoofing = engineSettings_.macAddrSpoofing();
     //todo refactor
@@ -1992,23 +1988,9 @@ void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
     engineSettings_ = engineSettings;
     engineSettings_.saveToSettings();
 
-    updateFirewallOnBoot();
-
 #ifdef Q_OS_LINUX
     DnsScripts_linux::instance().setDnsManager(engineSettings.dnsManager());
 #endif
-
-    if (isDnsPolicyChanged) {
-        firewallExceptions_.setDnsPolicy(engineSettings_.dnsPolicy(),
-                                     encrypted_dns::forSetting(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
-                                                               engineSettings_.customEncryptedDnsIp()).ips);
-        if (connectStateController_->currentState() != CONNECT_STATE_CONNECTED && emergencyConnectStateController_->currentState() != CONNECT_STATE_CONNECTED) {
-            DnsServersConfiguration::instance().setDnsServersPolicy(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
-                                                                engineSettings_.customEncryptedDnsIp());
-            applyDnsServers();
-        }
-        updateDiagnosticProxyState();
-    }
 
     if (isDnsWhileConnectedChanged) {
         // tell the DNS configurator about new settings (it will use them onConnect)
@@ -2017,8 +1999,15 @@ void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
 
     connectionManager_->setFirewallAlwaysOnPlusEnabled(engineSettings.firewallSettings().mode == FIREWALL_MODE_ALWAYS_ON_PLUS);
 
-    if (isAllowLanTrafficChanged || isDnsPolicyChanged || isFirewallSettingsChanged)
-        updateFirewallSettings();
+    if (isDnsPolicyChanged) {
+        internal_dns::change(engineSettings_, DnsServersConfiguration::instance(), firewallExceptions_, *WSNet::instance()->dnsResolver(),
+                             [this] { updateFirewallOnBoot(); }, [this] { updateFirewallSettings(); });
+        updateDiagnosticProxyState();
+    } else {
+        updateFirewallOnBoot();
+        if (isAllowLanTrafficChanged || isFirewallSettingsChanged)
+            updateFirewallSettings();
+    }
 
 #ifdef Q_OS_WIN
     // The Ipv6Firewall sublayer is engaged whenever connected (even with the firewall off) and
