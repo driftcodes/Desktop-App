@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <fstream>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
@@ -232,48 +233,102 @@ void testCtrldKeepsToTheTunnelInProxiedSession()
 {
     // Finding F5: a session through a proxy, an imported profile that routes a few addresses only, the firewall off, and a
     // custom connected DNS over HTTPS. ctrld asked its server over the physical adapter.
-    constexpr uint64_t kTunnel = 77, kPhysical = 5, kLoopback = 1;
+    constexpr uint64_t kTunnel = 77, kOtherTunnel = 78, kPhysical = 5, kLoopback = 1;
     const std::set<IpAddress> servers = {ip("192.168.1.1")};
-    const auto filter = [&](bool isProxied, bool isConnected, const std::set<uint64_t> &tunnels, const std::set<IpAddress> &chosen) {
-        auto rules = scoped_permits::dnsFilterRules(servers, chosen, !isConnected, 3);
-        const auto more = scoped_permits::dnsProxyRules(isProxied, isConnected, tunnels, chosen, 1);
+    // As DnsFirewall builds them. sessionTunnel: from the connect status; adapters: with Windscribe's name.
+    const auto filter = [&](bool isConnected, uint64_t sessionTunnel, const std::set<uint64_t> &adapters, size_t ctrldApps = 1) {
+        auto rules = scoped_permits::dnsFilterRules(servers, {ip("127.0.0.2"), ip("192.168.7.7"), ip("9.9.9.9")}, !isConnected, 3);
+        const auto more = scoped_permits::dnsProxyRules(true, scoped_permits::dnsProxyTunnel(sessionTunnel, adapters), ctrldApps);
         rules.insert(rules.end(), more.begin(), more.end());
         return rules;
     };
-    const auto connected = filter(true, true, {kTunnel}, {ip("127.0.0.2"), ip("192.168.7.7"), ip("9.9.9.9")});
-    for (const char *server : {"1.1.1.1", "9.9.9.9", "2606:4700:4700::1111"}) {
-        for (const int port : {53, 443, 853}) {
-            VERIFY(isBlockedByDnsFilter(connected, true, ip(server), port, kPhysical));
-            VERIFY(!isBlockedByDnsFilter(connected, true, ip(server), port, kTunnel));
+    // Plain DNS, over HTTPS, TLS and QUIC; public servers and ones with an address of a local network, which the VPN's own
+    // DNS server can have too (review of the corrections, 1: these were asked over the physical adapter).
+    const char *const kServers[] = {"1.1.1.1", "9.9.9.9", "2606:4700:4700::1111", "192.168.7.7", "192.168.1.1", "10.8.0.53", "172.16.0.53",
+                                    "100.64.0.53", "169.254.1.1", "fd00::53", "fe80::53"};
+    const auto isOnly = [&](const std::vector<DnsRule> &rules, uint64_t allowed) {
+        bool isOk = !isBlockedByDnsFilter(rules, true, ip("127.0.0.1"), 50000, kLoopback) &&  // the system's questions to it
+                    !isBlockedByDnsFilter(rules, true, ip("::1"), 50000, kLoopback);
+        for (const char *server : kServers) {
+            for (const int port : {53, 443, 853}) {
+                for (const uint64_t luid : {kTunnel, kOtherTunnel, kPhysical}) {
+                    isOk = isOk && isBlockedByDnsFilter(rules, true, ip(server), port, luid) == (luid != allowed);
+                }
+            }
+            isOk = isOk && !isBlockedByDnsFilter(rules, false, ip(server), 443, kPhysical);  // no other program's business
         }
-        VERIFY(!isBlockedByDnsFilter(connected, false, ip(server), 443, kPhysical));  // no other program's business
-    }
-    // The system's questions to it, and a server that the user has on the local network. Only that one there.
-    VERIFY(!isBlockedByDnsFilter(connected, true, ip("127.0.0.1"), 50000, kLoopback));
-    VERIFY(!isBlockedByDnsFilter(connected, true, ip("::1"), 50000, kLoopback));
-    VERIFY(!isBlockedByDnsFilter(connected, true, ip("192.168.7.7"), 53, kPhysical));
-    VERIFY(isBlockedByDnsFilter(connected, true, ip("192.168.7.8"), 443, kPhysical));
-    VERIFY(isBlockedByDnsFilter(connected, true, ip("192.168.1.1"), 53, kPhysical));
-
+        return isOk;
+    };
+    VERIFY(isOnly(filter(true, kTunnel, {kTunnel}), kTunnel));
+    // A second adapter with Windscribe's name is not the session's; the tunnel is replaced by another one.
+    VERIFY(isOnly(filter(true, kTunnel, {kTunnel, kOtherTunnel}), kTunnel));
+    VERIFY(isOnly(filter(true, kOtherTunnel, {kTunnel, kOtherTunnel}), kOtherTunnel));
+    // Not known, gone, or not one of Windscribe's (an adapter's number that is another one's now): none.
+    VERIFY(isOnly(filter(true, 0, {kTunnel}), 0));
+    VERIFY(isOnly(filter(true, kTunnel, {}), 0));
+    VERIFY(isOnly(filter(true, kTunnel, {kOtherTunnel}), 0));
+    VERIFY(isOnly(filter(true, kPhysical, {kTunnel}), 0));
     // Before the tunnel is up and while it is down, although ctrld is among the programs that may use port 53 then.
-    for (const std::set<uint64_t> &tunnels : {std::set<uint64_t>{}, std::set<uint64_t>{kTunnel}}) {
-        const auto connecting = filter(true, false, tunnels, {ip("192.168.7.7")});
-        VERIFY(isBlockedByDnsFilter(connecting, true, ip("1.1.1.1"), 443, kPhysical));
-        VERIFY(isBlockedByDnsFilter(connecting, true, ip("192.168.1.1"), 53, kPhysical));
-        VERIFY(isBlockedByDnsFilter(connecting, true, ip("192.168.7.7"), 53, kPhysical));
-        VERIFY(isBlockedByDnsFilter(connecting, true, ip("1.1.1.1"), 443, kTunnel) == tunnels.empty());
-        VERIFY(!isBlockedByDnsFilter(connecting, false, ip("192.168.1.1"), 53, kPhysical) == covers(connecting, ip("192.168.1.1"), true));
-    }
+    VERIFY(isOnly(filter(false, 0, {}), 0));
+    VERIFY(isOnly(filter(false, 0, {kTunnel}), 0));
 
-    // Without a proxy as before, and nothing for a program that is not known: a rule without one would be everyone's.
-    VERIFY(scoped_permits::dnsProxyRules(false, true, {kTunnel}, {}, 1).empty());
-    VERIFY(scoped_permits::dnsProxyRules(true, true, {kTunnel}, {}, 0).empty());
+    // Without a proxy as before.
+    VERIFY(scoped_permits::dnsProxyRules(false, kTunnel, 1).empty());
+    // Not known which program: no rule at all, a permit would be everyone's. ctrld does not get to run then (below).
+    VERIFY(scoped_permits::dnsProxyRules(true, kTunnel, 0).empty());
+    VERIFY(filter(true, kTunnel, {kTunnel}, 0).size() == scoped_permits::dnsFilterRules(servers, {ip("192.168.7.7")}, false, 3).size());
     // Its blocks count as blocks: without them the change is not applied.
     size_t blocks = 0;
-    for (const auto &rule : scoped_permits::dnsProxyRules(true, true, {kTunnel}, {}, 1)) {
+    for (const auto &rule : scoped_permits::dnsProxyRules(true, kTunnel, 1)) {
         blocks += scoped_permits::isBlockRule(rule) ? 1 : 0;
     }
-    VERIFY(blocks == 2);
+    VERIFY(blocks == scoped_permits::kDnsProxyBlockRules);
+}
+
+void testCtrldNeedsConfirmedBlocks()
+{
+    // What ctrld may be started on: both blocks, in both directions, found in Windows, for a program that is known.
+    using scoped_permits::isDnsProxyRestricted;
+    const std::vector<size_t> whole = {2, 2};
+    VERIFY(isDnsProxyRestricted(true, 1, true, true, whole, 0, 0));
+    VERIFY(!isDnsProxyRestricted(false, 1, true, true, whole, 0, 0));  // not a proxied session's filter
+    VERIFY(!isDnsProxyRestricted(true, 0, true, true, whole, 0, 0));   // the program is not known
+    VERIFY(!isDnsProxyRestricted(true, 1, false, true, whole, 0, 0));  // the filter is not in
+    VERIFY(!isDnsProxyRestricted(true, 1, true, false, whole, 0, 0));  // a previous helper's, not recorded
+    VERIFY(!isDnsProxyRestricted(true, 1, true, true, {}, 0, 0));      // built without them
+    VERIFY(!isDnsProxyRestricted(true, 1, true, true, {2}, 0, 0));     // IPv4 only
+    VERIFY(!isDnsProxyRestricted(true, 1, true, true, {2, 1}, 0, 0));  // one direction
+    VERIFY(!isDnsProxyRestricted(true, 1, true, true, whole, 1, 0));   // removed by somebody
+    VERIFY(!isDnsProxyRestricted(true, 1, true, true, whole, 0, 1));   // not to be read
+}
+
+void testCtrldRulesFollowTheSession()
+{
+    // The parts that need Windows, by their sources: the connect status names the tunnel, and withdraws it; the monitor
+    // compares with it; the command looks for a program that was not found, and asks Windows.
+    const std::string path = __FILE__;
+    const std::string dir = path.substr(0, path.find_last_of("/\\") + 1) + "../";
+    const auto read = [&](const char *name) {
+        std::ifstream file(dir + name, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    };
+    const std::string split = read("split_tunneling/split_tunneling.cpp");
+    if (split.empty()) {
+        printf("sources not found, one check left out\n");
+        return;
+    }
+    const auto has = [](const std::string &source, const char *text) { return source.find(text) != std::string::npos; };
+    const size_t status = split.find("bool SplitTunneling::setConnectStatus(");
+    const size_t none = split.find("UINT64 sessionTunnel = 0;", status);
+    const size_t known = split.find("sessionTunnel = vpnLuid;", status);
+    const size_t published = split.find("DnsFirewall::instance().setSessionTunnel(sessionTunnel);", status);
+    VERIFY(status < none && none < known && known < published && published != std::string::npos);
+    const std::string dns = read("dns_firewall.cpp");
+    VERIFY(has(dns, "scoped_permits::dnsProxyTunnel(sessionTunnel_, tunnels) != appliedDnsProxyTunnel_"));
+    VERIFY(has(dns, "Utils::lookupFilterIds(hEngine, all, missing, unreadable);"));
+    const std::string commands = read("process_command.cpp");
+    const size_t looksAgain = commands.find("redetectDnsProxyIfMissing();");
+    VERIFY(looksAgain != std::string::npos && commands.find("DnsFirewall::instance().confirmDnsProxyRestricted()", looksAgain) != std::string::npos);
 }
 
 // A WFP stand-in: committed rules, and a transaction that holds a working copy.
@@ -6179,6 +6234,8 @@ int main()
     testNotConnectedRulesCoverWifiRouterAndCloudflare();
     testCustomDnsExclusionOnlyWhileConnected();
     testCtrldKeepsToTheTunnelInProxiedSession();
+    testCtrldNeedsConfirmedBlocks();
+    testCtrldRulesFollowTheSession();
     testFailedReplacementKeepsWorkingRouterBlock();
     testFirstEnableWithUnreadableAdaptersStillBlocks();
     testResolverChangeOnSameWifiWhileConnected();

@@ -33,6 +33,9 @@ enum class DnsLeakFilterOwner : int {
     kAny = 2              // cleanup (app start, firewall removal tool): always carried out
 };
 
+// The helper's word on ctrld in a proxied session (HelperCommand::confirmDnsProxyRestricted).
+enum class DnsProxyRestriction { kConfirmed, kNotConfirmed, kNoAnswer };
+
 class DnsLeakFilterOwnership
 {
 public:

@@ -113,6 +113,15 @@ size_t SplitTunneling::redetectWindscribeAppsIfMissing()
     return windscribeAppsCount_;
 }
 
+void SplitTunneling::redetectDnsProxyIfMissing()
+{
+    if (ctrldExecutableId_.count() == 0) {
+        spdlog::warn("SplitTunneling: ctrld was not identified; looking for " WS_PRODUCT_NAME "'s programs again");
+        detectVpnExecutables();
+        publishWindscribeAppsIds();
+    }
+}
+
 void SplitTunneling::release()
 {
     assert(isSplitTunnelEnabled_ == false);
@@ -151,8 +160,10 @@ bool SplitTunneling::setConnectStatus(ConnectStatus &connectStatus)
 {
     // A connected status with no VPN index must not wipe a known tunnel LUID: the guard below
     // keys off it. ifIndex 0 means the tunnel adapter was not captured.
+    UINT64 sessionTunnel = 0;  // of this status only: nothing of an earlier tunnel
     if (connectStatus.isConnected && connectStatus.vpnAdapter.ifIndex != 0) {
         const UINT64 vpnLuid = luidForIfIndex(connectStatus.vpnAdapter.ifIndex);
+        sessionTunnel = vpnLuid;
         if (vpnLuid != 0) {
             lastVpnLuid_ = vpnLuid;
         } else {
@@ -160,6 +171,8 @@ bool SplitTunneling::setConnectStatus(ConnectStatus &connectStatus)
                          connectStatus.vpnAdapter.ifIndex, lastVpnLuid_);
         }
     }
+
+    DnsFirewall::instance().setSessionTunnel(sessionTunnel);
 
     // In a VPN session (connecting, connected, reconnecting, disconnecting) the default adapter is
     // the exclusive redirect target: a sample that is empty, gone or the tunnel never replaces a

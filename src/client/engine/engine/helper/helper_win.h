@@ -123,6 +123,9 @@ public:
     DnsLeakFilterResult disableDnsLeaksProtection(DnsLeakFilterOwner owner = DnsLeakFilterOwner::kConnection,
                                                   bool keepRules = false);
 
+    // Whether ctrld is confined to the tunnel and this computer in the proxied session, as installed in Windows now.
+    DnsProxyRestriction confirmDnsProxyRestricted();
+
     void reinstallWanIkev2();
     void enableWanIkev2();
 

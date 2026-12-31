@@ -60,6 +60,7 @@ std::string getHelperInstanceId(const std::string &pars);
 std::string getProtectionReport(const std::string &pars);
 std::string restoreClientState(const std::string &pars);
 std::string disableDnsLeaksProtection(const std::string &pars);
+std::string confirmDnsProxyRestricted(const std::string &pars);
 std::string reinstallWanIkev2(const std::string &pars);
 std::string enableWanIkev2(const std::string &pars);
 std::string setMacAddressSpoof(const std::string &pars);
@@ -132,6 +133,7 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
     { HelperCommand::getProtectionReport, getProtectionReport },
     { HelperCommand::restoreClientState, restoreClientState },
     { HelperCommand::setUdpRedirectExemption, setUdpRedirectExemption },
+    { HelperCommand::confirmDnsProxyRestricted, confirmDnsProxyRestricted },
 };
 
 std::string processCommand(HelperCommand cmdId, const std::string &pars, HANDLE clientPipe);

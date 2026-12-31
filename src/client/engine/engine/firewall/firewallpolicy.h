@@ -8,6 +8,7 @@
 #include <QStringList>
 #include "types/enums.h"
 #include "types/protocol.h"
+#include "../../../../helper/common/dns_filter_ownership.h"
 
 class FirewallController;
 class FirewallExceptions;
@@ -357,6 +358,22 @@ enum class DnsLeakFilterSendResult {
     kIncomplete,  // blocks in place, something else missing; retried
     kApplied
 };
+
+// Whether ctrld may be started: without a proxy as before; in a session through one, only on the helper's word that it is
+// confined to the tunnel. isRestricted is asked only then.
+template <typename AskHelper>
+bool mayStartDnsProxy(bool isProxiedSession, AskHelper isRestricted)
+{
+    return !isProxiedSession || isRestricted() == DnsProxyRestriction::kConfirmed;
+}
+
+// Whether a ctrld that runs in a session through a proxy is to be stopped, and the connection made again (which asks
+// before it starts one). The helper gave no answer: its rules outlast it, and its recovery, with the restore of the
+// session's rules, comes first; isRecoveryOver: that has ended without a confirmed restore.
+inline bool mustStopDnsProxy(DnsProxyRestriction answer, bool isRecoveryOver)
+{
+    return answer == DnsProxyRestriction::kNotConfirmed || (answer == DnsProxyRestriction::kNoAnswer && isRecoveryOver);
+}
 
 // Drives the proxied DNS leak filter for the engine: sends the filter each state wants, knows whether
 // a block is confirmed in place, and retries until the helper confirms the wanted filter. A retry

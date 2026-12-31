@@ -94,6 +94,7 @@ public:
     // The ids of what add() put in, per rule (block rules apart): DnsFirewall keeps them once the
     // transaction commits, to verify the session's rules filter by filter.
     std::vector<std::vector<UINT64>> blockIds;
+    std::vector<std::vector<UINT64>> dnsProxyBlockIds;
     std::vector<UINT64> permitIds;
 
     bool add(const scoped_permits::DnsRule &rule) override
@@ -121,6 +122,9 @@ public:
             permitIds.insert(permitIds.end(), ids.begin(), ids.end());
         } else if (ret) {
             blockIds.push_back(ids);
+            if (rule.isForDnsProxy) {
+                dnsProxyBlockIds.push_back(ids);
+            }
         }
         const char *kind = rule.isForDnsProxy ? (rule.isPermitForApps ? "permit (ctrld)" : "block (ctrld)")
                                               : rule.isPermitForApps ? "permit (permitted programs)" : "block";
@@ -318,8 +322,8 @@ DnsLeakFilterResult DnsFirewall::enableImpl()
     const bool serversKnown = getAdapters(dnsServers, tunnels);
     auto plan = scoped_permits::planDnsRules(serversKnown, dnsServers, appliedServers_, requests_.excluded(), permitApps,
                                              permittedApps.count());
-    const auto dnsProxyRules = scoped_permits::dnsProxyRules(isProxiedSession(), !permitApps, tunnels, requests_.excluded(),
-                                                             dnsProxyAppsIds_.count());
+    const uint64_t dnsProxyTunnel = scoped_permits::dnsProxyTunnel(sessionTunnel_, tunnels);
+    const auto dnsProxyRules = scoped_permits::dnsProxyRules(isProxiedSession(), dnsProxyTunnel, dnsProxyAppsIds_.count());
     plan.rules.insert(plan.rules.end(), dnsProxyRules.begin(), dnsProxyRules.end());
 
     HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
@@ -344,11 +348,12 @@ DnsLeakFilterResult DnsFirewall::enableImpl()
         }
     }
     sessionRules_.blockIds = store.blockIds;
+    sessionRules_.dnsProxyBlockIds = store.dnsProxyBlockIds;
     sessionRules_.permitIds = store.permitIds;
     if (!plan.isFallback) {
         appliedServers_ = dnsServers;
     }
-    appliedTunnels_ = tunnels;
+    appliedDnsProxyTunnel_ = dnsProxyTunnel;
     if (permitApps && result == scoped_permits::ReplaceResult::kApplied) {
         permittedApps_.onApplied();
     } else {
@@ -391,6 +396,59 @@ void DnsFirewall::setDnsProxyAppsIds(const AppsIds &appsIds)
     if (requests_.isWanted() && isProxiedSession()) {
         enableImpl();
     }
+}
+
+void DnsFirewall::setSessionTunnel(uint64_t luid)
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (sessionTunnel_ == luid) {
+        return;
+    }
+    sessionTunnel_ = luid;
+    if (requests_.isWanted() && isProxiedSession()) {
+        enableImpl();  // on failure isDirty_ is set and the monitor retries
+    }
+}
+
+bool DnsFirewall::confirmDnsProxyRestricted()
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (!requests_.isWanted() || !isProxiedSession()) {
+        spdlog::error("DnsFirewall: ctrld is not restricted: the filter is not a proxied session's");
+        return false;
+    }
+    if (dnsProxyAppsIds_.count() == 0) {
+        spdlog::error("DnsFirewall: ctrld is not restricted: the program could not be identified");
+        return false;
+    }
+    if (isDnsProxyRestrictedNow()) {
+        return true;
+    }
+    spdlog::warn("DnsFirewall: ctrld's blocks are not installed; building them again");
+    enableImpl();
+    const bool isRestricted = isDnsProxyRestrictedNow();
+    if (!isRestricted) {
+        spdlog::error("DnsFirewall: ctrld is not restricted: its blocks could not be confirmed");
+        isDirty_ = true;
+    }
+    return isRestricted;
+}
+
+bool DnsFirewall::isDnsProxyRestrictedNow()
+{
+    std::vector<size_t> blocks;
+    std::vector<UINT64> all;
+    for (const auto &ids : sessionRules_.dnsProxyBlockIds) {
+        blocks.push_back(ids.size());
+        all.insert(all.end(), ids.begin(), ids.end());
+    }
+    size_t missing = 0;
+    size_t unreadable = 0;
+    HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
+    Utils::lookupFilterIds(hEngine, all, missing, unreadable);
+    fwmpWrapper_.unlock();
+    return scoped_permits::isDnsProxyRestricted(isProxiedSession(), dnsProxyAppsIds_.count(), bCurrentState_, sessionRules_.isKnown,
+                                                blocks, missing, unreadable);
 }
 
 bool DnsFirewall::isProxiedSession() const
@@ -945,11 +1003,12 @@ void DnsFirewall::checkForChanges()
         std::set<uint64_t> tunnels;
         const bool serversKnown = getAdapters(servers, tunnels);
         const bool serversChanged = scoped_permits::dnsServersChanged(serversKnown, servers, appliedServers_);
-        // A tunnel adapter that came (ctrld may use it) or went.
-        const bool tunnelsChanged = serversKnown && isProxiedSession() && tunnels != appliedTunnels_;
+        // The session's tunnel adapter came (ctrld may use it) or went.
+        const bool tunnelsChanged = serversKnown && isProxiedSession() &&
+                                    scoped_permits::dnsProxyTunnel(sessionTunnel_, tunnels) != appliedDnsProxyTunnel_;
         const bool appsChanged = requests_.permitApps() && permittedApps_.needsRebuild();
         if (isDirty_ || serversChanged || appsChanged || tunnelsChanged) {
-            spdlog::info("DnsFirewall: rebuilding (retry: {}, DNS servers changed: {}, programs changed: {}, tunnel adapters changed: {})",
+            spdlog::info("DnsFirewall: rebuilding (retry: {}, DNS servers changed: {}, programs changed: {}, tunnel adapter changed: {})",
                          isDirty_, serversChanged, appsChanged, tunnelsChanged);
             enableImpl();
         }

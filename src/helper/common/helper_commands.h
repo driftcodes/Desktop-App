@@ -120,7 +120,12 @@ enum class HelperCommand {
     // the restart protection that needs (openvpn_proxy_args.h). A command of its own rather than a flag at
     // the end of executeOpenVPN's parameters: an older helper would ignore the flag and launch without the
     // protection, whereas it does not know this command and launches nothing.
-    executeOpenVPNSocksUdp
+    executeOpenVPNSocksUdp,
+
+    // Windows: whether ctrld is confined to the tunnel and this computer in the proxied session, checked in Windows
+    // (DnsFirewall::confirmDnsProxyRestricted). ctrld is not started, or is stopped, without it. An older helper does not
+    // know the command, which is no confirmation either.
+    confirmDnsProxyRestricted
 };
 
 

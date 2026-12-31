@@ -1795,6 +1795,48 @@ void TestConnectionManager::testDnsCtrldStartFailureAbortsConnect()
     QCOMPARE(connectionFactory_->lastCreated()->startConnectCount(), 0);
 }
 
+void TestConnectionManager::testDnsCtrldNotStartedUnlessConfined()
+{
+    // Review of the corrections, 1: in a proxied session ctrld is started only on the helper's word that it is confined to
+    // the tunnel; without it the connection fails, and says so. Asked for every start.
+    int asked = 0;
+    bool isConfined = false;
+    dnsConfigurator_->setDnsProxyGuard([&]() {
+        ++asked;
+        return isConfined;
+    });
+    dnsConfigurator_->setConnectedDnsInfo(makeControldDnsInfo());
+    QSignalSpy errorSpy(cm_, &ConnectionManager::errorDuringConnection);
+    startConnecting();
+    QCOMPARE(asked, 1);
+    QCOMPARE(ctrldManager_->runCount(), 0);
+    QVERIFY(!dnsConfigurator_->isDnsProxyStarted());
+    QCOMPARE(errorSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(0).at(0)), ConnectError::kDnsServiceStartFailure);
+    QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
+    QCOMPARE(connectionFactory_->lastCreated()->startConnectCount(), 0);
+
+    // Confined: it runs. Not any more at the reconnect (the engine makes one when the helper lost the rules): not again.
+    isConfined = true;
+    connectIkev2();
+    QCOMPARE(ctrldManager_->runCount(), 1);
+    QVERIFY(dnsConfigurator_->isDnsProxyStarted());
+    isConfined = false;
+    dnsConfigurator_->stopDnsProxy();
+    QVERIFY(!dnsConfigurator_->isDnsProxyStarted());
+    QVERIFY(cm_->reconnect());
+    QTRY_COMPARE(errorSpy.count(), 2);
+    QCOMPARE(qvariant_cast<ConnectError>(errorSpy.at(1).at(0)), ConnectError::kDnsServiceStartFailure);
+    QCOMPARE(ctrldManager_->runCount(), 1);
+
+    // A session that does not use ctrld does not need the confirmation.
+    asked = 0;
+    dnsConfigurator_->setConnectedDnsInfo(makeDnsInfo(CONNECTED_DNS_TYPE_CUSTOM, "1.2.3.4"));
+    connectIkev2();
+    QCOMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    QCOMPARE(asked, 0);
+}
+
 void TestConnectionManager::testDnsCtrldKilledOnUserDisconnect()
 {
     dnsConfigurator_->setConnectedDnsInfo(makeControldDnsInfo());

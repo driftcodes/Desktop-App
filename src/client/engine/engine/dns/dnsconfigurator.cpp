@@ -59,6 +59,10 @@ bool DnsConfigurator::prepare()
 
     // start ctrld utility
     if (usesDnsProxy()) {
+        if (mayStartDnsProxy_ && !mayStartDnsProxy_()) {
+            qCCritical(LOG_BASIC) << "ctrld not started: it could not be confined to the tunnel";
+            return false;
+        }
         bool bStarted = false;
         if (connectedDnsInfo_.isSplitDnsActive()) {
             bStarted = ctrldManager_->runProcess(connectedDnsInfo_.upStream1, connectedDnsInfo_.upStream2, connectedDnsInfo_.hostnames);
@@ -70,6 +74,7 @@ bool DnsConfigurator::prepare()
             qCCritical(LOG_BASIC) << "ctrld start failed";
             return false;
         }
+        isDnsProxyStarted_ = true;
 
         // Whitelist the ctrld listen IP (the system/VPN resolver) plus its plain-DNS (:53) upstreams
         // so DNS-leak protection lets ctrld reach them. On Windows this is applied via
@@ -155,6 +160,7 @@ void DnsConfigurator::applyWhileConnected(const AdapterGatewayInfo &vpnAdapter, 
 void DnsConfigurator::stopDnsProxy()
 {
     ctrldManager_->killProcess();
+    isDnsProxyStarted_ = false;
 }
 
 void DnsConfigurator::restoreSystemDns()

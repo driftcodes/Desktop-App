@@ -765,6 +765,11 @@ void Engine::initPart2()
 
     dnsConfigurator_ = new DnsConfigurator(this, helper_);
     dnsConfigurator_->setConnectedDnsInfo(engineSettings_.connectedDnsInfo());
+#ifdef Q_OS_WIN
+    dnsConfigurator_->setDnsProxyGuard([this]() {
+        return firewall_policy::mayStartDnsProxy(isProxiedSession(), [this]() { return helper_->confirmDnsProxyRestricted(); });
+    });
+#endif
 
     connectionManager_ = new ConnectionManager(this, networkDetectionManager_, dnsConfigurator_,
                                                new ConnectionFactory(helper_), new ConnectionPlatformPolicy(helper_),
@@ -1061,6 +1066,24 @@ void Engine::checkHelperProtection()
     reconnectIfRestoreConfirmed();
     updateProtectionState();
 }
+    if (hasReport && !isRestoreScheduled_ && !isRecoveringHelperConnection_) {
+        checkDnsProxyRestriction(false);
+    }
+}
+
+void Engine::checkDnsProxyRestriction(bool isRecoveryOver)
+{
+    const CONNECT_STATE state = connectStateController_->currentState();
+    if (!dnsConfigurator_ || !connectionManager_ || !dnsConfigurator_->isDnsProxyStarted() || !isProxiedSession() ||
+        (state != CONNECT_STATE_CONNECTED && state != CONNECT_STATE_CONNECTING) ||
+        !firewall_policy::mustStopDnsProxy(helper_->confirmDnsProxyRestricted(), isRecoveryOver)) {
+        return;
+    }
+    qCCritical(LOG_CONNECTION) << "ctrld is not confirmed to be confined to the tunnel any more; it is stopped, and the connection made again";
+    dnsConfigurator_->stopDnsProxy();
+    if (!connectionManager_->reconnect()) {
+        qCWarning(LOG_CONNECTION) << "No dialed connector to reconnect";
+    }
 
 void Engine::confirmFirewallOffIfDone(bool hasReport, const ProtectionReport &report)
 {
@@ -1223,6 +1246,9 @@ void Engine::restoreHelperState(const std::string &instanceId)
     }
     updateProtectionState();
 }
+    if (!isRestoreScheduled_) {
+        checkDnsProxyRestriction(true);
+    }
 #endif
 
 void Engine::onInitializeHelper(INIT_HELPER_RET ret)

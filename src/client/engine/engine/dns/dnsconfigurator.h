@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QScopedPointer>
 
 #include "engine/connectionmanager/connectors/iconnectionplatformpolicy.h"
@@ -18,6 +20,10 @@ public:
                              ICtrldManager *ctrldManager = nullptr);
 
     void setConnectedDnsInfo(const types::ConnectedDnsInfo &info) override;
+    // Asked right before ctrld would be started: false, and prepare() fails without starting it.
+    void setDnsProxyGuard(std::function<bool()> mayStart) { mayStartDnsProxy_ = std::move(mayStart); }
+    // ctrld was started and not stopped since.
+    bool isDnsProxyStarted() const { return isDnsProxyStarted_; }
 
     bool prepare() override;
     const QStringList &dnsWhitelistIps() const override;
@@ -41,6 +47,9 @@ private:
 
     // DNS-leak-protection whitelist computed in prepare() (ctrld listen IP + plain-DNS upstreams).
     QStringList dnsWhitelistIps_;
+
+    std::function<bool()> mayStartDnsProxy_;
+    bool isDnsProxyStarted_ = false;
 
     bool usesDnsProxy() const;
 };

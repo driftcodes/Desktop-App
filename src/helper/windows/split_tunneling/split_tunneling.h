@@ -69,6 +69,8 @@ public:
     // Looks for Windscribe's programs again when none could be identified at service start (the
     // scoped firewall and DNS permits need them). Returns how many are known afterwards.
     size_t redetectWindscribeAppsIfMissing();
+    // The same for ctrld alone, which a proxied session that uses it needs to be known.
+    void redetectDnsProxyIfMissing();
 
 private:
     CalloutFilter calloutFilter_;

@@ -60,6 +60,11 @@ public:
     void setExcludedAppsIds(const AppsIds &appsIds);
     // ctrld, for scoped_permits::dnsProxyRules.
     void setDnsProxyAppsIds(const AppsIds &appsIds);
+    // The connected tunnel's adapter (LUID), the only one ctrld may use in a proxied session; 0: none now.
+    void setSessionTunnel(uint64_t luid);
+    // Asked before ctrld is started in a proxied session, and while it runs: whether it is known and its blocks are
+    // installed in Windows now. If not, they are built again once first.
+    bool confirmDnsProxyRestricted();
 
     // The DNS baseline (see scoped_permits::dnsBaselineRules): on with the main firewall, off with
     // it. Its block and program permits are persistent, like the firewall's rules, so they are in
@@ -105,6 +110,7 @@ private:
         bool isKnown = false;
         size_t requiredBlockRules = 0;
         std::vector<std::vector<UINT64>> blockIds;
+        std::vector<std::vector<UINT64>> dnsProxyBlockIds;  // ctrld's, of the above
         std::vector<UINT64> permitIds;
     };
     RecordedSessionRules sessionRules_;
@@ -114,7 +120,8 @@ private:
     AppsIds dnsProxyAppsIds_;
     scoped_permits::PermittedAppsTracker<AppsIds> permittedApps_;
     std::set<types::IpAddress> appliedServers_;  // the adapters' DNS servers the rules in place cover
-    std::set<uint64_t> appliedTunnels_;          // the tunnel adapters permitted for ctrld
+    uint64_t sessionTunnel_ = 0;                 // the connected tunnel's adapter
+    uint64_t appliedDnsProxyTunnel_ = 0;         // the adapter the rules in place permit to ctrld
     GUID subLayerGUID_;
     FwpmWrapper &fwmpWrapper_;
 
@@ -141,6 +148,7 @@ private:
     // Rebuilds the rules for what requests_ holds.
     DnsLeakFilterResult enableImpl();
     bool isProxiedSession() const;
+    bool isDnsProxyRestrictedNow();
     void updatePermittedApps();
     // The adapters' DNS servers, and Windscribe's own (tunnel) adapters, by LUID; their DNS servers are not
     // included. false when the adapters could not be read (an empty set is a valid answer).

@@ -122,6 +122,7 @@ private slots:
     void testAlwaysOnPlusLeavesNonFetchingConnectorAlone();
     void testDnsControldStartsCtrldAndUsesListenIp();
     void testDnsCtrldStartFailureAbortsConnect();
+    void testDnsCtrldNotStartedUnlessConfined();
     void testDnsCtrldKilledOnUserDisconnect();
     void testDnsCtrldKilledOnReconnect();
     void testDnsCtrldBootstrapKnownBeforeItStarts();

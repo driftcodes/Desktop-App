@@ -61,6 +61,7 @@
 // need create in separate QThread
 
 class ConnectivityDiagnostic;
+class DnsConfigurator;
 class IDnsConfigurator;
 class TestVPNTunnel;
 
@@ -494,6 +495,8 @@ private:
     void scheduleRestore(const std::string &instanceId, int delayMs);
     void restoreHelperState(const std::string &instanceId);
     void probeLostHelper();
+    // ctrld in a session through a proxy: see firewall_policy::mustStopDnsProxy().
+    void checkDnsProxyRestriction(bool isRecoveryOver);
     // Phase 2.1 F1: asked by the connection manager at a tunnel loss and when the attempt gate refuses:
     // the helper is probed at once; one that does not answer starts its recovery now. true: the helper
     // is restarting (protection_report::isHelperRestarting).
@@ -520,7 +523,7 @@ private:
     bool ignoreSslErrors_ = false;
     Helper *helper_;
     FirewallController *firewallController_;
-    IDnsConfigurator *dnsConfigurator_;
+    DnsConfigurator *dnsConfigurator_;
     ConnectionManager *connectionManager_;
     TestVPNTunnel *testVPNTunnel_ = nullptr;
     ConnectStateController *connectStateController_;

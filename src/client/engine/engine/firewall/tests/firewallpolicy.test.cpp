@@ -286,6 +286,26 @@ void TestFirewallPolicy::testCustomRemoteOnlyForOpenVpnDuringASession()
     QCOMPARE(controller.lastIps, QSet<QString>{"127.0.0.1"});
 }
 
+void TestFirewallPolicy::testCtrldRunsOnlyConfinedInProxiedSession()
+{
+    // Review of the corrections, 1. An answer that did not come (a helper that is gone, or too old to know the question)
+    // is no confirmation; without a proxy nobody is asked.
+    int asked = 0;
+    const auto answer = [&asked](DnsProxyRestriction r) { return [&asked, r]() { ++asked; return r; }; };
+    QVERIFY(firewall_policy::mayStartDnsProxy(true, answer(DnsProxyRestriction::kConfirmed)));
+    QVERIFY(!firewall_policy::mayStartDnsProxy(true, answer(DnsProxyRestriction::kNotConfirmed)));
+    QVERIFY(!firewall_policy::mayStartDnsProxy(true, answer(DnsProxyRestriction::kNoAnswer)));
+    QCOMPARE(asked, 3);
+    QVERIFY(firewall_policy::mayStartDnsProxy(false, answer(DnsProxyRestriction::kNotConfirmed)));
+    QCOMPARE(asked, 3);
+    // While it runs: the rules of a helper that is restarting stay in Windows until they are restored; without a restore
+    // that is confirmed ctrld does not go on.
+    QVERIFY(!firewall_policy::mustStopDnsProxy(DnsProxyRestriction::kConfirmed, false) && !firewall_policy::mustStopDnsProxy(DnsProxyRestriction::kConfirmed, true));
+    QVERIFY(firewall_policy::mustStopDnsProxy(DnsProxyRestriction::kNotConfirmed, false) && firewall_policy::mustStopDnsProxy(DnsProxyRestriction::kNotConfirmed, true));
+    QVERIFY(!firewall_policy::mustStopDnsProxy(DnsProxyRestriction::kNoAnswer, false));
+    QVERIFY(firewall_policy::mustStopDnsProxy(DnsProxyRestriction::kNoAnswer, true));
+}
+
 void TestFirewallPolicy::testCtrldBootstrapOnlyDuringItsAttempts()
 {
     const QString server = HardcodedSettings::instance().ctrldBootstrapDns();

@@ -11,6 +11,7 @@
 
 #include "types/ipaddress.h"
 #include "../common/dns_filter_ownership.h"
+#include "../common/protection_report.h"
 
 // Which program-scoped firewall rules to install, and how the DNS leak filter's rules are replaced,
 // kept free of WFP so it can be unit-tested.
@@ -85,38 +86,56 @@ struct DnsRule
     uint64_t interfaceLuid = 0;  // 0: any
 };
 
+// The adapter ctrld may use in a session through a proxy: the one of the connected tunnel (its LUID from the connect
+// status; 0: not connected, or not known), and only while it is one of Windscribe's adapters that are there. Not any
+// adapter with Windscribe's name: another one can be left over, or belong to something else.
+inline uint64_t dnsProxyTunnel(uint64_t sessionTunnel, const std::set<uint64_t> &tunnelAdapters)
+{
+    return tunnelAdapters.count(sessionTunnel) > 0 ? sessionTunnel : 0;
+}
+
 // Windscribe's DNS program (ctrld, for a custom connected DNS over HTTPS, TLS or QUIC) in a session through a proxy: it
 // has no proxy of its own, so it reaches its server through the tunnel, or not at all. Without this an imported profile
 // that does not route the server's address made ctrld ask it directly, from this computer's own address, with the
 // firewall off (finding F5 of build #43's live test); also while the tunnel is not up yet. Permitted, in this sublayer
-// only: this computer, the tunnel's adapters, and while connected a server that the user put on the local network.
-inline std::vector<DnsRule> dnsProxyRules(bool isProxiedSession, bool isConnected, const std::set<uint64_t> &tunnels,
-                                          const std::set<types::IpAddress> &chosenServers, size_t dnsProxyAppsCount)
+// only: this computer and the tunnel (tunnel: dnsProxyTunnel(); 0: none). A server on the local network is no exception:
+// its address says nothing about where it is (the VPN's own DNS server can have it too), and ctrld would ask it outside
+// the tunnel.
+constexpr size_t kDnsProxyBlockRules = 2;  // everything, IPv4 and IPv6
+inline std::vector<DnsRule> dnsProxyRules(bool isProxiedSession, uint64_t tunnel, size_t dnsProxyAppsCount)
 {
     if (!isProxiedSession || dnsProxyAppsCount == 0) {
-        return {};
+        return {};  // without the program a rule would be everyone's: isDnsProxyRestricted() is false then
     }
     std::vector<DnsRule> rules;
     for (const char *everything : {"0.0.0.0/0", "::/0"}) {
         const types::IpAddressRange range{std::string(everything)};
         rules.push_back(DnsRule{range, false, true, 0});
-        for (const uint64_t luid : tunnels) {
-            rules.push_back(DnsRule{range, true, true, luid});
+        if (tunnel != 0) {
+            rules.push_back(DnsRule{range, true, true, tunnel});
         }
     }
     rules.push_back(DnsRule{types::IpAddressRange(std::string("127.0.0.0/8")), true, true, 0});
     rules.push_back(DnsRule{types::IpAddressRange(std::string("::1/128")), true, true, 0});
-    if (isConnected) {
-        for (const auto &server : chosenServers) {
-            for (const auto &range : localNetworkRanges()) {
-                if (rangeContains(range, server)) {
-                    rules.push_back(DnsRule{types::IpAddressRange(server, server.isV4() ? 32 : 128), true, true, 0});
-                    break;
-                }
-            }
-        }
-    }
     return rules;
+}
+
+// Whether ctrld may be started in a session through a proxy: the program is known, and both of its blocks are installed,
+// each in both directions, by the lookup of the filters this instance recorded (blocks: their ids per rule).
+inline bool isDnsProxyRestricted(bool isProxiedSession, size_t dnsProxyAppsCount, bool isInPlace, bool isRecorded,
+                                 const std::vector<size_t> &blocks, size_t missing, size_t unreadable)
+{
+    if (!isProxiedSession || dnsProxyAppsCount == 0) {
+        return false;
+    }
+    protection_report::RecordedRuleSet set;
+    set.isExpected = isInPlace;
+    set.isKnown = isRecorded;
+    set.requiredBlockRules = kDnsProxyBlockRules;
+    set.blockRuleIds = blocks;
+    set.missing = missing;
+    set.unreadable = unreadable;
+    return protection_report::checkRecordedRuleSet(set) == protection_report::Check::kVerified;
 }
 
 // The rules' weights in the DNS filter's sublayer, where the highest matching one decides. ctrld's come first: it is among

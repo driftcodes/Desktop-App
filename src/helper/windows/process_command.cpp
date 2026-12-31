@@ -1691,6 +1691,13 @@ std::string disableDnsLeaksProtection(const std::string &pars)
     return serializeResult(static_cast<int>(isDone ? DnsLeakFilterResult::kApplied : DnsLeakFilterResult::kFailed));
 }
 
+std::string confirmDnsProxyRestricted(const std::string &pars)
+{
+    WS_DEBUG_TRACE_SCOPE("confirmDnsProxyRestricted");
+    SplitTunneling::instance().redetectDnsProxyIfMissing();
+    return serializeResult(DnsFirewall::instance().confirmDnsProxyRestricted());
+}
+
 std::string reinstallWanIkev2(const std::string &pars)
 {
     WS_DEBUG_TRACE_SCOPE("reinstallWanIkev2");

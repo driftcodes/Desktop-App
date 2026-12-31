@@ -15,6 +15,7 @@ private slots:
     void testNoIcmpPingUnderTheFirewall();
     void testCustomRemoteOnlyForOpenVpnDuringASession();
     void testCtrldBootstrapOnlyDuringItsAttempts();
+    void testCtrldRunsOnlyConfinedInProxiedSession();
     void testCustomRemoteTransport();
     void testLeaveConnectionForgetsEndpointAndKeepsFirewallOn();
     void testLeaveConnectionLeavesFirewallOff();

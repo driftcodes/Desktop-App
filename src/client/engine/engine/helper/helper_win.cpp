@@ -573,6 +573,16 @@ DnsLeakFilterResult Helper_win::enableDnsLeaksProtection(bool permitWindscribeAp
     return static_cast<DnsLeakFilterResult>(answer);
 }
 
+DnsProxyRestriction Helper_win::confirmDnsProxyRestricted()
+{
+    const auto result = sendCommand(HelperCommand::confirmDnsProxyRestricted);
+    bool isRestricted = false;
+    if (!deserializeAnswer(result, isRestricted)) {
+        return DnsProxyRestriction::kNoAnswer;
+    }
+    return isRestricted ? DnsProxyRestriction::kConfirmed : DnsProxyRestriction::kNotConfirmed;
+}
+
 DnsLeakFilterResult Helper_win::disableDnsLeaksProtection(DnsLeakFilterOwner owner, bool keepRules)
 {
     const std::string pars = serializeCommandPars(static_cast<int>(owner), keepRules);
