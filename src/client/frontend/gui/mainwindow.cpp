@@ -1819,13 +1819,11 @@ void MainWindow::onBackendLoginFinished()
         isLoginOkAndConnectWindowVisible_ = true;
     }
 
-    // open new install on first login
+    // Upstream also opened a welcome page in the browser here, with the user id in its address: outside the
+    // proxy set for Windscribe, and before any VPN connection. This fork does not.
     if (PersistentState::instance().isFirstLogin())
     {
-        backend_->recordInstall();
-        // open first start URL
-        QString curUserId = backend_->getSessionStatus().getUserId();
-        QDesktopServices::openUrl(QUrl( QString("https://%1/installed/desktop?%2").arg(HardcodedSettings::instance().windscribeServerUrl()).arg(curUserId)));
+        backend_->recordInstall();  // an API request like the login: through the proxy
     }
     PersistentState::instance().setFirstLogin(false);
 

@@ -202,10 +202,11 @@ void ProxySettingsGroup::onLanguageChanged()
     editBoxAddress_->setPrompt(tr("Address"));
     editBoxPort_->setCaption(tr("Port"));
     editBoxPort_->setPrompt(tr("Port"));
-    editBoxUsername_->setCaption(tr("Username"));
-    editBoxUsername_->setPrompt(tr("Username"));
-    editBoxPassword_->setCaption(tr("Password"));
-    editBoxPassword_->setPrompt(tr("Password"));
+    // The proxy's own: easily taken for the Windscribe account's, before the first login above all.
+    editBoxUsername_->setCaption(tr("Proxy Username"));
+    editBoxUsername_->setPrompt(tr("Only if the proxy needs one"));
+    editBoxPassword_->setCaption(tr("Proxy Password"));
+    editBoxPassword_->setPrompt(tr("Only if the proxy needs one"));
     updateValidityWarning();
 }
 

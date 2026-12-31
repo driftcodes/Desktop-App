@@ -46,7 +46,8 @@ void ProxySettingsWindowItem::onProxySettingsChanged(const types::ProxySettings 
 void ProxySettingsWindowItem::onLanguageChanged()
 {
     desc_->setDescription(
-        tr("If your network has a LAN proxy, configure it here. Please note these proxy settings are only utilized when connecting with the TCP protocol."));
+        tr("Windscribe uses this proxy to log in, for its other requests before the VPN connects, and for the OpenVPN connection itself. "
+           "An HTTP proxy works with OpenVPN over TCP. A SOCKS5 proxy works with OpenVPN over TCP and, if the proxy can relay it, over UDP."));
 }
 
 } // namespace PreferencesWindow
