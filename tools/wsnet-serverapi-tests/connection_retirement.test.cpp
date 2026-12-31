@@ -18,7 +18,7 @@
 
 #include <boost/asio.hpp>
 #include <openssl/ssl.h>
-#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/sinks/base_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <cmrc/cmrc.hpp>
@@ -62,11 +62,32 @@ bool eventually(F f, std::chrono::milliseconds limit = 4s)
     return true;
 }
 
+class LogText : public spdlog::sinks::base_sink<std::mutex>
+{
+public:
+    std::string text()
+    {
+        std::lock_guard<std::mutex> l(mutex_);
+        return text_;
+    }
+    void clear()
+    {
+        std::lock_guard<std::mutex> l(mutex_);
+        text_.clear();
+    }
+
+private:
+    void sink_it_(const spdlog::details::log_msg &m) override { text_.append(m.payload.data(), m.payload.size()).append("\n"); }
+    void flush_() override {}
+    std::string text_;
+};
+
 struct Connection
 {
     std::atomic<int> requests{0};
     std::atomic<std::uint64_t> bytes{0};    // received, as they are on the wire
     std::atomic<bool> isEnded{false};       // by the client
+    unsigned short clientPort = 0;
 };
 
 class TlsServer
@@ -118,6 +139,7 @@ private:
                 continue;
             }
             const auto c = std::make_shared<Connection>();
+            c->clientPort = s->remote_endpoint(ec).port();
             {
                 std::lock_guard<std::mutex> l(m_);
                 all_.push_back(c);
@@ -249,8 +271,7 @@ const std::string kProxyChanged = RequestError::createProxyChanged()->toString()
 
 int main()
 {
-    std::ostringstream log;
-    const auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log);
+    const auto sink = std::make_shared<LogText>();
     g_logger = new spdlog::logger("test", sink);
     const Certificate certificate("DNS:api.fake.test");
     g_testTrustedCertificate = certificate.pem();
@@ -276,7 +297,7 @@ int main()
     test("a kept direct connection ends when the proxy is set, with no request after it and no byte more", [&] {
         TlsServer server(certificate);
         Rig rig;
-        log.str("");
+        sink->clear();
         VERIFY(rig.get(server.url()) == "direct");
         std::this_thread::sleep_for(50ms);
         const std::uint64_t bytes = server.at(0).bytes;
@@ -284,10 +305,12 @@ int main()
         VERIFY(eventually([&] { return server.at(0).isEnded.load(); }, 200ms));
         std::this_thread::sleep_for(100ms);
         VERIFY(server.at(0).bytes == bytes && server.count() == 1);
-        const std::string text = log.str();     // when it began and when it was complete
+        // when it began and when it was complete
+        VERIFY(eventually([&] { return sink->text().find("the connections not used any more are closed, after") != std::string::npos; }, 2s));
+        const std::string text = sink->text();
         const size_t begins = text.find("change to a proxy begins"), stopped = text.find("direct connections are not used any more: 1 shut down, 0 requests stopped");
         VERIFY(begins != std::string::npos && stopped != std::string::npos && begins < stopped);
-        VERIFY(text.find("no request is direct") != std::string::npos && text.find("the connections not used any more are closed, after") != std::string::npos);
+        VERIFY(text.find("no request is direct") != std::string::npos);
         // the next request: through the proxy; without the proxy: a new connection
         VERIFY(rig.get(server.url()) == "proxied" && server.count() == 1);
         rig.http->setProxySettings();
@@ -355,15 +378,22 @@ int main()
             for (int j = 0; j < 6; ++j) all.push_back(rig.start(server.url(), j % 2 == 0));
             std::this_thread::sleep_for(std::chrono::microseconds(i * 500));
             rig.setProxy(proxy);
-            std::this_thread::sleep_for(5ms);   // what connected before is accepted
-            const size_t connections = server.count();
+            // Connections are accepted in the order in which they were made: what comes after this one was opened after
+            // the change. (When the server gets to accept one says nothing: that can be much later.)
+            boost::asio::io_context io;
+            tcp::socket mark(io);
+            mark.connect({boost::asio::ip::make_address("127.0.0.1"), static_cast<unsigned short>(std::stoi(server.port()))});
+            const unsigned short markPort = mark.local_endpoint().port();
             for (const auto &r : all) VERIFY(r->wait(3s));
+            std::this_thread::sleep_for(50ms);
+            VERIFY(eventually([&] { return server.count() > 0 && server.at(server.count() - 1).clientPort == markPort; }, 300ms));
+            mark.close();
             VERIFY(eventually([&] {
                 for (size_t k = 0; k < server.count(); ++k)
                     if (!server.at(k).isEnded) return false;
                 return true;
             }, 300ms));
-            VERIFY(server.count() == connections);
+            VERIFY(server.at(server.count() - 1).clientPort == markPort);
             for (const auto &r : all) VERIFY(r->completions == 1 && (r->text == "direct" || r->text == "proxied" || r->text == kProxyChanged));
         }
     });
