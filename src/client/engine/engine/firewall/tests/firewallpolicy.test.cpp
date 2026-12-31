@@ -193,6 +193,14 @@ void TestFirewallPolicy::testEncryptedDnsExceptions()
             QVERIFY(!exceptions.getIPAddressesForFirewallForConnectedState(true).contains(ip));
         }
     }
+    // An encrypted server in the local network is not opened for plain DNS during a lookup.
+    {
+        FirewallExceptions exceptions = makeExceptions(false);
+        bool isChanged = false;
+        exceptions.setHostnameLookup(true, isChanged);
+        exceptions.setDnsPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, {"192.168.1.53"});
+        QVERIFY(exceptions.getScopedEndpoints(false, false).dnsServers.isEmpty());
+    }
     // Back to a plain one: that one's servers, not the encrypted one's.
     FirewallExceptions exceptions = makeExceptions(false);
     exceptions.setDnsPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, dohIps);
