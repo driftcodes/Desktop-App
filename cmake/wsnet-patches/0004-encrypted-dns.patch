@@ -1,0 +1,795 @@
+diff --git a/include/wsnet/WSNetDnsResolver.h b/include/wsnet/WSNetDnsResolver.h
+index 23e68be..c2149c1 100644
+--- a/include/wsnet/WSNetDnsResolver.h
++++ b/include/wsnet/WSNetDnsResolver.h
+@@ -26,6 +26,18 @@ public:
+ 
+     virtual std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &hostname, std::uint64_t requestId, IpFamily ipFamily, WSNetDnsResolverCallback callback) = 0;
+     virtual std::shared_ptr<WSNetDnsRequestResult> lookupBlocked(const std::string &hostname, IpFamily ipFamily) = 0;
++
++    // DNS over HTTPS (RFC 8484) for lookup() and lookupBlocked(), instead of the servers above; an empty url
++    // turns it off. ips: the server's addresses, its name is never looked up. A lookup that this server does
++    // not answer fails; it is not repeated in plain text.
++    virtual void setEncryptedServer(const std::string &/*url*/, const std::vector<std::string> &/*ips*/) {}
++    // Whether that server did not answer the last time (blocked, unreachable, its certificate refused).
++    virtual bool isEncryptedServerFailing() const { return false; }
++    // Looks a name up over HTTPS at url through the proxy in force, whatever the settings above are. Without a
++    // proxy it fails and sends nothing. The proxy gets the server's name and resolves it.
++    // Null: not supported by this resolver, the callback is not called.
++    virtual std::shared_ptr<WSNetCancelableCallback> lookupThroughProxy(const std::string &/*hostname*/, std::uint64_t /*requestId*/, IpFamily /*ipFamily*/,
++                                                                        const std::string &/*url*/, WSNetDnsResolverCallback /*callback*/) { return nullptr; }
+ };
+ 
+ } // namespace wsnet
+diff --git a/include/wsnet/WSNetHttpRequest.h b/include/wsnet/WSNetHttpRequest.h
+index 4d5601b..57ead22 100644
+--- a/include/wsnet/WSNetHttpRequest.h
++++ b/include/wsnet/WSNetHttpRequest.h
+@@ -91,6 +91,11 @@ public:
+     // new setting. Called from the network thread; must not wait for it.
+     virtual void setObsoleteCheck(std::function<bool()> /*check*/) {}
+     virtual bool isObsolete() const { return false; }
++
++    // false by default
++    // The request may only go through a proxy: without one in force it fails and nothing is sent or looked up.
++    virtual void setProxyRequired(bool /*isRequired*/) {}
++    virtual bool isProxyRequired() const { return false; }
+ };
+ 
+ } // namespace wsnet
+diff --git a/src/dnsresolver/CMakeLists.txt b/src/dnsresolver/CMakeLists.txt
+index 3198f90..ec738e3 100644
+--- a/src/dnsresolver/CMakeLists.txt
++++ b/src/dnsresolver/CMakeLists.txt
+@@ -1,10 +1,13 @@
+ target_sources(wsnet PRIVATE
+     areslibraryinit.cpp
+     areslibraryinit.h
++    dnsresolver.cpp
++    dnsresolver.h
+     dnsresolver_cares.cpp
+     dnsresolver_cares.h
+     dnsservers.cpp
+     dnsservers.h
++    dohmessage.h
+ )
+ 
+ if (APPLE AND NOT IOS)
+diff --git a/src/dnsresolver/dnsresolver.cpp b/src/dnsresolver/dnsresolver.cpp
+new file mode 100644
+index 0000000..e94e33e
+--- /dev/null
++++ b/src/dnsresolver/dnsresolver.cpp
+@@ -0,0 +1,292 @@
++#include "dnsresolver.h"
++#include <ares.h>
++#include <chrono>
++#include <condition_variable>
++#include "dohmessage.h"
++#include "utils/cancelablecallback.h"
++#include "utils/requesterror.h"
++#include "utils/utils.h"
++#include "utils/wsnet_logger.h"
++
++namespace wsnet {
++
++namespace {
++
++class DohResult : public WSNetDnsRequestResult
++{
++public:
++    DohResult(std::vector<std::string> ips, std::uint32_t elapsedMs, std::shared_ptr<WSNetRequestError> error) :
++        ips_(std::move(ips)), elapsedMs_(elapsedMs), error_(std::move(error)) {}
++    std::vector<std::string> ips() const override { return ips_; }
++    std::uint32_t elapsedMs() const override { return elapsedMs_; }
++    std::shared_ptr<WSNetRequestError> error() const override { return error_; }
++
++private:
++    std::vector<std::string> ips_;
++    std::uint32_t elapsedMs_;
++    std::shared_ptr<WSNetRequestError> error_;
++};
++
++std::shared_ptr<WSNetRequestError> dnsError(int code)
++{
++    return std::make_shared<RequestError>(code, RequestErrorType::kCares);
++}
++
++int codeOf(doh::Status status)
++{
++    switch (status) {
++    case doh::Status::kSuccess:     return ARES_SUCCESS;
++    case doh::Status::kNoSuchName:  return ARES_ENOTFOUND;
++    case doh::Status::kNoAddresses: return ARES_ENODATA;
++    case doh::Status::kServerError: return ARES_ESERVFAIL;
++    case doh::Status::kBadAnswer:   return ARES_EBADRESP;
++    }
++    return ARES_EBADRESP;
++}
++
++// One lookup: a request for each address family, each tried at the server's addresses in turn.
++class DohLookup : public WSNetCancelableCallback, public std::enable_shared_from_this<DohLookup>
++{
++public:
++    struct Server
++    {
++        std::string url;
++        std::vector<std::string> ips;  // empty: through the proxy only
++        bool isProxyRequired = false;
++        std::uint32_t timeoutMs = 0;
++    };
++
++    DohLookup(WSNetHttpNetworkManager *http, Server server, std::string hostname, std::uint64_t userDataId, IpFamily family,
++              WSNetDnsResolverCallback callback, std::shared_ptr<std::atomic_bool> isFailing) :
++        http_(http), server_(std::move(server)), hostname_(std::move(hostname)), userDataId_(userDataId),
++        callback_(std::move(callback)), isFailing_(std::move(isFailing))
++    {
++        if (family != IpFamily::kIpv6)
++            queries_.push_back({ doh::RecordType::kA });
++        if (family != IpFamily::kIpv4)
++            queries_.push_back({ doh::RecordType::kAaaa });
++        pending_ = queries_.size();
++    }
++
++    void start()
++    {
++        for (std::size_t i = 0; i < queries_.size(); ++i)
++            send(i, 0);
++    }
++
++    // As every handle of a lookup: once this has returned, the callback is not running and will not be called,
++    // and nothing more is sent.
++    void cancel() override
++    {
++        isCanceled_ = true;
++        callback_.cancel();
++        std::vector<std::shared_ptr<WSNetCancelableCallback>> requests;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            for (auto &query : queries_)
++                requests.push_back(std::move(query.request));
++        }
++        for (const auto &request : requests) {
++            if (request)
++                request->cancel();
++        }
++    }
++
++private:
++    struct Query
++    {
++        doh::RecordType type;
++        std::shared_ptr<WSNetCancelableCallback> request;
++        int error = ARES_ETIMEOUT;
++        std::vector<std::string> ips;
++    };
++
++    void send(std::size_t index, std::size_t ipIndex)
++    {
++        const std::string message = doh::makeQuery(hostname_, queries_[index].type);
++        const bool isReachable = server_.isProxyRequired || ipIndex < server_.ips.size();
++        if (message.empty() || !isReachable || !http_) {
++            finish(index, message.empty() ? ARES_EBADNAME : ARES_ENOSERVER, {});
++            return;
++        }
++        auto request = http_->createPostRequest(server_.url, server_.timeoutMs, message, false);
++        request->addHttpHeader("Content-Type: application/dns-message");
++        request->addHttpHeader("Accept: application/dns-message");
++        request->addHttpHeader("User-Agent:");  // the DNS service is not told which app asks
++        if (server_.isProxyRequired)
++            request->setProxyRequired(true);
++        else
++            request->setOverrideIp(server_.ips[ipIndex]);
++        // The app opens the firewall for the server's addresses while the setting is in use. Asking for it
++        // here would let this thread wait for the app's while that one waits in lookupBlocked().
++        request->setIsWhiteListIps(false);
++        const std::weak_ptr<DohLookup> weak = weak_from_this();
++        request->setObsoleteCheck([weak] {
++            const auto self = weak.lock();
++            return !self || self->isCanceled_;
++        });
++
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (isCanceled_)
++            return;
++        queries_[index].request = http_->executeRequest(request, 0,
++            [self = shared_from_this(), index, ipIndex](std::uint64_t, std::uint32_t, std::shared_ptr<WSNetRequestError> error, const std::string &data) {
++                self->onFinished(index, ipIndex, error, data);
++            });
++    }
++
++    void onFinished(std::size_t index, std::size_t ipIndex, const std::shared_ptr<WSNetRequestError> &error, const std::string &data)
++    {
++        if (isCanceled_)
++            return;
++        if (error->isSuccess() && error->httpResponseCode() == 200) {
++            const doh::Answer answer = doh::parseAnswer(data, hostname_, queries_[index].type);
++            if (answer.status != doh::Status::kBadAnswer) {
++                *isFailing_ = false;
++                finish(index, codeOf(answer.status), answer.ips);
++                return;
++            }
++        }
++        // Never the name: it is what the encryption hides.
++        g_logger->info("DNS over HTTPS: no answer from the server ({}, HTTP status {})", error->toString(), error->httpResponseCode());
++        // A request stopped because the proxy changed is not repeated either: its caller decides what is next.
++        const bool isStopped = error->toString() == RequestError::createProxyChanged()->toString();
++        if (!isStopped && !server_.isProxyRequired && ipIndex + 1 < server_.ips.size()) {
++            send(index, ipIndex + 1);
++            return;
++        }
++        *isFailing_ = true;
++        // As a DNS error whatever it was: the DNS server's certificate, say, is not the certificate of the
++        // server that the caller wants to reach.
++        finish(index, error->isNoNetworkError() ? ARES_ECONNREFUSED : error->isSuccess() ? ARES_EBADRESP : ARES_ETIMEOUT, {});
++    }
++
++    void finish(std::size_t index, int error, std::vector<std::string> ips)
++    {
++        std::vector<std::string> all;
++        int result = ARES_SUCCESS;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            queries_[index].error = error;
++            queries_[index].ips = std::move(ips);
++            if (--pending_ != 0)
++                return;
++            for (const auto &query : queries_)
++                all.insert(all.end(), query.ips.begin(), query.ips.end());
++            if (all.empty()) {
++                // One family without addresses says nothing about the other's failure.
++                result = queries_.front().error;
++                for (const auto &query : queries_) {
++                    if (query.error != ARES_ENODATA)
++                        result = query.error;
++                }
++            }
++        }
++        callback_.call(userDataId_, hostname_, std::make_shared<DohResult>(all, static_cast<std::uint32_t>(utils::since(startTime_).count()), dnsError(result)));
++    }
++
++    WSNetHttpNetworkManager *http_;
++    const Server server_;
++    const std::string hostname_;
++    const std::uint64_t userDataId_;
++    CancelableCallback<WSNetDnsResolverCallback> callback_;
++    std::shared_ptr<std::atomic_bool> isFailing_;
++    const std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();
++    std::atomic_bool isCanceled_ = false;
++    std::mutex mutex_;  // queries_, pending_
++    std::vector<Query> queries_;
++    std::size_t pending_ = 0;
++};
++
++} // namespace
++
++bool DnsResolver::init()
++{
++    return plain_.init();
++}
++
++void DnsResolver::setDnsServers(const std::vector<std::string> &dnsServers)
++{
++    plain_.setDnsServers(dnsServers);
++}
++
++void DnsResolver::setEncryptedServer(const std::string &url, const std::vector<std::string> &ips)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (encryptedServer_.url != url || encryptedServer_.ips != ips) {
++        g_logger->info("DNS over HTTPS for the app's own lookups: {}", url.empty() ? "off" : "on");
++        *isFailing_ = false;
++    }
++    encryptedServer_ = { url, ips };
++}
++
++bool DnsResolver::isEncryptedServerFailing() const
++{
++    return *isFailing_;
++}
++
++std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback)
++{
++    DohLookup::Server server;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        server.url = encryptedServer_.url;
++        server.ips = encryptedServer_.ips;
++    }
++    if (server.url.empty())
++        return plain_.lookup(hostname, userDataId, ipFamily, callback);
++
++    if (server.ips.size() > 2)
++        server.ips.resize(2);
++    server.timeoutMs = kDirectTimeoutMs;
++    auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, isFailing_);
++    request->start();
++    return request;
++}
++
++std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookupThroughProxy(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, const std::string &url, WSNetDnsResolverCallback callback)
++{
++    DohLookup::Server server;
++    server.url = url;
++    server.isProxyRequired = true;
++    server.timeoutMs = kProxiedTimeoutMs;
++    // Says nothing about the server of the app's own lookups.
++    auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, std::make_shared<std::atomic_bool>(false));
++    request->start();
++    return request;
++}
++
++std::shared_ptr<WSNetDnsRequestResult> DnsResolver::lookupBlocked(const std::string &hostname, IpFamily ipFamily)
++{
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (encryptedServer_.url.empty())
++            return plain_.lookupBlocked(hostname, ipFamily);
++    }
++    struct Wait
++    {
++        std::mutex mutex;
++        std::condition_variable condition;
++        std::shared_ptr<WSNetDnsRequestResult> result;
++    };
++    const auto wait = std::make_shared<Wait>();
++    const auto handle = lookup(hostname, 0, ipFamily, [wait](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> result) {
++        std::lock_guard<std::mutex> lock(wait->mutex);
++        wait->result = result;
++        wait->condition.notify_all();
++    });
++    // Bounded: the network thread may itself be waiting for the calling thread (a firewall change).
++    const auto limit = std::chrono::milliseconds(2 * kDirectTimeoutMs + 1000);
++    std::shared_ptr<WSNetDnsRequestResult> result;
++    {
++        std::unique_lock<std::mutex> lock(wait->mutex);
++        wait->condition.wait_for(lock, limit, [&wait] { return wait->result != nullptr; });
++        result = wait->result;
++    }
++    if (result)
++        return result;
++    handle->cancel();
++    return std::make_shared<DohResult>(std::vector<std::string>(), static_cast<std::uint32_t>(limit.count()), dnsError(ARES_ETIMEOUT));
++}
++
++} // namespace wsnet
+diff --git a/src/dnsresolver/dnsresolver.h b/src/dnsresolver/dnsresolver.h
+new file mode 100644
+index 0000000..9fe4382
+--- /dev/null
++++ b/src/dnsresolver/dnsresolver.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++#include "WSNetDnsResolver.h"
++#include "WSNetHttpNetworkManager.h"
++#include "dnsresolver_cares.h"
++
++namespace wsnet {
++
++// The resolver the rest of wsnet and the app use: plain DNS (DnsResolver_cares) or, with an encrypted server
++// set, DNS over HTTPS. There is no way from one to the other: a lookup that cannot be answered over HTTPS
++// fails, it is never repeated in plain text.
++//
++// The HTTPS server's own name is never looked up: without a proxy its address comes with the setting, with
++// one the proxy gets the name (see HttpNetworkManager_impl). So a lookup cannot start another.
++class DnsResolver : public WSNetDnsResolver
++{
++public:
++    bool init();
++    // Before the first lookup. Must outlive the lookups.
++    void setHttpNetworkManager(WSNetHttpNetworkManager *httpNetworkManager) { httpNetworkManager_ = httpNetworkManager; }
++
++    void setDnsServers(const std::vector<std::string> &dnsServers) override;
++    void setEncryptedServer(const std::string &url, const std::vector<std::string> &ips) override;
++    bool isEncryptedServerFailing() const override;
++
++    std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback) override;
++    std::shared_ptr<WSNetCancelableCallback> lookupThroughProxy(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, const std::string &url, WSNetDnsResolverCallback callback) override;
++    std::shared_ptr<WSNetDnsRequestResult> lookupBlocked(const std::string &hostname, IpFamily ipFamily) override;
++
++    static constexpr std::uint32_t kDirectTimeoutMs = 4000;  // for each address of the server, two at most
++    static constexpr std::uint32_t kProxiedTimeoutMs = 8000;
++
++private:
++    struct EncryptedServer
++    {
++        std::string url;  // empty: plain DNS
++        std::vector<std::string> ips;
++    };
++
++    DnsResolver_cares plain_;
++    WSNetHttpNetworkManager *httpNetworkManager_ = nullptr;
++    mutable std::mutex mutex_;
++    EncryptedServer encryptedServer_;
++    // Shared with the lookups under way, which may finish later than this object.
++    std::shared_ptr<std::atomic_bool> isFailing_ = std::make_shared<std::atomic_bool>(false);
++};
++
++} // namespace wsnet
+diff --git a/src/dnsresolver/dohmessage.h b/src/dnsresolver/dohmessage.h
+new file mode 100644
+index 0000000..320007e
+--- /dev/null
++++ b/src/dnsresolver/dohmessage.h
+@@ -0,0 +1,237 @@
++#pragma once
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++// The DNS messages of a DNS-over-HTTPS exchange (RFC 1035, RFC 8484), kept free of any network code so that
++// they can be tested alone. Whatever a server answers, nothing is read outside its answer.
++namespace wsnet::doh {
++
++enum class RecordType : std::uint16_t { kA = 1, kCname = 5, kAaaa = 28 };
++
++enum class Status {
++    kSuccess,
++    kNoSuchName,   // the server says that the name does not exist
++    kNoAddresses,  // it exists, without an address of the type asked for
++    kServerError,  // the server could not answer (SERVFAIL, REFUSED, ...)
++    kBadAnswer     // not an answer to this question
++};
++
++struct Answer
++{
++    Status status = Status::kBadAnswer;
++    std::vector<std::string> ips;
++};
++
++// Empty: not a name that can be asked for.
++inline std::string makeQuery(const std::string &hostname, RecordType type)
++{
++    std::string name = hostname;
++    if (!name.empty() && name.back() == '.')
++        name.pop_back();
++    if (name.empty() || name.size() > 253)
++        return std::string();
++
++    // ID 0 (RFC 8484, 4.1), recursion desired, one question
++    std::string query("\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
++    std::size_t start = 0;
++    while (start <= name.size()) {
++        const std::size_t end = (std::min)(name.find('.', start), name.size());
++        const std::size_t length = end - start;
++        if (length == 0 || length > 63)
++            return std::string();
++        query.push_back(static_cast<char>(length));
++        for (std::size_t i = start; i < end; ++i) {
++            const auto c = static_cast<unsigned char>(name[i]);
++            if (c <= ' ' || c >= 0x7f)
++                return std::string();
++            query.push_back(static_cast<char>(std::tolower(c)));
++        }
++        start = end + 1;
++    }
++    query.push_back('\0');
++    query.push_back('\0');
++    query.push_back(static_cast<char>(type));
++    query.push_back('\0');
++    query.push_back('\x01');  // class IN
++    return query;
++}
++
++namespace detail {
++
++class Reader
++{
++public:
++    explicit Reader(const std::string &data) : data_(data) {}
++
++    bool isGood() const { return isGood_; }
++    std::size_t pos() const { return pos_; }
++
++    std::uint8_t u8()
++    {
++        if (!isGood_ || pos_ >= data_.size()) {
++            isGood_ = false;
++            return 0;
++        }
++        return static_cast<std::uint8_t>(data_[pos_++]);
++    }
++    std::uint16_t u16()
++    {
++        const std::uint16_t high = u8();
++        return static_cast<std::uint16_t>((high << 8) | u8());
++    }
++    void skip(std::size_t count)
++    {
++        if (!isGood_ || count > data_.size() - pos_)
++            isGood_ = false;
++        else
++            pos_ += count;
++    }
++    // A possibly compressed name, in lower case. A pointer may only point backwards, so this ends.
++    std::string name()
++    {
++        std::string result;
++        std::size_t next = 0;  // where reading goes on after the first pointer
++        std::size_t limit = pos_;
++        for (;;) {
++            const std::uint8_t length = u8();
++            if (!isGood_)
++                return std::string();
++            if ((length & 0xC0) == 0xC0) {
++                const std::size_t target = static_cast<std::size_t>((length & 0x3F) << 8) | u8();
++                if (!isGood_ || target >= limit)
++                    return fail();
++                if (next == 0)
++                    next = pos_;
++                pos_ = limit = target;
++                continue;
++            }
++            if ((length & 0xC0) != 0)
++                return fail();
++            if (length == 0)
++                break;
++            if (!result.empty())
++                result.push_back('.');
++            for (int i = 0; i < length; ++i)
++                result.push_back(static_cast<char>(std::tolower(u8())));
++            if (!isGood_ || result.size() > 255)
++                return fail();
++        }
++        if (next != 0)
++            pos_ = next;
++        return result;
++    }
++
++private:
++    std::string fail()
++    {
++        isGood_ = false;
++        return std::string();
++    }
++    const std::string &data_;
++    std::size_t pos_ = 0;
++    bool isGood_ = true;
++};
++
++inline std::string ipv4(const std::string &data, std::size_t pos)
++{
++    std::string ip;
++    for (int i = 0; i < 4; ++i)
++        ip += (i ? "." : "") + std::to_string(static_cast<std::uint8_t>(data[pos + i]));
++    return ip;
++}
++
++// Not shortened (no "::"): valid everywhere an address is parsed.
++inline std::string ipv6(const std::string &data, std::size_t pos)
++{
++    std::string ip;
++    for (int i = 0; i < 16; i += 2) {
++        char group[8];
++        std::snprintf(group, sizeof(group), "%x", (static_cast<std::uint8_t>(data[pos + i]) << 8) | static_cast<std::uint8_t>(data[pos + i + 1]));
++        ip += (i ? ":" : "") + std::string(group);
++    }
++    return ip;
++}
++
++} // namespace detail
++
++inline Answer parseAnswer(const std::string &data, const std::string &hostname, RecordType type)
++{
++    std::string wanted = hostname;
++    if (!wanted.empty() && wanted.back() == '.')
++        wanted.pop_back();
++    std::transform(wanted.begin(), wanted.end(), wanted.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++
++    detail::Reader reader(data);
++    reader.u16();  // ID
++    const std::uint16_t flags = reader.u16();
++    const std::uint16_t questions = reader.u16();
++    const std::uint16_t answers = reader.u16();
++    reader.u16();
++    reader.u16();
++    if (!reader.isGood() || (flags & 0x8000) == 0 || (flags & 0x0200) != 0 || questions != 1)
++        return {};
++    if (reader.name() != wanted || reader.u16() != static_cast<std::uint16_t>(type) || reader.u16() != 1 || !reader.isGood())
++        return {};
++
++    const int code = flags & 0x000F;
++    if (code == 3)
++        return { Status::kNoSuchName, {} };
++    if (code != 0)
++        return { Status::kServerError, {} };
++
++    struct Record { std::string owner; std::uint16_t type; std::string value; };
++    std::vector<Record> records;
++    for (int i = 0; i < answers; ++i) {
++        Record record;
++        record.owner = reader.name();
++        record.type = reader.u16();
++        const std::uint16_t recordClass = reader.u16();
++        reader.skip(4);  // TTL
++        const std::uint16_t length = reader.u16();
++        const std::size_t start = reader.pos();
++        if (!reader.isGood() || length > data.size() - start)
++            return {};
++        if (recordClass == 1 && record.type == static_cast<std::uint16_t>(RecordType::kCname)) {
++            record.value = reader.name();
++            if (!reader.isGood() || reader.pos() != start + length)
++                return {};
++            records.push_back(record);
++            continue;
++        }
++        if (recordClass == 1 && record.type == static_cast<std::uint16_t>(type)) {
++            if (length != (type == RecordType::kA ? 4 : 16))
++                return {};
++            record.value = type == RecordType::kA ? detail::ipv4(data, start) : detail::ipv6(data, start);
++            records.push_back(record);
++        }
++        reader.skip(length);
++    }
++
++    // The addresses of the name itself or of what its CNAMEs lead to; records of other names do not count.
++    Answer answer;
++    answer.status = Status::kNoAddresses;
++    std::string owner = wanted;
++    for (std::size_t step = 0; step <= records.size(); ++step) {
++        for (const auto &record : records) {
++            if (record.owner == owner && record.type == static_cast<std::uint16_t>(type) &&
++                std::find(answer.ips.begin(), answer.ips.end(), record.value) == answer.ips.end())
++                answer.ips.push_back(record.value);
++        }
++        const auto cname = std::find_if(records.begin(), records.end(), [&owner](const Record &record) {
++            return record.owner == owner && record.type == static_cast<std::uint16_t>(RecordType::kCname);
++        });
++        if (!answer.ips.empty() || cname == records.end())
++            break;
++        owner = cname->value;
++    }
++    if (!answer.ips.empty())
++        answer.status = Status::kSuccess;
++    return answer;
++}
++
++} // namespace wsnet::doh
+diff --git a/src/httpnetworkmanager/curlnetworkmanager.cpp b/src/httpnetworkmanager/curlnetworkmanager.cpp
+index b5b37f4..6007f4b 100644
+--- a/src/httpnetworkmanager/curlnetworkmanager.cpp
++++ b/src/httpnetworkmanager/curlnetworkmanager.cpp
+@@ -378,7 +378,12 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     auto queryPos = logUrl.find('?');
+     if (queryPos != std::string::npos)
+         logUrl = logUrl.substr(0, queryPos);
+-    g_logger->debug("New curl request : {}", logUrl);
++    const auto headers = request->httpHeaders();
++    const auto hasHeader = [&headers](const std::string &start) {
++        return std::any_of(headers.begin(), headers.end(), [&start](const std::string &h) { return h.rfind(start, 0) == 0; });
++    };
++    // the address of a DNS-over-HTTPS service can name its user's account
++    g_logger->debug("New curl request : {}", hasHeader("Content-Type: application/dns-message") ? "DNS over HTTPS" : logUrl);
+ 
+     if (request->isEnableFreshConnect()) {
+         if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_FRESH_CONNECT, 1L) != CURLE_OK) return false;
+@@ -405,7 +410,6 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     }
+ 
+     struct curl_slist *list = NULL;
+-    auto headers = request->httpHeaders();
+     for (const auto &it : headers) {
+         list = curl_slist_append(list, it.c_str());
+         if (list == NULL) return false;
+@@ -417,8 +421,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     }
+ 
+     // set the user-agent request header
+-    std::string userAgentHeader = "User-Agent: Windscribe/" + Settings::instance().appVersion() + " (" + Settings::instance().platformName() + ")";
+-    list = curl_slist_append(list, userAgentHeader.c_str());
++    if (!hasHeader("User-Agent:")) {
++        std::string userAgentHeader = "User-Agent: Windscribe/" + Settings::instance().appVersion() + " (" + Settings::instance().platformName() + ")";
++        list = curl_slist_append(list, userAgentHeader.c_str());
++    }
+ 
+     if (!request->sniDomain().empty()) {
+         std::string temp = "Host: " + request->hostname();
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+index 9149128..7bceb7a 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+@@ -47,6 +47,12 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+         callbacks->callFinished(id, 0, RequestError::createProxyChanged(), std::string());
+         return;
+     }
++    if (request->isProxyRequired() && proxy.state == proxy_policy::ProxyState::kNone) {
++        proxyLock.unlock();
++        g_logger->warn("HttpNetworkManager: a request for the proxy only, and no proxy in use: not sent");
++        callbacks->callFinished(id, 0, RequestError::createProxyChanged(), std::string());
++        return;
++    }
+     if (proxy.isRefused()) {
+         proxyLock.unlock();
+         g_logger->error("HttpNetworkManager: the proxy settings are not usable; refusing the request instead of connecting directly");
+diff --git a/src/httpnetworkmanager/httprequest.cpp b/src/httpnetworkmanager/httprequest.cpp
+index 18d6c4a..a4992f5 100644
+--- a/src/httpnetworkmanager/httprequest.cpp
++++ b/src/httpnetworkmanager/httprequest.cpp
+@@ -25,6 +25,7 @@ struct HttpRequest::Impl
+     std::string sessionToken;
+     IpFamily ipFamily = IpFamily::kIpv4;
+     std::function<bool()> obsoleteCheck;
++    bool isProxyRequired = false;
+ };
+ 
+ HttpRequest::HttpRequest(const std::string &url, std::uint32_t timeoutMs, HttpMethod httpMethod, bool isIgnoreSslErrors, const std::string &postData)
+@@ -232,5 +233,15 @@ bool HttpRequest::isObsolete() const
+     return pImpl_->obsoleteCheck && pImpl_->obsoleteCheck();
+ }
+ 
++void HttpRequest::setProxyRequired(bool isRequired)
++{
++    pImpl_->isProxyRequired = isRequired;
++}
++
++bool HttpRequest::isProxyRequired() const
++{
++    return pImpl_->isProxyRequired;
++}
++
+ } // namespace wsnet
+ 
+diff --git a/src/httpnetworkmanager/httprequest.h b/src/httpnetworkmanager/httprequest.h
+index 3d67acb..adaa31f 100644
+--- a/src/httpnetworkmanager/httprequest.h
++++ b/src/httpnetworkmanager/httprequest.h
+@@ -80,6 +80,10 @@ public:
+     void setObsoleteCheck(std::function<bool()> check) override;
+     bool isObsolete() const override;
+ 
++    // false by default
++    void setProxyRequired(bool isRequired) override;
++    bool isProxyRequired() const override;
++
+ private:
+     // internal implementation class (to hide include skyr/url.hpp from this header, there were compilation errors in Windows)
+     struct Impl;
+diff --git a/src/wsnet.cpp b/src/wsnet.cpp
+index 6e9d174..03fb3d1 100644
+--- a/src/wsnet.cpp
++++ b/src/wsnet.cpp
+@@ -8,7 +8,7 @@
+ #include "utils/persistentsettings.h"
+ #include "utils/spdlog_utils.h"
+ #include "utils/wsnet_logger.h"
+-#include "dnsresolver/dnsresolver_cares.h"
++#include "dnsresolver/dnsresolver.h"
+ #include "httpnetworkmanager/httpnetworkmanager.h"
+ #include "settings.h"
+ #include "failover/failovercontainer.h"
+@@ -73,7 +73,7 @@ public:
+ 
+         g_logger->info("wsnet version: {}", WSNET_VERSION_DESCRIBE);
+ 
+-        dnsResolver_ = std::make_shared<DnsResolver_cares>();
++        dnsResolver_ = std::make_shared<DnsResolver>();
+         if (!dnsResolver_->init()) {
+             g_logger->error("Failed to initialize DnsResolver");
+             return false;
+@@ -84,6 +84,7 @@ public:
+             g_logger->error("Failed to initialize HttpNetworkManager");
+             return false;
+         }
++        dnsResolver_->setHttpNetworkManager(httpNetworkManager_.get());
+ 
+         Settings::instance().setUseStaging(isUseStagingDomains);
+         g_logger->info("Base platform: {}", basePlatform);
+@@ -163,7 +164,7 @@ private:
+ 
+     std::shared_ptr<ConnectState> connectState_;
+     std::unique_ptr<PersistentSettings> persistentSettings_;
+-    std::shared_ptr<DnsResolver_cares> dnsResolver_;
++    std::shared_ptr<DnsResolver> dnsResolver_;
+     std::shared_ptr<HttpNetworkManager> httpNetworkManager_;
+     std::unique_ptr<FailoverContainer> failoverContainer_;
+     std::shared_ptr<WSNetAdvancedParameters> advancedParameters_;

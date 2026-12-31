@@ -17,7 +17,7 @@ param(
     [Parameter(Mandatory = $true)][string]$WsnetSrc,
     [string]$Vcpkg = 'C:\vcpkg\installed-ws-x64-windows-static-release\ws-x64-windows-static-release',
     [string]$Work = (Join-Path $env:TEMP 'wsnet-serverapi-tests'),
-    [string]$Only = ''    # one of the three, by name
+    [string]$Only = ''    # one of the tests below, by name
 )
 $ErrorActionPreference = 'Stop'
 $WsnetSrc = (Resolve-Path $WsnetSrc).Path
@@ -59,6 +59,15 @@ $http = @(
     "$w\dnsresolver\dnsservers.cpp",
     "$w\dnsresolver\areslibraryinit.cpp"
 )
+$dns = @(
+    "$w\dnsresolver\dnsresolver.cpp",
+    "$w\httpnetworkmanager\curlnetworkmanager.cpp",
+    "$w\httpnetworkmanager\httprequest.cpp",
+    "$w\utils\requesterror.cpp",
+    "$w\utils\utils.cpp",
+    "$w\utils\crypto_utils.cpp",
+    "$w\utils\wsnet_logger.cpp"
+)
 $includes = @("$here\stub", $w, "$w\failover", "$w\api", "$WsnetSrc\include\wsnet", "$WsnetSrc\include", "$Vcpkg\include", "$repo\src\client\engine",
               "$repo\src\client\client-common", "$repo\src\client\frontend\frontend-common\backend",
               "$Vcpkg\include\Qt6", "$Vcpkg\include\Qt6\QtCore") |
@@ -69,6 +78,8 @@ $failed = 0
 foreach ($test in @(
         @{ Name = 'serverapi_tests'; Sources = @("$here\session_retry_failover.test.cpp") + $common; Libs = @() },
         @{ Name = 'certificate_tests'; Sources = @("$here\certificate_failure.test.cpp") + $common + $certificate
+           Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
+        @{ Name = 'dns_tests'; Sources = @("$here\encrypted_dns.test.cpp") + $http + $dns
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
         @{ Name = 'login_tests'; Sources = @("$here\proxied_login.test.cpp") + $common + $certificate + $http
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') })) {

@@ -222,6 +222,37 @@ corrected. And a login under way when the proxy settings changed went on under t
 A request already handed to a connection cannot be recalled: it finishes, or not, over the proxy it was
 sent through, and its answer is dropped.
 
+## 0004-encrypted-dns.patch
+
+DNS over HTTPS (RFC 8484), for the two places where the app itself needs a VPN or API server's address and a
+plain query would show the name to the network. New in the interface (`WSNetDnsResolver`):
+
+- `setEncryptedServer(url, ips)`: `lookup()` and `lookupBlocked()`, and with them wsnet's own requests, ask this
+  server instead of the plain ones. For direct connections (App Internal DNS set to an encrypted option).
+- `lookupThroughProxy(..., url, callback)`: one lookup over HTTPS through the proxy in force, whatever the
+  setting above is. For the OpenVPN UDP servers of imported profiles through a SOCKS5 proxy: OpenVPN would look
+  their names up by itself, in plain DNS outside the proxy.
+- `isEncryptedServerFailing()`, for a clear message.
+
+Rules, each with a test in `tools/wsnet-serverapi-tests/encrypted_dns.test.cpp`:
+
+- **No fallback.** A lookup that is not answered over HTTPS fails. It is not repeated in plain text, nor without
+  the proxy. `WSNetHttpRequest::setProxyRequired` makes the HTTP layer refuse the request where it takes its
+  proxy decision if no proxy is in force there.
+- **No circular lookup.** Without a proxy the server's address comes with the setting (`setOverrideIp`); with one,
+  the proxy gets the server's name. The name is never looked up here; without an address the lookup fails.
+- **Certificate and host name are checked** with the app's certificate bundle, always. A refused certificate is
+  reported as a DNS error: it is not the certificate of the server the caller wants to reach.
+- **Bounded.** 4 s for each of at most two addresses; 8 s through a proxy. `lookupBlocked()` ends after 9 s even
+  if wsnet's thread is busy.
+- **A proxy change ends it.** A lookup under way without the proxy is stopped and not repeated. After `cancel()`
+  the callback does not run and nothing more is sent.
+- **The service is told no more than the question**: no User-Agent, message ID 0, no client address option. The
+  names are not logged; nor is the service's address, which can name an account.
+
+The answer parser (`dohmessage.h`) reads nothing outside the message, follows compression pointers only
+backwards, and takes addresses only from the name asked for or the names its CNAME records lead to.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
@@ -229,7 +260,9 @@ sent through, and its answer is dropped.
 and with `ApiResourcesManager` and a real libcurl against a TLS server of its own on 127.0.0.1
 (`certificate_failure.test.cpp`: trusted, untrusted, wrong host name, cut-off handshake, closed port), and
 with the whole HTTP layer through a proxy of its own on 127.0.0.1, HTTP CONNECT and SOCKS5
-(`proxied_login.test.cpp`: the first login and signup of a new installation, 0003).
+(`proxied_login.test.cpp`: the first login and signup of a new installation, 0003), and the resolver with a
+DNS-over-HTTPS server, a proxy and a counting plain DNS server of its own (`encrypted_dns.test.cpp`, 0004;
+`dns_tests.exe --live` asks the four real services that the app offers).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)
