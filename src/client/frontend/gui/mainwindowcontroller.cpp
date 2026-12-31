@@ -507,6 +507,16 @@ void MainWindowController::changeWindow(MainWindowController::WINDOW_ID windowId
         return;
     }
 
+    // The preferences open over the welcome window: closed the way they were opened there, then this change. Whatever asks
+    // for it may not wait for the user: the answer to a login that runs meanwhile, or a message. The functions below
+    // close them as over the connect window, which they would bring up: finding F2 of build #43's live test, the connect
+    // window and the login page mixed until the app was started again.
+    if (curWindow_ == WINDOW_ID_WELCOME && windowSizeManager_->state(preferencesWindow_) == WindowSizeManager::kWindowExpanded) {
+        queueWindowChanges_.prepend(windowId);
+        collapsePreferencesFromWelcome();
+        return;
+    }
+
     if (windowId == WINDOW_ID_INITIALIZATION) {
         gotoInitializationWindow();
     } else if (windowId == WINDOW_ID_WELCOME) {
