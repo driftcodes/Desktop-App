@@ -100,11 +100,12 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-31, build #43 prepared and corrected after two reviews, not built)** (sections 11.29 to 11.31; waits for the final review). On the reviewer's package for build #43: first login and
-signup, no direct lookup of a VPN server reached through a proxy, encrypted App Internal DNS, no official updater on Windows. On the
-local branch `build43/first-login-dns-updates`, based on `d83f5891`; not pushed. Automated tests pass on Windows; nothing was run
-live. **Next: the review of the diff and of the live test plan, then, on the user's word, build #43 and its tests on a new
-disposable VPS. The Linux suite (paused by the user) is still required before a merge.** The second VPS no longer exists.
+**Latest (2026-12-31, build #43 approved and authorized)** (sections 11.29 to 11.31). On the reviewer's package for build #43: first login
+and signup, no direct lookup of a VPN server reached through a proxy, encrypted App Internal DNS, no official updater on Windows. The
+final review approved it with one correction (no old address in a route, end of 11.31), and the user authorized the push of
+`build43/first-login-dns-updates` and build #43 (dev-mode). Automated tests pass on Windows; nothing was run live. **Next: the
+build's result, then, only on the user's word, its installation and the live tests on a new disposable VPS. The Linux suite (paused by
+the user) is still required before a merge.** The second VPS no longer exists.
 
 **Earlier (2026-12-29, build #42 live)** (section 11.28). Build #42 (`f9278b37`) passed the reviewer's seven targeted tests on
 the main VPS; no leak. OpenVPN TCP now also comes back by itself after a proxy that stays silent. **The Windows part of Phase 3
@@ -3215,9 +3216,9 @@ compare the beginning of a line, so names like `2vpn...` passed, a profile's own
   `route-ipv6` too now) does not end it.
 - **Found on the way:** on Windows the unpatched `get_ipv6_addr()` takes a *failed* lookup for a success (the error codes are positive there)
   and goes on with an empty address. Left as it is without the option, as upstream has it.
-- **Route names are looked up again for every attempt,** so also on an automatic reconnect. If the service does not answer then, the last
-  addresses of the same connection and the same DNS setting are used. Before, one answer was kept for the whole connection. The
-  addresses of the VPN server itself are kept as before.
+- **Route names are looked up again for every attempt,** so also on an automatic reconnect. Before, one answer was kept for the whole connection.
+  An attempt without an IPv4 answer for each name does not start OpenVPN (see the end of this section). The addresses of the VPN server
+  itself are kept as before.
 - **The build:** the ports are part of the vcpkg cache key, vcpkg rebuilds OpenVPN because its files changed, the copy is compared with the
   registry, and `tools/openvpn-tests/pushed_names_test.py` runs on the packaged program.
 
@@ -3228,6 +3229,13 @@ Windows' own DNS over HTTPS. Do not rely on it for names.
 the patched one, built from the port with the app's option, in none, and takes numeric addresses in every spelling. Suites:
 `connectionmanager` 309, `openvpnconnection` 187, `customconfiglocationinfo` 34, `connectionattemptstrategy` 53, the others as in 11.30.
 **Not done:** a CMake build, the workflow itself, anything live, Linux and macOS (their OpenVPN gets the patch too).
+
+**After the final review of `9a9b68e7`: no old address in a route.** The first version of 11.31 used the last answer when a new lookup
+found nothing. It could not tell a short outage from NXDOMAIN, a name without IPv4 addresses or a refused certificate (wsnet reports
+several of them alike), and could mix an old destination with a new gateway; with `net_gateway` an old address can lead out of the
+tunnel. Now `routeAddresses_` holds the answers of the present attempt only, and `routingNamesError()` is an error while one name has none.
+A reconnect through a proxy tries again through the same proxy as for any other temporary failure (5 s and more, at most one hour); without a proxy,
+with encrypted DNS, the connection ends with the message as before. Nothing is asked elsewhere, and no route is left out.
 
 ## 12. Building locally on Windows (only if the user asks)
 
@@ -3245,9 +3253,9 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-31, build #43 prepared; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
+**Current (2026-12-31, build #43 authorized; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
 and sections 11.21 to 11.31. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
-Wait for the review and the user's word: no build #43, PR, merge, push or upstream sync before it. Signing, F2 and the missed stop
+Build #43 was authorized by the user. Wait for the user's word before any installation, live test, PR, merge, further build or upstream sync. Signing, F2 and the missed stop
 command stay deferred; the Linux suite is paused and required before a merge; never cmake or ninja in the local `build/`.
 
 **Earlier (2026-12-29, build #42 tested):** read section 1, section 4's first "Latest"

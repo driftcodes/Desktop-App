@@ -70,9 +70,9 @@ by Windscribe's own servers.
   address, so its rules by domain do not apply to the VPN server.
 - **Hostnames in a profile's `route` lines** are looked up the same way with a proxy, and with an encrypted App Internal DNS also without
   one, again for every attempt, also when the connection restores itself. If a name has no IPv4 address, Windscribe does not connect and
-  says so; it leaves no route out silently. (Only when the connection had an address for it before, and the service does not
-  answer this time, that address is used once more.) A name in `local`, and one the VPN server sends, is refused with a message,
-  because OpenVPN would look it up with Windows' DNS. IP addresses, IPv6 ones too in any spelling, and `vpn_gateway`, `net_gateway` and
+  says so; it leaves no route out silently. An address from an earlier attempt is never used instead: with a proxy a reconnect
+  tries again through the same proxy until there is an answer (at most an hour), otherwise the connection ends with the message.
+  A name in `local`, and one the VPN server sends, is refused with a message, because OpenVPN would look it up with Windows' DNS. IP addresses, IPv6 ones too in any spelling, and `vpn_gateway`, `net_gateway` and
   `remote_host` work as before. `route-ipv6` and `ifconfig-ipv6` lines in the profile itself are left out, as in the official app.
   With plain DNS and no proxy nothing changes.
 - **Names in IPv6 options from the VPN server.** OpenVPN itself has no setting against looking them up, so this fork's OpenVPN has a
