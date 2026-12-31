@@ -1,0 +1,282 @@
+diff --git a/src/httpnetworkmanager/curlnetworkmanager.cpp b/src/httpnetworkmanager/curlnetworkmanager.cpp
+index 1ffd704..47f97e0 100644
+--- a/src/httpnetworkmanager/curlnetworkmanager.cpp
++++ b/src/httpnetworkmanager/curlnetworkmanager.cpp
+@@ -9,6 +9,7 @@
+ #include <openssl/opensslv.h>
+ 
+ #ifndef _WIN32
++#include <sys/socket.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -20,6 +21,10 @@ CMRC_DECLARE(wsnet);
+ 
+ namespace wsnet {
+ 
++namespace {
++constexpr int kRetireLimitMs = 3000;
++}
++
+ CurlNetworkManager::CurlNetworkManager(CurlFinishedCallback finishedCallback, CurlProgressCallback progressCallback, CurlReadyDataCallback readyDataCallback) :
+     finishedCallback_(finishedCallback), progressCallback_(progressCallback), readyDataCallback_(readyDataCallback),
+     finish_(false), multiHandle_(nullptr)
+@@ -93,6 +98,7 @@ void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shar
+                                         const proxy_policy::ProxySnapshot &proxy, std::shared_ptr<const TunnelBinding> tunnel)
+ {
+     RequestInfo *requestInfo = new RequestInfo();
++    requestInfo->path = proxy.isProxied() ? Path::kProxy : tunnel ? Path::kTunnel : Path::kDirect;
+     requestInfo->tunnel = std::move(tunnel);
+     requestInfo->id = requestId;
+     requestInfo->curlNetworkManager = this;
+@@ -139,6 +145,45 @@ bool CurlNetworkManager::cancelRequest(std::uint64_t requestId)
+     return true;
+ }
+ 
++void CurlNetworkManager::retire(Path path, std::shared_ptr<RequestError> error)
++{
++    size_t requests = 0, connections = 0;
++    {
++        // With mutex_: not during a transfer step, and the next one leaves these requests out.
++        std::lock_guard locker(mutex_);
++        for (const auto &it : activeRequests_) {
++            if (it.second->path == path && !it.second->retired) {
++                it.second->retired = error;
++                ++requests;
++            }
++        }
++        {
++            std::lock_guard socketsLocker(mutexForWhiteListSockets_);
++            for (const auto &it : openSockets_) {
++                if (it.second != path || !retiredSockets_.insert(it.first).second)
++                    continue;
++                // Both ways, and before curl closes it: curl then cannot send the end of the TLS session either.
++#ifdef _WIN32
++                ::shutdown(it.first, SD_BOTH);
++#else
++                ::shutdown(it.first, SHUT_RDWR);
++#endif
++                ++connections;
++            }
++        }
++        if (requests == 0 && connections == 0)
++            return;
++        if (!isRetiring_)
++            retireStartTime_ = std::chrono::steady_clock::now();
++        isRetiring_ = true;
++        g_logger->info("CurlNetworkManager: {} connections are not used any more: {} shut down, {} requests stopped",
++                       path == Path::kTunnel ? "the previous VPN tunnel's" : path == Path::kDirect ? "direct" : "proxied", connections, requests);
++    }
++    condition_.notify_all();
++    if (multiHandle_)
++        curl_multi_wakeup(multiHandle_);
++}
++
+ void CurlNetworkManager::setWhitelistSocketsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > callback)
+ {
+     std::lock_guard locker(mutexForWhiteListSockets_);
+@@ -154,7 +199,7 @@ void CurlNetworkManager::run()
+ 
+         {
+             std::unique_lock<std::mutex> locker(mutex_);
+-            while (activeRequests_.empty() && !finish_)
++            while (activeRequests_.empty() && !isRetiring_ && !finish_)
+                 condition_.wait(locker);
+         }
+ 
+@@ -172,12 +217,15 @@ void CurlNetworkManager::run()
+         // one again (a direct request stopped because a proxy came into force cannot start or advance a
+         // connection afterwards). Completion callbacks are called after mutex_ is released.
+         std::vector<std::pair<std::uint64_t, std::shared_ptr<RequestError>>> finished;
++        bool isStillRetiring = false;
+         {
+             std::lock_guard locker(mutex_);
+             // check for need to be deleted requests (for cases when the function abort() was called)
+             for (auto it = activeRequests_.begin(); it != activeRequests_.end(); /*++it*/) {  // should not increment it in the for loop
+-                if (it->second->isNeedRemoveFromMultiHandle) {
++                if (it->second->isNeedRemoveFromMultiHandle || it->second->retired) {
+                     RequestInfo *ri = it->second;
++                    if (!ri->isNeedRemoveFromMultiHandle)
++                        finished.emplace_back(ri->id, ri->retired);
+                     if (it->second->isAddedToMultiHandle)
+                         curl_multi_remove_handle(multiHandle_, ri->curlEasyHandle);
+                     it = activeRequests_.erase(it);
+@@ -187,6 +235,10 @@ void CurlNetworkManager::run()
+                 }
+             }
+ 
++            // close the connections kept for later requests (all of them: curl does not tell them apart)
++            if (isRetiring_)
++                curl_multi_setopt(multiHandle_, CURLMOPT_NETWORK_CHANGED, CURLMNWC_CLEAR_CONNS);
++
+             // add curl handles for requests which have not been added
+             for (auto it = activeRequests_.begin(); it != activeRequests_.end(); ++it) {
+                 if (!it->second->isAddedToMultiHandle) {
+@@ -271,6 +323,21 @@ void CurlNetworkManager::run()
+                     finished.emplace_back(id, requestError);
+                 }
+             } while(curlMsg);
++
++            if (isRetiring_) {
++                size_t remaining;
++                {
++                    std::lock_guard socketsLocker(mutexForWhiteListSockets_);
++                    remaining = retiredSockets_.size();
++                }
++                const auto ms = utils::since(retireStartTime_).count();
++                isRetiring_ = remaining != 0 && ms < kRetireLimitMs;
++                if (remaining == 0)
++                    g_logger->info("CurlNetworkManager: the connections not used any more are closed, after {} ms", ms);
++                else if (!isRetiring_)
++                    g_logger->warn("CurlNetworkManager: {} connections not used any more are shut down but still not closed after {} ms", remaining, ms);
++                isStillRetiring = isRetiring_;
++            }
+         }
+ 
+         for (const auto &it : finished)
+@@ -279,7 +346,7 @@ void CurlNetworkManager::run()
+ 
+         // wait for activity or timeout
+         int numfds;
+-        curl_multi_poll(multiHandle_, NULL, 0, 1000, &numfds);
++        curl_multi_poll(multiHandle_, NULL, 0, isStillRetiring ? 10 : 1000, &numfds);
+     }
+ 
+     std::lock_guard locker(mutex_);
+@@ -319,6 +386,7 @@ int CurlNetworkManager::curlSocketCallback(void *clientp, curl_socket_t curlfd,
+     }
+ 
+     std::lock_guard locker(this_->mutexForWhiteListSockets_);
++    this_->openSockets_[curlfd] = requestInfo->path;
+     // whitelist the new socket descriptor
+     if (this_->whitelistSockets_.find(curlfd) == this_->whitelistSockets_.end()) {
+         this_->whitelistSockets_.insert(curlfd);
+@@ -332,12 +400,15 @@ int CurlNetworkManager::curlSocketCallback(void *clientp, curl_socket_t curlfd,
+ int CurlNetworkManager::curlCloseSocketCallback(void *clientp, curl_socket_t curlfd)
+ {
+     CurlNetworkManager *this_ = (CurlNetworkManager *)clientp;
++    std::lock_guard locker(this_->mutexForWhiteListSockets_);
++    // with the mutex: once closed, the number may be another socket's, which retire() must not touch
+ #ifdef _WIN32
+     closesocket(curlfd);
+ #else
+     close(curlfd);
+ #endif
+-    std::lock_guard locker(this_->mutexForWhiteListSockets_);
++    this_->openSockets_.erase(curlfd);
++    this_->retiredSockets_.erase(curlfd);
+     // remove the deleted socket descriptor from whitelist
+     if (this_->whitelistSockets_.find(curlfd) != this_->whitelistSockets_.end()) {
+         this_->whitelistSockets_.erase(curlfd);
+diff --git a/src/httpnetworkmanager/curlnetworkmanager.h b/src/httpnetworkmanager/curlnetworkmanager.h
+index b8b50fe..cd26fcd 100644
+--- a/src/httpnetworkmanager/curlnetworkmanager.h
++++ b/src/httpnetworkmanager/curlnetworkmanager.h
+@@ -12,6 +12,7 @@
+ #include "WSNetHttpNetworkManager.h"
+ #include "WSNetRequestError.h"
+ #include "utils/cancelablecallback.h"
++#include "utils/requesterror.h"
+ #include "utils/tunnelbinding.h"
+ #include "proxypolicy.h"
+ 
+@@ -40,11 +41,27 @@ public:
+     // Returns false if it had already finished; its result then arrives through finishedCallback_.
+     bool cancelRequest(std::uint64_t requestId);
+ 
++    // How a connection is made: to the server itself, through the proxy, or over the VPN tunnel.
++    enum class Path { kDirect, kProxy, kTunnel };
++    // This path is not to be used any more. When it returns, nothing more is sent over the connections made that way,
++    // also not the ones kept for later requests, and the requests using them take no further step: they finish with
++    // this error. The connections are closed at once, whether or not another request follows; what the system may
++    // still send for them carries no data (the end of the TCP connection, acknowledgements).
++    // Requests handed over later are not affected.
++    void retire(Path path, std::shared_ptr<RequestError> error);
++
+ #ifdef WSNET_PATCH_TEST_HOOKS
+     // Tests only: called by the worker right before each curl_multi_perform(), with mutex_ held, and
+     // at the start of each iteration, without it.
+     std::function<void()> testHookBeforePerform_;
+     std::function<void()> testHookIterationStart_;
++    size_t openSocketCountForTests(Path path)
++    {
++        std::lock_guard locker(mutexForWhiteListSockets_);
++        size_t n = 0;
++        for (const auto &it : openSockets_) n += it.second == path;
++        return n;
++    }
+     size_t activeRequestCountForTests()
+     {
+         std::lock_guard locker(mutex_);
+@@ -85,6 +102,8 @@ private:
+         std::vector<std::string> ipsMd5;
+         std::vector<std::string> debugLogs;
+         std::shared_ptr<const TunnelBinding> tunnel;
++        Path path = Path::kDirect;
++        std::shared_ptr<RequestError> retired;  // set: ends with it instead of its next step
+ 
+         // free all curl handles and data
+         ~RequestInfo() {
+@@ -106,6 +125,11 @@ private:
+     std::mutex mutexForWhiteListSockets_; // this mutex protects whitelistSocketsCallback_ variable
+     std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > whitelistSocketsCallback_;
+     std::set<int> whitelistSockets_;
++    std::map<curl_socket_t, Path> openSockets_;     // guarded by it as well: no socket is closed while retire() uses it
++    std::set<curl_socket_t> retiredSockets_;        // of these, the ones shut down and not closed by curl yet
++
++    bool isRetiring_ = false;   // guarded by mutex_: the worker has them to close
++    std::chrono::steady_clock::time_point retireStartTime_;
+ 
+     static size_t writeDataCallback(void *ptr, size_t size, size_t count, void *ri);
+     static int progressCallback(void *ri,   curl_off_t dltotal,   curl_off_t dlnow,   curl_off_t ultotal,   curl_off_t ulnow);
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+index 3b0cd6b..ff82ebc 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+@@ -6,6 +6,13 @@
+ 
+ namespace wsnet {
+ 
++namespace {
++std::shared_ptr<RequestError> noTunnelError()
++{
++    return std::make_shared<RequestError>(CURLE_INTERFACE_FAILED, RequestErrorType::kCurl);
++}
++}
++
+ HttpNetworkManager_impl::HttpNetworkManager_impl(boost::asio::io_context &io_context, WSNetDnsResolver *dnsResolver) :
+     io_context_(io_context),
+     dnsResolver_(dnsResolver),
+@@ -137,6 +144,7 @@ void HttpNetworkManager_impl::setTunnelFromCaller(std::shared_ptr<const TunnelBi
+     // As in beginProxyTransition(). With a proxy in force the only lookups are those of requests for the tunnel.
+     if (isProxied)
+         dnsCache_.cancelAll();
++    curlNetworkManager_.retire(CurlNetworkManager::Path::kTunnel, noTunnelError());
+     if (tunnel) {
+         std::lock_guard<std::mutex> lock(proxyMutex_);
+         tunnel_ = std::move(tunnel);
+@@ -201,8 +209,14 @@ HttpNetworkManager_impl::ProxyTransition HttpNetworkManager_impl::beginProxyTran
+     }
+     // Without proxyMutex_: executeRequest() held it while handing its lookup to DnsCache, so every lookup
+     // started under the old decision is there now.
+-    if (transition.proxy.state != proxy_policy::ProxyState::kNone)
++    if (transition.proxy.state != proxy_policy::ProxyState::kNone) {
++        // Likewise every direct request handed to curl is there. The connections go too, with those kept open
++        // for a next request.
++        g_logger->info("HttpNetworkManager: change to {} begins ({})", transition.proxy.isRefused() ? "refusing requests" : "a proxy", transition.number);
++        curlNetworkManager_.retire(CurlNetworkManager::Path::kDirect, std::make_shared<RequestError>(CURLE_ABORTED_BY_CALLBACK, RequestErrorType::kCurl));
++        curlNetworkManager_.retire(CurlNetworkManager::Path::kTunnel, noTunnelError());
+         dnsCache_.cancelAll();
++    }
+     return transition;
+ }
+ 
+@@ -213,6 +227,8 @@ void HttpNetworkManager_impl::finishProxyTransition(const ProxyTransition &trans
+         g_logger->error("HttpNetworkManager: unusable proxy settings; requests are refused until they are corrected");
+     if (transition.proxy.state != proxy_policy::ProxyState::kNone)
+         moveUnproxiedRequestsToProxy(transition);
++    if (transition.proxy.state != proxy_policy::ProxyState::kNone)
++        g_logger->info("HttpNetworkManager: change {} is complete: no request is direct", transition.number);
+ }
+ 
+ // A proxy (or a refusal) is in force from now on, e.g. the VPN tunnel that carried the direct

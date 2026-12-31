@@ -300,6 +300,17 @@ profile that routes only a few addresses its requests and lookups left from this
   excepted). No server given: lookups fail, the system's are not asked. Entering and leaving stops the lookups under way
   and waiting; none goes on at the other side, and c-ares keeps no answer in between. Encrypted DNS is not used meanwhile.
 
+## 0008-old-connections-end-with-a-proxy-change.patch
+
+Finding F3 of build #43's live test: connections from before a proxy was set stayed open until the next request, 13 s
+later, and were closed then.
+
+- `CurlNetworkManager::retire()`: with the change of the proxy the pooled connections of the previous path are shut down
+  and closed, and its requests (waiting, connecting, transferring) end with an error, whether or not a request follows.
+  The begin and the end of the change are logged.
+- Closing a TCP connection sends packets without data to the server it was open to (FIN, its acknowledgement, or a RST).
+  They cannot be avoided, and Windows repeats them if they are not answered. No request, lookup or new connection is sent.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
@@ -310,8 +321,8 @@ with the whole HTTP layer through a proxy of its own on 127.0.0.1, HTTP CONNECT 
 (`proxied_login.test.cpp`: the first login and signup of a new installation, 0003), and the resolver with a
 DNS-over-HTTPS server, a proxy and a counting plain DNS server of its own (`encrypted_dns.test.cpp`, 0004 to 0006;
 `dns_tests.exe --live` asks the four real services that the app offers;
-0007 in `tunnel_only.test.cpp`, with web, DNS and proxy servers of its own on several addresses of 127/8, which stand
-for the tunnel's and the computer's own).
+0007 in `tunnel_only.test.cpp` and 0008 in `connection_retirement.test.cpp`, with web, DNS and proxy servers of their own
+on several addresses of 127/8, which stand for the tunnel's and the computer's own).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)

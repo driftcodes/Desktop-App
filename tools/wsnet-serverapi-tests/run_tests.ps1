@@ -8,7 +8,8 @@
 #   login_tests        the whole of it with the real HTTP layer, through a proxy of its own on 127.0.0.1
 #                      (HTTP CONNECT and SOCKS5): the first login and signup of a new installation;
 #   dns_tests          the resolver and DNS over HTTPS, against servers of its own;
-#   tunnel_tests       requests and lookups that may only use the VPN tunnel while a proxy is in use.
+#   tunnel_tests       requests and lookups that may only use the VPN tunnel while a proxy is in use;
+#   retirement_tests   direct connections end when a proxy comes into use.
 # Needs: Visual Studio 2022 (vcvars64.bat), the vcpkg tree the app is built with (boost, spdlog, fmt,
 # rapidjson, skyr-url, OpenSSL, libcurl, ADVobfuscator).
 #
@@ -98,6 +99,8 @@ foreach ($test in @(
         @{ Name = 'dns_tests'; Sources = @("$here\encrypted_dns.test.cpp") + $http + $dns
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
         @{ Name = 'tunnel_tests'; Sources = @("$here\tunnel_only.test.cpp") + $http + $dns + $tunnel
+           Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
+        @{ Name = 'retirement_tests'; Sources = @("$here\connection_retirement.test.cpp") + $http + $dns
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
         @{ Name = 'login_tests'; Sources = @("$here\proxied_login.test.cpp") + $common + $certificate + $http
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') })) {
