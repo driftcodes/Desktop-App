@@ -1,9 +1,11 @@
-// Build #43: DNS over HTTPS in wsnet (cmake/wsnet-patches/0004), for the app's own lookups and for the
+// Build #43: DNS over HTTPS in wsnet (cmake/wsnet-patches/0004, 0005), for the app's own lookups and for the
 // lookups of VPN servers that are reached through a proxy.
 //
 // The real resolver (DnsResolver, with c-ares behind it), HTTP layer and libcurl against servers of the test
 // on 127.0.0.1: one TLS server that is the DNS service, reached directly, through HTTP CONNECT or through
 // SOCKS5, and one plain DNS server that counts every query it gets. The plain one is what a leak would reach.
+//
+// The plain one listens at 127.0.0.77:53; where port 53 is not available, WSNET_TEST_DNS_PORT names another.
 //
 // encrypted_dns.test --live asks the four services offered in the app, over the internet, with the certificate
 // bundle of the app.
@@ -227,11 +229,18 @@ private:
     std::thread thread_;
 };
 
-// The DNS server that must not be asked: 127.0.0.77, port 53. Answers 192.0.2.99.
+unsigned short plainPort()
+{
+    const char *port = std::getenv("WSNET_TEST_DNS_PORT");
+    return port ? static_cast<unsigned short>(std::atoi(port)) : 53;
+}
+std::string plainServer() { return plainPort() == 53 ? "127.0.0.77" : "127.0.0.77:" + std::to_string(plainPort()); }
+
+// The DNS server that must not be asked: 127.0.0.77, port 53 (see above). Answers 192.0.2.99.
 class PlainDnsServer
 {
 public:
-    PlainDnsServer() : socket_(io_, udp::endpoint(boost::asio::ip::make_address("127.0.0.77"), 53))
+    PlainDnsServer() : socket_(io_, udp::endpoint(boost::asio::ip::make_address("127.0.0.77"), plainPort()))
     {
         socket_.non_blocking(true);
         thread_ = std::thread([this] {
@@ -279,7 +288,7 @@ struct Rig
 {
     boost::asio::io_context io;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work{boost::asio::make_work_guard(io)};
-    DnsResolver resolver;
+    DnsResolver resolver{io};
     std::unique_ptr<HttpNetworkManager> http;
     std::thread thread;
 
@@ -289,7 +298,7 @@ struct Rig
         http = std::make_unique<HttpNetworkManager>(io, &resolver);
         VERIFY(http->init());
         resolver.setHttpNetworkManager(http.get());
-        resolver.setDnsServers({"127.0.0.77"});
+        resolver.setDnsServers({plainServer()});
         thread = std::thread([this] { io.run(); });
     }
     ~Rig()
@@ -327,6 +336,31 @@ struct Rig
     Result proxied(const std::string &url, const std::string &name = "vpn.example.com", IpFamily family = IpFamily::kIpv4)
     {
         return wait([&](WSNetDnsResolverCallback c) { return resolver.lookupThroughProxy(name, 5, family, url, c); });
+    }
+    // A request of the app: how often it completed, and whether with a DNS error.
+    struct Request
+    {
+        std::atomic<int> completions{0};
+        std::atomic<bool> isDnsError{false};
+        std::shared_ptr<WSNetCancelableCallback> handle;
+        bool wait(std::chrono::milliseconds limit = 6s) const
+        {
+            for (const auto end = std::chrono::steady_clock::now() + limit; completions == 0;) {
+                if (std::chrono::steady_clock::now() > end) return false;
+                std::this_thread::sleep_for(1ms);
+            }
+            return true;
+        }
+    };
+    std::shared_ptr<Request> request(const std::string &url = "https://api.example.com/", std::uint32_t timeoutMs = 3000)
+    {
+        const auto r = std::make_shared<Request>();
+        r->handle = http->executeRequest(http->createGetRequest(url, timeoutMs), 0,
+                                         [r](std::uint64_t, std::uint32_t, std::shared_ptr<WSNetRequestError> e, const std::string &) {
+                                             r->isDnsError = e->isDnsError();
+                                             ++r->completions;
+                                         });
+        return r;
     }
     void proxy(const std::string &scheme, unsigned short port) { http->setProxySettings(scheme + "://127.0.0.1:" + std::to_string(port), "", ""); }
 };
@@ -598,13 +632,105 @@ int main(int argc, char **argv)
     });
     test("a blocked wait ends although the network thread is busy", [&] {
         DohServer server(good);
+        std::promise<void> release;
         Rig rig;
         rig.resolver.setEncryptedServer(server.url(), {"127.0.0.1"});
-        std::promise<void> release;
         boost::asio::post(rig.io, [&] { release.get_future().wait(); });
         const auto start = std::chrono::steady_clock::now();
         VERIFY(!rig.resolver.lookupBlocked("vpn.example.com", IpFamily::kIpv4)->error()->isSuccess());
         VERIFY(std::chrono::steady_clock::now() - start < 12s);
+        release.set_value();
+    });
+
+    // Patch 0005. The failure of a server without an address came back inside lookup(), into DnsCache, whose lock
+    // was held by that same thread: the app ended (exit code 0xC0000409).
+    test("a Custom server that is not complete: an error at once, once, and the event loop goes on", [&] {
+        DohServer server(good);
+        struct Case { std::string url; std::vector<std::string> ips; };
+        for (const Case &c : {Case{"https://unset.invalid/", {}}, Case{server.url(), {}}}) {
+            Rig rig;
+            rig.resolver.setEncryptedServer(c.url, c.ips);
+            const auto start = std::chrono::steady_clock::now();
+            std::vector<std::shared_ptr<Rig::Request>> requests;
+            for (int i = 0; i < 20; ++i) requests.push_back(rig.request());
+            for (const auto &r : requests) VERIFY(r->wait() && r->isDnsError);
+            VERIFY(std::chrono::steady_clock::now() - start < 2s);
+            rig.onThread();
+            const Result direct = rig.direct("vpn.example.com", IpFamily::kBoth);
+            VERIFY(direct.isAnswered && direct.error->isDnsError() && direct.ips.empty());
+            VERIFY(!rig.resolver.lookupBlocked("vpn.example.com", IpFamily::kIpv4)->error()->isSuccess());
+            VERIFY(rig.resolver.isEncryptedServerFailing());  // the app then says so
+            // the setting is completed in the same session
+            rig.resolver.setEncryptedServer(server.url(), {"127.0.0.1"});
+            VERIFY(!rig.resolver.isEncryptedServerFailing());
+            VERIFY(rig.direct().ips == kIp);
+            const auto fixed = rig.request();
+            VERIFY(fixed->wait() && !fixed->isDnsError);
+            // and a field is deleted again
+            rig.resolver.setEncryptedServer(c.url, c.ips);
+            const auto again = rig.request("https://other.example.com/");
+            VERIFY(again->wait() && again->isDnsError);
+            rig.onThread();
+            for (const auto &r : requests) VERIFY(r->completions == 1);
+            VERIFY(again->completions == 1);
+        }
+        VERIFY(plain.queries == 0);
+    });
+    test("a name that is none: the same", [&] {
+        DohServer server(good);
+        Rig rig;
+        rig.resolver.setEncryptedServer(server.url(), {"127.0.0.1"});
+        const auto r = rig.request("https://" + std::string(64, 'x') + ".example.com/");
+        VERIFY(r->wait() && r->isDnsError);
+        rig.onThread();
+        VERIFY(r->completions == 1 && server.queries == 0 && plain.queries == 0);
+        VERIFY(!rig.resolver.lookupBlocked("not a name", IpFamily::kIpv4)->error()->isSuccess());
+        VERIFY(!rig.resolver.isEncryptedServerFailing());  // the server is not to blame
+        rig.proxy("http", server.port());
+        VERIFY(!rig.proxied(server.url(), "not a name").error->isSuccess());
+        VERIFY(!rig.proxied("").error->isSuccess());
+        VERIFY(server.connections == 0);
+    });
+    test("the answer never comes before lookup() has returned, and not at all after cancel() or the end", [&] {
+        for (int i = 0; i < 300; ++i) {
+            std::atomic<bool> isReturned{false}, isCanceled{false};
+            std::atomic<int> inside{0}, late{0}, calls{0};
+            Rig rig;
+            rig.resolver.setEncryptedServer("https://unset.invalid/", {});
+            const auto lookup = [&] {
+                return rig.resolver.lookup("vpn.example.com", 5, IpFamily::kBoth, [&](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult>) {
+                    inside += !isReturned;
+                    late += isCanceled;
+                    ++calls;
+                });
+            };
+            // on the event loop's own thread, as an HTTP request does it: nothing can overtake
+            std::promise<std::shared_ptr<WSNetCancelableCallback>> handle;
+            boost::asio::post(rig.io, [&] {
+                auto h = lookup();
+                isReturned = true;
+                handle.set_value(h);
+            });
+            const auto h = handle.get_future().get();
+            if (i % 3 == 0) {
+                rig.onThread();
+                VERIFY(calls == 1);
+            } else if (i % 3 == 1) {
+                h->cancel();
+                isCanceled = true;
+                rig.onThread();
+            }  // else: the event loop ends with the answer still queued, or not
+            VERIFY(inside == 0 && late == 0 && calls <= 1);
+        }
+    });
+    test("an answer known at once does not wait for a busy network thread", [&] {
+        std::promise<void> release;
+        Rig rig;
+        rig.resolver.setEncryptedServer("https://unset.invalid/", {});
+        boost::asio::post(rig.io, [&] { release.get_future().wait(); });
+        const auto start = std::chrono::steady_clock::now();
+        VERIFY(!rig.resolver.lookupBlocked("vpn.example.com", IpFamily::kIpv4)->error()->isSuccess());
+        VERIFY(std::chrono::steady_clock::now() - start < 1s);
         release.set_value();
     });
 

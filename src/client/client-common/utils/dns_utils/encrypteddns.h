@@ -65,6 +65,13 @@ inline Server forSetting(DNS_POLICY_TYPE policy, const QString &customUrl, const
     }
 }
 
+// Custom is chosen, but its address (URL) or its IP address is missing or not valid: nothing can be asked, and no
+// other service is asked in its place.
+inline bool isCustomIncomplete(DNS_POLICY_TYPE policy, const QString &customUrl, const QString &customIp)
+{
+    return policy == DNS_TYPE_CUSTOM_ENCRYPTED && !isCustomUsable(customUrl, customIp);
+}
+
 // The service that looks up a VPN server's name through the proxy: always an encrypted one. For a plain setting
 // it is the same company's; OS Default names none that could be asked there: Cloudflare, the app's default.
 // No url: an incomplete custom one, so the lookup fails (no other service is asked in its place).

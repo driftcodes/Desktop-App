@@ -90,7 +90,7 @@ foreach ($test in @(
     # The command line is long: passed to cl in a response file.
     $arguments = @('/nologo', '/MP', '/std:c++17', '/EHsc', '/utf-8', '/permissive-', '/Zc:__cplusplus', '/MT', '/O1', '/bigobj', '/W3', '/wd4996',
                    '/D_WIN32_WINNT=0x0A00', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', '/DSPDLOG_COMPILED_LIB', '/DSPDLOG_FMT_EXTERNAL', '/DBOOST_ALL_NO_LIB',
-                   '/DCURL_STATICLIB', '/DCARES_STATICLIB', ('/DWSNET_TEST_SOURCE_DIR="\"' + $WsnetSrc.Replace('\', '/') + '\""')) + $includes + $sources +
+                   '/DCURL_STATICLIB', '/DCARES_STATICLIB', '/DWSNET_PATCH_TEST_HOOKS', ('/DWSNET_TEST_SOURCE_DIR="\"' + $WsnetSrc.Replace('\', '/') + '\""')) + $includes + $sources +
                  @("/Fe:$($test.Name).exe")
     [IO.File]::WriteAllLines((Join-Path $dir 'cl.rsp'), $arguments)
     cmd /c "call `"$($vcvars.FullName)`" >nul && cd /d `"$dir`" && cl @cl.rsp /link /LIBPATH:`"$Vcpkg\lib`" $(($test.Libs + $libs) -join ' ') >build.log 2>&1"

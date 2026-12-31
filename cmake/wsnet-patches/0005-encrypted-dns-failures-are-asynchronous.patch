@@ -1,0 +1,170 @@
+diff --git a/include/wsnet/WSNetDnsResolver.h b/include/wsnet/WSNetDnsResolver.h
+index c2149c1..2949185 100644
+--- a/include/wsnet/WSNetDnsResolver.h
++++ b/include/wsnet/WSNetDnsResolver.h
+@@ -24,6 +24,7 @@ public:
+ 
+     virtual void setDnsServers(const std::vector<std::string> &dnsServers) = 0;
+ 
++    // The callback is called later, once, on a thread of the library; never from inside this function.
+     virtual std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &hostname, std::uint64_t requestId, IpFamily ipFamily, WSNetDnsResolverCallback callback) = 0;
+     virtual std::shared_ptr<WSNetDnsRequestResult> lookupBlocked(const std::string &hostname, IpFamily ipFamily) = 0;
+ 
+diff --git a/src/dnsresolver/dnsresolver.cpp b/src/dnsresolver/dnsresolver.cpp
+index e94e33e..1a00640 100644
+--- a/src/dnsresolver/dnsresolver.cpp
++++ b/src/dnsresolver/dnsresolver.cpp
+@@ -1,5 +1,6 @@
+ #include "dnsresolver.h"
+ #include <ares.h>
++#include <boost/asio/post.hpp>
+ #include <chrono>
+ #include <condition_variable>
+ #include "dohmessage.h"
+@@ -56,6 +57,17 @@ public:
+         std::uint32_t timeoutMs = 0;
+     };
+ 
++    // Why nothing can be asked: the name is none, or the server's address is missing (a Custom server that is
++    // not complete). ARES_SUCCESS: it can.
++    static int errorBeforeSending(WSNetHttpNetworkManager *http, const Server &server, const std::string &hostname)
++    {
++        if (doh::makeQuery(hostname, doh::RecordType::kA).empty())
++            return ARES_EBADNAME;
++        if (!http || server.url.empty() || (!server.isProxyRequired && server.ips.empty()))
++            return ARES_ENOSERVER;
++        return ARES_SUCCESS;
++    }
++
+     DohLookup(WSNetHttpNetworkManager *http, Server server, std::string hostname, std::uint64_t userDataId, IpFamily family,
+               WSNetDnsResolverCallback callback, std::shared_ptr<std::atomic_bool> isFailing) :
+         http_(http), server_(std::move(server)), hostname_(std::move(hostname)), userDataId_(userDataId),
+@@ -68,8 +80,21 @@ public:
+         pending_ = queries_.size();
+     }
+ 
+-    void start()
++    // The callback is never called from inside this function: the caller does not have the lookup's handle yet,
++    // and may hold a lock that its callback takes (DnsCache does).
++    void start(boost::asio::io_context &io_context)
+     {
++        const int error = errorBeforeSending(http_, server_, hostname_);
++        if (error != ARES_SUCCESS) {
++            g_logger->warn("DNS over HTTPS: nothing sent, {}", error == ARES_ENOSERVER ? "the server's settings are not complete" : "not a valid name");
++            if (error == ARES_ENOSERVER)
++                *isFailing_ = true;
++            boost::asio::post(io_context, [self = shared_from_this(), error] {
++                for (std::size_t i = 0; i < self->queries_.size(); ++i)
++                    self->finish(i, error, {});
++            });
++            return;
++        }
+         for (std::size_t i = 0; i < queries_.size(); ++i)
+             send(i, 0);
+     }
+@@ -104,11 +129,6 @@ private:
+     void send(std::size_t index, std::size_t ipIndex)
+     {
+         const std::string message = doh::makeQuery(hostname_, queries_[index].type);
+-        const bool isReachable = server_.isProxyRequired || ipIndex < server_.ips.size();
+-        if (message.empty() || !isReachable || !http_) {
+-            finish(index, message.empty() ? ARES_EBADNAME : ARES_ENOSERVER, {});
+-            return;
+-        }
+         auto request = http_->createPostRequest(server_.url, server_.timeoutMs, message, false);
+         request->addHttpHeader("Content-Type: application/dns-message");
+         request->addHttpHeader("Accept: application/dns-message");
+@@ -240,7 +260,7 @@ std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookup(const std::string &
+         server.ips.resize(2);
+     server.timeoutMs = kDirectTimeoutMs;
+     auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, isFailing_);
+-    request->start();
++    request->start(io_context_);
+     return request;
+ }
+ 
+@@ -252,16 +272,25 @@ std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookupThroughProxy(const s
+     server.timeoutMs = kProxiedTimeoutMs;
+     // Says nothing about the server of the app's own lookups.
+     auto request = std::make_shared<DohLookup>(httpNetworkManager_, server, hostname, userDataId, ipFamily, callback, std::make_shared<std::atomic_bool>(false));
+-    request->start();
++    request->start(io_context_);
+     return request;
+ }
+ 
+ std::shared_ptr<WSNetDnsRequestResult> DnsResolver::lookupBlocked(const std::string &hostname, IpFamily ipFamily)
+ {
++    DohLookup::Server server;
+     {
+         std::lock_guard<std::mutex> lock(mutex_);
+         if (encryptedServer_.url.empty())
+             return plain_.lookupBlocked(hostname, ipFamily);
++        server.url = encryptedServer_.url;
++        server.ips = encryptedServer_.ips;
++    }
++    // Known at once: no need for the event loop, which may be waiting for the calling thread.
++    if (const int error = DohLookup::errorBeforeSending(httpNetworkManager_, server, hostname); error != ARES_SUCCESS) {
++        if (error == ARES_ENOSERVER)
++            *isFailing_ = true;
++        return std::make_shared<DohResult>(std::vector<std::string>(), 0, dnsError(error));
+     }
+     struct Wait
+     {
+diff --git a/src/dnsresolver/dnsresolver.h b/src/dnsresolver/dnsresolver.h
+index 9fe4382..b09c5bb 100644
+--- a/src/dnsresolver/dnsresolver.h
++++ b/src/dnsresolver/dnsresolver.h
+@@ -5,6 +5,7 @@
+ #include <mutex>
+ #include <string>
+ #include <vector>
++#include <boost/asio/io_context.hpp>
+ #include "WSNetDnsResolver.h"
+ #include "WSNetHttpNetworkManager.h"
+ #include "dnsresolver_cares.h"
+@@ -20,6 +21,9 @@ namespace wsnet {
+ class DnsResolver : public WSNetDnsResolver
+ {
+ public:
++    // io_context: the event loop that delivers a lookup which fails before anything is sent. Must outlive the lookups.
++    explicit DnsResolver(boost::asio::io_context &io_context) : io_context_(io_context) {}
++
+     bool init();
+     // Before the first lookup. Must outlive the lookups.
+     void setHttpNetworkManager(WSNetHttpNetworkManager *httpNetworkManager) { httpNetworkManager_ = httpNetworkManager; }
+@@ -42,6 +46,7 @@ private:
+         std::vector<std::string> ips;
+     };
+ 
++    boost::asio::io_context &io_context_;
+     DnsResolver_cares plain_;
+     WSNetHttpNetworkManager *httpNetworkManager_ = nullptr;
+     mutable std::mutex mutex_;
+diff --git a/src/dnsresolver/dnsservers.cpp b/src/dnsresolver/dnsservers.cpp
+index 36b4acb..d6f070d 100644
+--- a/src/dnsresolver/dnsservers.cpp
++++ b/src/dnsresolver/dnsservers.cpp
+@@ -11,6 +11,10 @@ DnsServers::DnsServers(const std::vector<std::string> &ips)
+         // IPv6 addresses must be wrapped in brackets: [::1]:53
+         if (utils::isIpv6Address(it)) {
+             it = "[" + it + "]:53";
++#ifdef WSNET_PATCH_TEST_HOOKS
++        } else if (it.find(':') != std::string::npos) {
++            // Tests only: a server of the test at another port, where port 53 is not available.
++#endif
+         } else {
+             it += ":53";
+         }
+diff --git a/src/wsnet.cpp b/src/wsnet.cpp
+index 03fb3d1..3dd0bc4 100644
+--- a/src/wsnet.cpp
++++ b/src/wsnet.cpp
+@@ -73,7 +73,7 @@ public:
+ 
+         g_logger->info("wsnet version: {}", WSNET_VERSION_DESCRIBE);
+ 
+-        dnsResolver_ = std::make_shared<DnsResolver>();
++        dnsResolver_ = std::make_shared<DnsResolver>(io_context_);
+         if (!dnsResolver_->init()) {
+             g_logger->error("Failed to initialize DnsResolver");
+             return false;

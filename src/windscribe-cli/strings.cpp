@@ -159,9 +159,9 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
         case ConnectError::kSocksUdpNoResponse:
             return QString("Error: No answer from the VPN server through the SOCKS5 proxy over UDP (the proxy or its upstream may not carry UDP). Choose OpenVPN TCP (or a TCP remote)");
         case ConnectError::kEncryptedDnsFailed:
-            return QString("Error: The encrypted App Internal DNS server did not answer, so the VPN server's name could not be looked up. Choose another App Internal DNS option, or try again");
+            return QString("Error: The encrypted App Internal DNS server did not answer, so the VPN server's name could not be looked up. Choose another App Internal DNS option (Custom needs both a URL and an IP address), or try again");
         case ConnectError::kProxiedLookupFailed:
-            return QString("Error: The VPN server's name could not be looked up through the SOCKS5 proxy, and Windscribe never looks it up outside the proxy. Check that the proxy is running, or use OpenVPN TCP or a server given by its IP address");
+            return QString("Error: The VPN server's name could not be looked up through the SOCKS5 proxy, and Windscribe never looks it up outside the proxy. Check that the proxy is running and that App Internal DNS, if Custom, has both a URL and an IP address, or use OpenVPN TCP or a server given by its IP address");
         default:
             if (!state.connectErrorDetail.isEmpty()) {
                 return QString("Error: %1").arg(static_cast<int>(state.connectError)) + QString(". ") + state.connectErrorDetail;

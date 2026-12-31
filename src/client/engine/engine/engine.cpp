@@ -4455,7 +4455,11 @@ QString Engine::noApiConnectivityReason() const
     // and it did not answer.
     const bool isEncryptedDnsFailing = !isAnyProxySelected() && encrypted_dns::isEncrypted(engineSettings_.dnsPolicy()) &&
                                        WSNet::instance()->dnsResolver()->isEncryptedServerFailing();
-    return isEncryptedDnsFailing ? QString(login_proxy::kEncryptedDnsFailedMessage) : QString();
+    if (!isEncryptedDnsFailing) {
+        return QString();
+    }
+    return encrypted_dns::isCustomIncomplete(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(), engineSettings_.customEncryptedDnsIp())
+               ? login_proxy::kCustomDnsIncompleteMessage : login_proxy::kEncryptedDnsFailedMessage;
 }
 
 #ifdef Q_OS_WIN

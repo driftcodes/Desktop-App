@@ -25,6 +25,7 @@ private slots:
     void testEncryptedDns_customServer();
     void testEncryptedDns_servers();
     void testEncryptedDns_neverPlainInBetween();
+    void testEncryptedDns_incompleteCustom();
 #ifdef CLI_ONLY
     void testEngineSettings_readsPerNetworkProtocolsFromIni();
     void testEngineSettings_iniWithoutNetworksClearsPerNetworkProtocols();

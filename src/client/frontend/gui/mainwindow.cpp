@@ -35,6 +35,7 @@
 #include "multipleaccountdetection/multipleaccountdetectionfactory.h"
 #include "showingdialogstate.h"
 #include "themecontroller.h"
+#include "utils/dns_utils/encrypteddns.h"
 #include "utils/directorypermissions.h"
 #include "utils/extraconfig.h"
 #include "utils/forkupdates.h"
@@ -3757,6 +3758,12 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
     } else if (connectState.connectError == ConnectError::kSocksUdpNoResponse) {
         msg = tr("The VPN server did not answer through the SOCKS5 proxy over UDP (the proxy, or the server it forwards to, may not carry UDP),"
                  " so Windscribe did not connect. Choose OpenVPN TCP (for a custom config, one with a TCP remote).");
+    } else if ((connectState.connectError == ConnectError::kEncryptedDnsFailed || connectState.connectError == ConnectError::kProxiedLookupFailed) &&
+               encrypted_dns::isCustomIncomplete(backend_->getPreferences()->dnsPolicy(), backend_->getPreferences()->customEncryptedDnsUrl(),
+                                                 backend_->getPreferences()->customEncryptedDnsIp())) {
+        msg = tr("The Custom DNS server in Preferences > Advanced > App Internal DNS is not complete, so the VPN server's name could not be"
+                 " looked up and Windscribe did not connect. Nothing was asked elsewhere instead. Enter both its address (URL) and its IP address,"
+                 " or choose another option there.");
     } else if (connectState.connectError == ConnectError::kEncryptedDnsFailed) {
         msg = tr("The encrypted DNS server in Preferences > Advanced > App Internal DNS did not answer, so the VPN server's name could not be"
                  " looked up and Windscribe did not connect. It is not looked up in plain text instead. Choose another App Internal DNS option, or try again.");

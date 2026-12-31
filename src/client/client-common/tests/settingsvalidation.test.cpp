@@ -236,6 +236,45 @@ void TestSettingsValidation::testEncryptedDns_servers()
     QVERIFY(forProxiedLookups(DNS_TYPE_CUSTOM_ENCRYPTED, url, "").url.isEmpty());
 }
 
+void TestSettingsValidation::testEncryptedDns_incompleteCustom()
+{
+    struct Resolver
+    {
+        std::string url;
+        std::vector<std::string> ips;
+        void setEncryptedServer(const std::string &u, const std::vector<std::string> &i) { url = u; ips = i; }
+        void setDnsServers(const std::vector<std::string> &) {}
+    } resolver;
+    auto &config = DnsServersConfiguration::instance();
+    config.setDisconnectedState();
+    const QString url = "https://dns.example.com/dns-query", ip = "192.168.1.53";
+    struct Case { const char *name; QString url, ip; bool isIncomplete; };
+    // As a user goes through them: just chosen, a field filled in, both, one deleted again, completed again.
+    for (const Case &c : {Case{"empty", "", "", true}, Case{"URL only", url, "", true}, Case{"complete", url, ip, false},
+                          Case{"URL deleted", "", ip, true}, Case{"complete again", url, ip, false}, Case{"IP deleted", url, "", true}}) {
+        types::EngineSettings settings;
+        settings.setLanguage("en");
+        settings.setDnsPolicy(DNS_TYPE_CUSTOM_ENCRYPTED);
+        settings.setCustomEncryptedDns(c.url, c.ip);
+        settings.saveToSettings();
+        types::EngineSettings reopened;
+        QVERIFY2(reopened.loadFromSettings(), c.name);
+        for (const types::EngineSettings &s : {settings, reopened}) {
+            QCOMPARE(s.dnsPolicy(), DNS_TYPE_CUSTOM_ENCRYPTED);  // still the user's choice
+            QCOMPARE(encrypted_dns::isCustomIncomplete(s.dnsPolicy(), s.customEncryptedDnsUrl(), s.customEncryptedDnsIp()), c.isIncomplete);
+            config.setDnsServersPolicy(s.dnsPolicy(), s.customEncryptedDnsUrl(), s.customEncryptedDnsIp());
+            config.applyTo(resolver);
+            // wsnet: an encrypted server without an address. Its lookups fail and nothing is sent (dns_tests).
+            QVERIFY2(!resolver.url.empty(), c.name);
+            QCOMPARE(resolver.ips.empty(), c.isIncomplete);
+            QCOMPARE(config.serverForProxiedLookups().url.isEmpty(), c.isIncomplete);
+        }
+    }
+    for (const DNS_POLICY_TYPE policy : {DNS_TYPE_OS_DEFAULT, DNS_TYPE_CLOUDFLARE, DNS_TYPE_CLOUDFLARE_ENCRYPTED}) {
+        QVERIFY(!encrypted_dns::isCustomIncomplete(policy, "", ""));
+    }
+}
+
 void TestSettingsValidation::testEncryptedDns_neverPlainInBetween()
 {
     // As wsnet's resolver: with a url every lookup goes there, else to the servers (none: the system's DNS).

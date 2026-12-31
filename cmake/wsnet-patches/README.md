@@ -253,6 +253,20 @@ Rules, each with a test in `tools/wsnet-serverapi-tests/encrypted_dns.test.cpp`:
 The answer parser (`dohmessage.h`) reads nothing outside the message, follows compression pointers only
 backwards, and takes addresses only from the name asked for or the names its CNAME records lead to.
 
+## 0005-encrypted-dns-failures-are-asynchronous.patch
+
+Review of build #43 (finding 1). A lookup over HTTPS that cannot be sent (a Custom server without an address, a name
+that is none) called its callback inside `lookup()`. `DnsCache::resolve()` holds its lock during that call and its
+callback takes it: the app ended with an uncaught lock error (0xC0000409) at its first request, and at every start.
+
+- The callback is never called from inside `lookup()` or `lookupThroughProxy()`: such a failure is posted to wsnet's
+  event loop, once, and `cancel()` stops it. This holds for every caller, so `DnsCache` needs no other lock (with a
+  recursive one the answer would come before the lookup is registered, and be lost).
+- `lookupBlocked()` returns such a failure at once: it is known without the event loop, which may be busy.
+- An encrypted server without an address counts as failing (`isEncryptedServerFailing()`), so the app can say so.
+- `WSNET_PATCH_TEST_HOOKS`: `setDnsServers` accepts `address:port`, for hosts where port 53 is not available
+  (`WSNET_TEST_DNS_PORT` of the tests). Not in the app.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
