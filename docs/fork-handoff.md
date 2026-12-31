@@ -3274,6 +3274,27 @@ has no call that ends an IPv6 connection. Closing a connection sends a packet wi
 firewall's and split tunneling's matter, as before. Local builds only: no CMake build, no installer, nothing live, no Linux or macOS.
 Local tests: `dns_tests` of wsnet needs `WSNET_TEST_DNS_PORT` where port 53 is taken; `startfilters` can take more than a minute.
 
+### 11.33 The review of 11.32: ctrld, waiting pings, proxy chains (2026-12-31)
+
+The reviewer approved the design of F5 and the corrections F1 to F3 and found three gaps. Two were reproduced with the reviewer's programs,
+the third in the source. One commit each, with its tests. Where 11.32 says otherwise, this section holds.
+
+- **ctrld (`58ef4085`).** In a proxied session it reaches this computer and the session's tunnel only: the adapter that the client names with the
+  connected state, and only while that is one of Windscribe's. The exception for a DNS server on the local network is gone (a private address
+  may just as well be behind the VPN, or on another adapter). ctrld is started only when the helper confirms the filter, ctrld's program and both
+  block rules in Windows (`confirmDnsProxyRestricted`, a new command at the end of the list); otherwise the connection fails with the DNS service
+  message. Asked again after a helper restart or loss of the rules: not confirmed means ctrld is stopped and the connection made again.
+- **Pings and packet size (`c9de9ca0`, wsnet patch 0010).** `session_traffic::applyDirectProbes` closes every direct probe before the requests get
+  the new proxy: wsnet's waiting ICMP pings are dropped, a packet size detection is ended (its lookup cancelled, `ping.exe` terminated), and
+  lookups of imported profiles' servers are cancelled. Late answers are not used; without a proxy new measurements start.
+- **Terminate Sockets (`24a91288`).** All local hops behind OpenVPN's proxy are followed. If more than one program could carry the VPN to the
+  outside, or a hop's owner is unknown, or a restarted helper no longer knows the session, nothing of other programs is ended and the user is told.
+
+**Limits.** A single proxy that also talks to another local program which itself has connections to the outside counts as ambiguous: the cleanup is
+skipped, with the message. At most ten pings, one packet each, may already have been sent when the proxy is set; their answers are not used. On
+macOS and Linux a running ping command (one packet) is waited for, not terminated. A single plain IPv4 custom DNS server is asked by Windows
+itself, not by ctrld, as before. Nothing live yet; `phantomwireguarddevices`, Linux and macOS not run.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -3290,7 +3311,11 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-31, F1 to F5 corrected, not built; supersedes the paragraphs below):** read section 11.32 as well. The commits after
+**Current (2026-12-31, after the review of F1 to F5; supersedes the paragraphs below):** read sections 11.32 and 11.33. The user asked for the
+installer build as soon as the three corrections of 11.33 were done; it is started from the commit of this note. Live tests stay paused until the
+user says so (plan version 6), both test machines and their evidence are kept, no merge, no PR, signing deferred, Linux suite before a merge.
+
+**Earlier (2026-12-31, F1 to F5 corrected, not built):** read section 11.32 as well. The commits after
 `622715db` on `build43/first-login-dns-updates` are local until the user says to push them. The reviewer sees the difference, the
 results and the test plan (version 5) before the next installer build. Live tests are paused; both test machines and their evidence are kept.
 
