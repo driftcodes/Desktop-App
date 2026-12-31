@@ -27,6 +27,7 @@
 #include "extraconfig_mock.h"
 #include "fakes.h"
 #include "types/enums.h"
+#include "utils/dns_utils/dnsserversconfiguration.h"
 #include "utils/log/logger.h"
 
 namespace {
@@ -3311,6 +3312,155 @@ void TestOpenVPNConnection::testSocksUdpReloadFailureEndsAttempt()
     QTest::qWait(20);
     QVERIFY(!rig.conn->killControllerTimer_.isActive());
     QCOMPARE(rig.openVpn.count(kRelease), 1);
+}
+
+void TestOpenVPNConnection::testRoutingNames()
+{
+    using customconfigs::routingNames;
+    using customconfigs::withRouteAddresses;
+    const QString config = "client\r\n"
+                           "route files.example.com 255.255.255.255\r\n"
+                           "  --route \"mail.example.com\" 255.255.255.255 vpn_gateway 5 # note\r\n"
+                           "route 10.1.0.0 255.255.0.0 gw.example.com 7\r\n"
+                           "route files.example.com 255.255.255.255 gw.example.com\r\n"
+                           "route 10.2.0.0 255.255.0.0\r\n"
+                           "route remote_host 255.255.255.255 net_gateway\r\n"
+                           "route 10.3.0.0 255.255.0.0 default 3\r\n"
+                           "# route comment.example.com\r\n"
+                           "local 192.168.1.5\r\n"
+                           "<ca>\r\nroute inline.example.com\r\n</ca>\r\n";
+    QCOMPARE(routingNames(config).routeNames, QStringList({"files.example.com", "mail.example.com", "gw.example.com"}));
+    QVERIFY(routingNames(config).unsupportedLine.isEmpty());
+
+    const QString replaced = withRouteAddresses(config, {{"files.example.com", {"5.6.7.8", "5.6.7.9"}}, {"mail.example.com", {"5.6.7.10"}},
+                                                         {"gw.example.com", {"192.168.1.7", "192.168.1.8"}}});
+    QCOMPARE(replaced, QString("client\r\n"
+                               "route 5.6.7.8 255.255.255.255\r\nroute 5.6.7.9 255.255.255.255\r\n"
+                               "--route 5.6.7.10 255.255.255.255 vpn_gateway 5\r\n"
+                               "route 10.1.0.0 255.255.0.0 192.168.1.7 7\r\n"
+                               "route 5.6.7.8 255.255.255.255 192.168.1.7\r\nroute 5.6.7.9 255.255.255.255 192.168.1.7\r\n"
+                               "route 10.2.0.0 255.255.0.0\r\n"
+                               "route remote_host 255.255.255.255 net_gateway\r\n"
+                               "route 10.3.0.0 255.255.0.0 default 3\r\n"
+                               "# route comment.example.com\r\n"
+                               "local 192.168.1.5\r\n"
+                               "<ca>\r\nroute inline.example.com\r\n</ca>\r\n"));
+    QVERIFY(routingNames(replaced).routeNames.isEmpty());
+    // Nothing to replace: not a byte changes.
+    QCOMPARE(withRouteAddresses(config, {}), config);
+    QCOMPARE(withRouteAddresses(config, {{"inline.example.com", {"5.6.7.8"}}, {"comment.example.com", {"5.6.7.8"}}}), config);
+
+    QCOMPARE(routingNames("local vpn.example.com\n").unsupportedLine, QString("local vpn.example.com"));
+    QCOMPARE(routingNames("route 10.0.0.0 mask.example.com\n").unsupportedLine, QString("route 10.0.0.0 mask.example.com"));
+    QVERIFY(routingNames("local *\nlocal\nroute 10.0.0.0\nroute\nlocal 2001:db8::1\n").unsupportedLine.isEmpty());
+    // The words of a route are only words there, in this spelling; a one-word name of the local network is a name.
+    QCOMPARE(routingNames("route nas\nroute VPN_GATEWAY\n").routeNames, QStringList({"nas", "VPN_GATEWAY"}));
+}
+
+void TestOpenVPNConnection::testPushedNames()
+{
+    using customconfigs::analyzeOvpnRouting;
+    using customconfigs::pushedOptionWithName;
+    using customconfigs::withoutPushedNames;
+    const QString config = "client\r\nallow-pull-fqdn\r\n--allow-pull-fqdn # note\r\nremote 5.6.7.8 443 tcp\r\n";
+    QCOMPARE(withoutPushedNames(config, false), QString("client\r\nremote 5.6.7.8 443 tcp\r\n"));
+
+    const customconfigs::OvpnRoutingPolicy plain = analyzeOvpnRouting(withoutPushedNames(config, false));
+    const customconfigs::OvpnRoutingPolicy filtered = analyzeOvpnRouting(withoutPushedNames(config, true));
+    // Addresses in use still come through, IPv6 ones too; OpenVPN decides by the same filters.
+    for (const char *option : {"route 10.1.0.0 255.255.0.0", "route 10.1.0.0 255.255.0.0 vpn_gateway 5", "route-gateway 10.8.0.1", "route-gateway dhcp",
+                               "ifconfig 10.8.0.2 255.255.255.0", "ifconfig-ipv6 2001:db8::2/64 2001:db8::1", "route-ipv6 2000::/3",
+                               "route-ipv6 fd00:1::/32", "route-ipv6 ::/0", "route-ipv6 FE80::/10", "redirect-gateway def1 ipv6",
+                               "dhcp-option DOMAIN corp.example.com", "topology subnet"}) {
+        QVERIFY2(filtered.isPushedOptionAccepted(option), option);
+        QVERIFY2(pushedOptionWithName(filtered, {option}).isEmpty(), option);
+        QVERIFY2(pushedOptionWithName(plain, {option}).isEmpty(), option);
+    }
+    for (const char *option : {"route files.example.com 255.255.255.255", "route 10.1.0.0 255.255.0.0 gw.example.com", "route-gateway gw.example.com",
+                               "ifconfig 10.8.0.2 peer.example.com", "route-ipv6 v6.example.com/64", "ifconfig-ipv6 v6.example.com/64 2001:db8::1",
+                               "ifconfig-ipv6 2001:db8::2/64 v6.example.com"}) {
+        QCOMPARE(pushedOptionWithName(filtered, {"ping 10", option, "ping-restart 60"}), QString(option));
+        QCOMPARE(pushedOptionWithName(plain, {option}), QString(option));
+    }
+    QVERIFY(!filtered.isPushedOptionAccepted("route-ipv6 v6.example.com/64"));
+    QVERIFY(!filtered.isPushedOptionAccepted("ifconfig-ipv6 v6.example.com/64 2001:db8::1"));
+    // What the profile itself ignores stays ignored: the session does not depend on it.
+    const auto ignoring = analyzeOvpnRouting(withoutPushedNames("pull-filter ignore \"route\"\r\npull-filter ignore \"ifconfig-ipv6\"\r\n", true));
+    QVERIFY(pushedOptionWithName(ignoring, {"route files.example.com", "route-ipv6 v6.example.com/64", "ifconfig-ipv6 v6.example.com/64"}).isEmpty());
+    QVERIFY(!ignoring.isPushedOptionAccepted("route-ipv6 2000::/3"));
+}
+
+void TestOpenVPNConnection::testPrepareRefusesNames_data()
+{
+    QTest::addColumn<QString>("line");
+    QTest::addColumn<bool>("isRefused");
+    QTest::newRow("route") << "route files.example.com 255.255.255.255" << true;
+    QTest::newRow("route's gateway") << "route 10.1.0.0 255.255.0.0 gw.example.com" << true;
+    QTest::newRow("local") << "local host.example.com" << true;
+    QTest::newRow("second remote") << "remote vpn.example.com 443 udp" << true;
+    QTest::newRow("numeric") << "route 10.1.0.0 255.255.0.0 net_gateway" << false;
+}
+
+void TestOpenVPNConnection::testPrepareRefusesNames()
+{
+    // The last gate before OpenVPN, for whatever the lookups did not replace.
+    QFETCH(QString, line);
+    QFETCH(bool, isRefused);
+    auto &dns = DnsServersConfiguration::instance();
+    CurrentConnectionDescr descr = makeUdpDescr();
+    descr.connectionNodeType = CONNECTION_NODE_CUSTOM_CONFIG;
+    descr.openVpn.customConfig = "client\r\nallow-pull-fqdn\r\nremote 5.6.7.8 443 udp\r\n" + line + "\r\n";
+    enum Session { kProxied, kEncryptedDns, kPlainDns, kEmergency };
+    for (const Session session : {kProxied, kEncryptedDns, kPlainDns, kEmergency}) {
+        ScriptedSocksServer proxy({3, 13}, {QByteArray::fromHex("0500"), QByteArray::fromHex("050000017f0000011f90")});
+        QVERIFY(proxy.listen());
+        dns.setDnsServersPolicy(session == kEncryptedDns || session == kEmergency ? DNS_TYPE_CLOUDFLARE_ENCRYPTED : DNS_TYPE_CLOUDFLARE);
+        OpenVpnSessionParams params = session == kProxied ? makeSocksSessionParams(proxy.port(), "", "") : makeSessionParams();
+        params.isSocksUdpEnabled = session == kProxied;
+        params.isEmergencyConnect = session == kEmergency;
+        OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, params);
+        QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+        QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
+        conn.prepare(descr, makeEnv());
+        QTRY_COMPARE(preparedSpy.count() + failedSpy.count(), 1);
+        const bool isProtected = session == kProxied || session == kEncryptedDns;
+        QCOMPARE(failedSpy.count(), isProtected && isRefused ? 1 : 0);
+        if (!failedSpy.isEmpty()) {
+            QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kHostnameNotAllowed);
+            QVERIFY(proxy.received().isEmpty());
+        }
+        QCOMPARE(conn.config_.contains("allow-pull-fqdn"), !isProtected);
+        QCOMPARE(conn.config_.contains("pull-filter reject \"route-ipv6 \""), isProtected);
+    }
+    dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
+}
+
+void TestOpenVPNConnection::testPushedNameEndsAttempt_data()
+{
+    QTest::addColumn<QByteArray>("options");
+    QTest::addColumn<bool>("isRefused");
+    QTest::newRow("route") << QByteArray("route files.example.com 255.255.255.255") << true;
+    QTest::newRow("IPv6 route") << QByteArray("route-ipv6 v6.example.com/64") << true;
+    QTest::newRow("numeric") << QByteArray("route 10.1.0.0 255.255.0.0,route-ipv6 2000::/3") << false;
+}
+
+void TestOpenVPNConnection::testPushedNameEndsAttempt()
+{
+    // Without the route OpenVPN would report a connection that looks complete.
+    QFETCH(QByteArray, options);
+    QFETCH(bool, isRefused);
+    RestartRig rig;
+    QSignalSpy errorSpy(rig.conn.get(), &IConnection::error);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    const QByteArray push = ">LOG:1798231476,,PUSH: Received control message: 'PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0," + options + "'";
+    rig.openVpn.say(push);
+    rig.openVpn.say(push);
+    QVERIFY(rig.openVpn.sync());
+    QTRY_COMPARE(errorSpy.count(), isRefused ? 1 : 0);
+    if (isRefused) {
+        QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kHostnameNotAllowed);
+    }
 }
 
 QTEST_MAIN(TestOpenVPNConnection)

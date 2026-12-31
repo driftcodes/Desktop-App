@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QMap>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -76,5 +77,27 @@ bool hasHostnameRemote(const QString &config);
 
 // The config without its "route" and "route-ipv6" lines to one of these hosts.
 QString removeRoutesTo(const QString &config, const QStringList &hosts);
+
+// The hostnames of the config's routing lines, which OpenVPN would look up by itself in plain DNS. Not for the
+// remotes (hasHostnameRemote).
+struct OvpnRoutingNames
+{
+    QStringList routeNames;   // of "route <network> [netmask] [gateway]", each once: withRouteAddresses() replaces them
+    QString unsupportedLine;  // the first line with a name that is not replaced ("local <name>"); empty: none
+};
+OvpnRoutingNames routingNames(const QString &config);
+
+// The config with every "route" line to or through one of these names written with its IPv4 addresses, one line
+// per address of the network, the first address of the gateway. Every other line stays as it is.
+QString withRouteAddresses(const QString &config, const QMap<QString, QStringList> &addresses);
+
+// The config with which OpenVPN looks no pushed name up. Without "allow-pull-fqdn" it accepts only addresses in
+// pushed IPv4 lines. It never checks "route-ipv6" and "ifconfig-ipv6" (measured, OpenVPN 2.7): with rejectIpv6Names
+// a pull-filter lets the ones through that start like an address in use, and ends the session for any other.
+QString withoutPushedNames(const QString &config, bool rejectIpv6Names);
+
+// The first pushed option with a hostname that this policy lets through; empty: none. OpenVPN leaves such an option
+// out, and the session would go on without that route.
+QString pushedOptionWithName(const OvpnRoutingPolicy &policy, const QStringList &pushedOptions);
 
 } // namespace customconfigs

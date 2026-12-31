@@ -206,6 +206,14 @@ void testUsesUdp()
     VERIFY(!hasHostnameRemote("remote 5.6.7.8 443\n# remote vpn.example.com\n<ca>\nremote vpn.example.com\n</ca>\n"));
     VERIFY(!hasHostnameRemote("client\n"));
 
+    using OvpnDirectiveWhitelist::hasNameToLookUp;
+    for (const char *line : {"remote vpn.example.com 443", "route files.example.com", "--route 10.0.0.0 255.0.0.0 gw.example.com 5", "route \"nas\"",
+                             "route 10.0.0.0 mask.example.com", "local host.example.com", "allow-pull-fqdn", "<connection>\nroute nas\n</connection>"}) {
+        VERIFY(hasNameToLookUp(std::string("client\nremote 5.6.7.8 443\n") + line + "\n"));
+    }
+    VERIFY(!hasNameToLookUp("client\nremote 5.6.7.8 443\nroute 10.0.0.0 255.0.0.0 vpn_gateway 5\nroute remote_host 255.255.255.255 net_gateway\n"
+                            "route 10.0.0.0 255.0.0.0 default\nlocal 192.168.1.5\nlocal *\n# route files.example.com\n<ca>\nroute nas\n</ca>\n"));
+
     using OvpnDirectiveWhitelist::usesUdp;
     // what the client writes for its own locations
     VERIFY(usesUdp("client\r\nremote 5.6.7.8\r\nport 443\r\nproto udp\r\n"));

@@ -945,10 +945,11 @@ void ConnectionManager::onHostnamesResolved()
 
     if (currentConnectionDescr_.connectionNodeType == CONNECTION_NODE_ERROR) {
         qCWarning(LOG_CONNECTION) << "No server to connect to, error" << static_cast<int>(currentConnectionDescr_.nodeError);
-        if (currentConnectionDescr_.nodeError == ConnectError::kProxiedLookupFailed) {
-            recordAttemptError(ConnectError::kProxiedLookupFailed);
+        if (currentConnectionDescr_.nodeError == ConnectError::kProxiedLookupFailed ||
+            currentConnectionDescr_.nodeError == ConnectError::kRouteLookupFailed) {
+            recordAttemptError(currentConnectionDescr_.nodeError);
             // The proxy may be starting, or have lost its own connection.
-            if (retryThroughProxy(ConnectError::kProxiedLookupFailed, proxy_retry::FailureKind::kTemporary)) {
+            if (retryThroughProxy(currentConnectionDescr_.nodeError, proxy_retry::FailureKind::kTemporary)) {
                 return;
             }
         }

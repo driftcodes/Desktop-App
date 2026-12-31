@@ -798,6 +798,32 @@ inline bool hasHostnameRemote(const std::string &config)
     return isFound;
 }
 
+// Whether OpenVPN would ask DNS for this address of a routing line: not its own words, nor anything made of digits
+// and dots only. The client's own check is customconfigs::routingNames.
+inline bool isHostname(const std::string &text)
+{
+    return !text.empty() && text != "default" && text != "vpn_gateway" && text != "net_gateway" && text != "remote_host" &&
+           !isValidatedIpLiteral(text) && text.find_first_not_of("0123456789.") != std::string::npos;
+}
+
+// Whether OpenVPN would look a name up by itself with this config: a remote, route or local line has one, or
+// "allow-pull-fqdn" lets the server send one.
+inline bool hasNameToLookUp(const std::string &config)
+{
+    bool isFound = hasHostnameRemote(config);
+    forEachDirective(config, [&](const std::vector<std::string> &words) {
+        const auto isNameAt = [&words](size_t i) { return words.size() > i && isHostname(words[i]); };
+        if (words[0] == "route") {
+            isFound = isFound || isNameAt(1) || isNameAt(2) || isNameAt(3);
+        } else if (words[0] == "local") {
+            isFound = isFound || (isNameAt(1) && words[1] != "*");
+        } else if (words[0] == "allow-pull-fqdn") {
+            isFound = true;
+        }
+    });
+    return isFound;
+}
+
 // Whether the config dials a local wrapper (stunnel/wstunnel): an actual "remote 127.0.0.1" directive,
 // not the text anywhere (a comment, inline data such as an <auth-user-pass> block, or
 // "remote 127.0.0.10"). <connection> blocks hold directives, so their remote lines count. Run on the

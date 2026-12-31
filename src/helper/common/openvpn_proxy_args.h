@@ -23,7 +23,7 @@ enum class Refusal {
     kDcoWithProxy,     // Windows: the DCO adapter was prepared, and DCO cannot carry a proxy
     kRestartGuardWithoutSocks,    // the UDP-over-SOCKS launch without a SOCKS proxy
     kSocksUdpWithoutRestartGuard, // a UDP config with a SOCKS proxy through the ordinary launch
-    kHostnameWithProxy,           // a config with a proxy whose server is a hostname
+    kHostnameWithProxy,           // a config with a proxy and a hostname (server, route or local address)
 };
 
 inline const char *toString(Refusal r)
@@ -38,7 +38,7 @@ inline const char *toString(Refusal r)
     case Refusal::kSocksUdpWithoutRestartGuard:
         return "OpenVPN UDP over SOCKS was requested without its restart protection (an app of another version?)";
     case Refusal::kHostnameWithProxy:
-        return "the VPN server is a hostname: OpenVPN would look it up outside the proxy, or leave the choice of the address to the proxy";
+        return "the config has a hostname, or lets the server send one: OpenVPN would look it up outside the proxy, or leave the choice of the address to the proxy";
     }
     return "unknown";
 }
@@ -85,7 +85,7 @@ Refusal checkRestartGuard(const Str &socksProxy, bool isRestartGuarded, bool isU
 }
 
 // With a proxy the client looks every name up itself, through the proxy, and sends addresses. hasHostname: the
-// filtered config still has one (OvpnDirectiveWhitelist::hasHostnameRemote). For UDP OpenVPN would ask the system's
+// filtered config still has one (OvpnDirectiveWhitelist::hasNameToLookUp). For UDP OpenVPN would ask the system's
 // DNS servers; for TCP it would give the name to the proxy, and the client could not refuse a reserved address.
 template <class Str>
 Refusal checkHostnames(const Str &httpProxy, const Str &socksProxy, bool hasHostname)

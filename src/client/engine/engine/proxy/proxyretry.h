@@ -50,6 +50,7 @@ inline FailureKind kindOf(ConnectError err, bool isReasonTemporary, Unanswered u
     case ConnectError::kProxyHandshakeFailed:
     case ConnectError::kSocksUdpUnavailable:
     case ConnectError::kProxiedLookupFailed:
+    case ConnectError::kRouteLookupFailed:
         return isReasonTemporary ? FailureKind::kTemporary : FailureKind::kPermanent;
     case ConnectError::kProxySettingsInvalid:
     case ConnectError::kProxyRequiresTcp:

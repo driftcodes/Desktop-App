@@ -210,6 +210,120 @@ QString removeRoutesTo(const QString &config, const QStringList &hosts)
     return lines.join('\n');
 }
 
+namespace {
+
+// Whether OpenVPN would ask DNS for this address of a routing line. Not its own words, nor anything made of digits
+// and dots only, which is no name. The helper has the same rule (OvpnDirectiveWhitelist::isHostname).
+bool isHostname(const QString &text)
+{
+    static const QStringList words = {"default", "vpn_gateway", "net_gateway", "remote_host"};
+    return !text.isEmpty() && !words.contains(text) && QHostAddress(text).isNull() &&
+           std::any_of(text.begin(), text.end(), [](QChar c) { return c != '.' && (c < '0' || c > '9'); });
+}
+
+} // namespace
+
+OvpnRoutingNames routingNames(const QString &config)
+{
+    OvpnRoutingNames names;
+    forEachDirective(config, true, [&names](const QStringList &tokens) {
+        const QString name = directiveName(tokens);
+        if (name == "route") {
+            for (const QString &address : {tokens.value(1), tokens.value(3)}) {
+                if (isHostname(address) && !names.routeNames.contains(address)) {
+                    names.routeNames << address;
+                }
+            }
+            if (isHostname(tokens.value(2)) && names.unsupportedLine.isEmpty()) {
+                names.unsupportedLine = tokens.join(' ');
+            }
+        } else if (name == "local" && isHostname(tokens.value(1)) && tokens.value(1) != "*" && names.unsupportedLine.isEmpty()) {
+            names.unsupportedLine = tokens.join(' ');
+        }
+    });
+    return names;
+}
+
+QString withRouteAddresses(const QString &config, const QMap<QString, QStringList> &addresses)
+{
+    QStringList out;
+    QString openTag;
+    const QStringList lines = config.split('\n');
+    for (const QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith("</")) {
+            openTag.clear();
+        } else if (trimmed.startsWith('<')) {
+            openTag = trimmed.contains("</") ? QString() : trimmed;
+        }
+        QStringList tokens = openTag.isEmpty() || openTag.startsWith("<connection", Qt::CaseInsensitive) ? tokenizeOvpnLine(trimmed) : QStringList();
+        if (directiveName(tokens) != "route" || (!addresses.contains(tokens.value(1)) && !addresses.contains(tokens.value(3)))) {
+            out << line;
+            continue;
+        }
+        if (addresses.contains(tokens.value(3))) {
+            tokens[3] = addresses[tokens[3]].value(0);
+        }
+        const QStringList networks = addresses.value(tokens[1], QStringList{tokens[1]});
+        for (const QString &network : networks) {
+            tokens[1] = network;
+            out << tokens.join(' ') + (line.endsWith('\r') ? "\r" : "");
+        }
+    }
+    return out.join('\n');
+}
+
+QString withoutPushedNames(const QString &config, bool rejectIpv6Names)
+{
+    QStringList lines = config.split('\n');
+    lines.erase(std::remove_if(lines.begin(), lines.end(), [](const QString &line) {
+        return directiveName(tokenizeOvpnLine(line)).compare("allow-pull-fqdn", Qt::CaseInsensitive) == 0;
+    }), lines.end());
+    QString out = lines.join('\n');
+    if (!rejectIpv6Names) {
+        return out;
+    }
+    // After the config's own filters: the first that fits decides, and what they ignore stays ignored. Accepted:
+    // ::, global (2000::/3), private (fc00::/7), link-local (fe80::/10), multicast (ff00::/8).
+    out += "\r\n";
+    for (const char *option : {"route-ipv6", "ifconfig-ipv6"}) {
+        for (const char *start : {"::", "2", "3", "fc", "fd", "fe8", "fe9", "fea", "feb", "ff", "FC", "FD", "FE8", "FE9", "FEA", "FEB", "FF"}) {
+            out += QString("pull-filter accept \"%1 %2\"\r\n").arg(option, start);
+        }
+        out += QString("pull-filter reject \"%1 \"\r\n").arg(option);
+    }
+    return out;
+}
+
+QString pushedOptionWithName(const OvpnRoutingPolicy &policy, const QStringList &pushedOptions)
+{
+    for (const QString &rawOption : pushedOptions) {
+        const QString option = rawOption.trimmed();
+        const QStringList tokens = tokenizeOvpnLine(option);
+        const QString name = directiveName(tokens);
+        QStringList addresses;
+        if (name == "route") {
+            addresses << tokens.value(1) << tokens.value(3);
+        } else if (name == "route-gateway" && tokens.value(1) != "dhcp") {
+            addresses << tokens.value(1);
+        } else if (name == "ifconfig" || name == "route-ipv6" || name == "ifconfig-ipv6") {
+            addresses << tokens.value(1).section('/', 0, 0) << tokens.value(2);
+        }
+        if (std::none_of(addresses.cbegin(), addresses.cend(), isHostname)) {
+            continue;
+        }
+        // withoutPushedNames()'s own filter rejects these: not a decision of the config, and not to be passed over.
+        const auto filter = std::find_if(policy.pullFilters.cbegin(), policy.pullFilters.cend(), [&option](const OvpnPullFilter &f) {
+            return option.startsWith(f.text, Qt::CaseSensitive);
+        });
+        const bool isRejected = filter != policy.pullFilters.cend() && filter->action == "reject";
+        if (isRejected || policy.isPushedOptionAccepted(option)) {
+            return option;
+        }
+    }
+    return QString();
+}
+
 bool OvpnRoutingPolicy::isPushedOptionAccepted(const QString &option) const
 {
     if (routeNopull && isRouteOption(directiveName(tokenizeOvpnLine(option)))) {

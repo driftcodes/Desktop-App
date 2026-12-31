@@ -32,11 +32,11 @@ bool writeOVPNFile(const std::string &dnsScript, const std::string &config, cons
     if (!OvpnDirectiveWhitelist::filterConfig(config, filtered)) {
         return false;
     }
-    // OpenVPN UDP over SOCKS only through its own command, with the restart protection; with a proxy only to an address.
+    // OpenVPN UDP over SOCKS only through its own command, with the restart protection; with a proxy no hostname is left.
     auto refusal = openvpn_proxy_args::checkRestartGuard(socksProxy, isRestartGuarded,
                                                          OvpnDirectiveWhitelist::usesUdp(filtered));
     if (refusal == openvpn_proxy_args::Refusal::kNone) {
-        refusal = openvpn_proxy_args::checkHostnames(httpProxy, socksProxy, OvpnDirectiveWhitelist::hasHostnameRemote(filtered));
+        refusal = openvpn_proxy_args::checkHostnames(httpProxy, socksProxy, OvpnDirectiveWhitelist::hasNameToLookUp(filtered));
     }
     if (refusal != openvpn_proxy_args::Refusal::kNone) {
         spdlog::error("writeOVPNFile: refusing to start OpenVPN: {}", openvpn_proxy_args::toString(refusal));

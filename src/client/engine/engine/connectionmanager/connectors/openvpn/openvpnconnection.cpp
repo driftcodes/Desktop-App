@@ -13,6 +13,7 @@
 #include "types/enums.h"
 #include "types/global_consts.h"
 #include "utils/crashhandler.h"
+#include "utils/dns_utils/dnsserversconfiguration.h"
 #include "utils/extraconfig.h"
 #include "utils/log/categories.h"
 #include "utils/networkingvalidation.h"
@@ -81,10 +82,16 @@ void OpenVPNConnection::prepareImpl()
         if (!env_.primaryDnsServer.isEmpty()) {
             MakeOVPNFile::appendDnsOverride(config_, env_.primaryDnsServer);
         }
+        if (areNamesProtected()) {
+            config_ = customconfigs::withoutPushedNames(config_, true);
+        }
         routingPolicy_ = customconfigs::analyzeOvpnRouting(config_);
         isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(QStringList());
         if (isProxyForwarded() && isLoopbackProxy()) {
             MakeOVPNFile::removeAutolocalForLoopbackProxy(config_);
+        }
+        if (refuseNamesInConfig()) {
+            return;
         }
         finishPrepare();
         return;
@@ -140,6 +147,12 @@ void OpenVPNConnection::prepareImpl()
         return;
     }
     config_ = makeOVPNFile.config();
+    if (areNamesProtected()) {
+        config_ = customconfigs::withoutPushedNames(config_, false);  // Windscribe's servers push addresses
+    }
+    if (refuseNamesInConfig()) {
+        return;
+    }
     routingPolicy_ = customconfigs::analyzeOvpnRouting(config_);
     isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(QStringList());
     if (isProxyForwarded() && isLoopbackProxy()) {
@@ -207,6 +220,28 @@ bool OpenVPNConnection::isSocksUdpForwarded() const
     return isProxyForwarded() && descr_.protocol == types::Protocol::OPENVPN_UDP;
 }
 
+bool OpenVPNConnection::areNamesProtected() const
+{
+    return !sessionParams_.isEmergencyConnect && (isProxyForwarded() || DnsServersConfiguration::instance().isEncryptedSelected());
+}
+
+// Only the advanced parameters can still bring one in (an imported profile's were looked up). OpenVPN would look it
+// up in plain DNS, outside the proxy; a TCP server's name the proxy would, and dial an address nobody checked.
+bool OpenVPNConnection::refuseNamesInConfig()
+{
+    if (!areNamesProtected()) {
+        return false;
+    }
+    const customconfigs::OvpnRoutingNames names = customconfigs::routingNames(config_);
+    if (!customconfigs::hasHostnameRemote(config_) && names.routeNames.isEmpty() && names.unsupportedLine.isEmpty()) {
+        return false;
+    }
+    qCWarning(LOG_CONNECTION) << "The OpenVPN configuration has a hostname in a remote, route or local line (advanced parameters?)."
+                                 " Refused with a proxy or an encrypted App Internal DNS; use an IP address";
+    emit prepareFailed(ConnectError::kHostnameNotAllowed);
+    return true;
+}
+
 bool OpenVPNConnection::isLoopbackProxy() const
 {
     return QHostAddress(sessionParams_.proxySettings.address()).isLoopback();
@@ -216,14 +251,6 @@ void OpenVPNConnection::finishPrepare()
 {
     if (!isProxyForwarded()) {
         emit prepared();
-        return;
-    }
-
-    // Only the advanced parameters can still bring one in here (an imported profile's was looked up). For UDP
-    // OpenVPN would look it up outside the proxy; for TCP the proxy would, and dial an address nobody checked.
-    if (customconfigs::hasHostnameRemote(config_)) {
-        qCWarning(LOG_CONNECTION) << "The remote in the advanced parameters is a hostname. Refused with a proxy; use an IP address";
-        emit prepareFailed(ConnectError::kHostnameNotAllowed);
         return;
     }
 
@@ -413,6 +440,7 @@ void OpenVPNConnection::startConnect()
     setCurrentState(STATUS_CONNECTING);
     // The connection state (config, credentials, proxy) was populated by prepare().
     pushedOptions_.clear();
+    isPushedNameReported_ = false;
     isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(QStringList());
     isDialed_ = true;
 
@@ -1366,6 +1394,14 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 // the config, which may filter or override what the server sends.
                 pushedOptions_ << customconfigs::pushReplyOptions(serverReply);
                 isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(pushedOptions_);
+
+                const QString withName = areNamesProtected() ? customconfigs::pushedOptionWithName(routingPolicy_, pushedOptions_) : QString();
+                if (!withName.isEmpty() && !isPushedNameReported_) {
+                    // OpenVPN looks nothing up (withoutPushedNames()) and would connect without that route.
+                    qCCritical(LOG_CONNECTION) << "The VPN server sent an option with a hostname, which is not looked up here:" << withName;
+                    isPushedNameReported_ = true;
+                    emit error(ConnectError::kHostnameNotAllowed);
+                }
             } else if (serverReply.contains("write UDP: Unknown error (code=10065)") || serverReply.contains("write UDP: Unknown error (code=10054)")) {
                 // These errors indicate socket was closed or otherwise unavailable for writing. The run ends here,
                 // so its process, which was not asked to stop, is ended too.

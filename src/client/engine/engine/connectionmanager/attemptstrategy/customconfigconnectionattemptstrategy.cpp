@@ -99,7 +99,11 @@ CurrentConnectionDescr CustomConfigConnectionAttemptStrategy::getCurrentConnecti
         return ccd;
     }
 
-    if (locationInfo_->isExistSelectedNode()) {
+    const ConnectError namesError = locationInfo_->routingNamesError();
+    if (namesError != ConnectError::kNoError) {
+        ccd.connectionNodeType = CONNECTION_NODE_ERROR;
+        ccd.nodeError = namesError;
+    } else if (locationInfo_->isExistSelectedNode()) {
         ccd.connectionNodeType = CONNECTION_NODE_CUSTOM_CONFIG;
         ccd.ip = locationInfo_->getSelectedIp();
         ccd.port = locationInfo_->getSelectedPort();

@@ -451,6 +451,8 @@ void testProxyRetryKinds()
         VERIFY(kindOf(ConnectError::kProxyHandshakeFailed, reason) == byReason);
         VERIFY(kindOf(ConnectError::kSocksUdpUnavailable, reason) == byReason);
         VERIFY(kindOf(ConnectError::kProxiedLookupFailed, reason) == byReason);
+        VERIFY(kindOf(ConnectError::kRouteLookupFailed, reason) == byReason);
+        VERIFY(kindOf(ConnectError::kHostnameNotAllowed, reason) == FailureKind::kNotProxy);
         VERIFY(kindOf(ConnectError::kProxySettingsInvalid, reason) == FailureKind::kPermanent);
         VERIFY(kindOf(ConnectError::kProxyRequiresTcp, reason) == FailureKind::kPermanent);
         VERIFY(kindOf(ConnectError::kProxyRequiresOpenVpn, reason) == FailureKind::kPermanent);

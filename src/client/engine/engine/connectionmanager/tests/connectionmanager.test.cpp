@@ -523,6 +523,11 @@ void TestConnectionManager::testClassifyConnectErrorMatrix()
 
     QCOMPARE(classifyConnectError(ConnectError::kTransientTunnelFailure, false, false, false), C::Retry);
 
+    // A pushed route with a hostname: the server would send it again, also after a failover.
+    for (const bool isAutomatic : {false, true}) {
+        QCOMPARE(classifyConnectError(ConnectError::kHostnameNotAllowed, isAutomatic, false, true), C::ErrorAfterDisconnect);
+    }
+
     // Prepare-phase errors are routed by the prepareFailed table, never by the dial-phase classifier.
     QCOMPARE(classifyConnectError(ConnectError::kConfigFetchFailure, true, false, false), C::Unknown);
     QCOMPARE(classifyConnectError(ConnectError::kNoError, true, false, false), C::Unknown);
@@ -5030,13 +5035,21 @@ void TestConnectionManager::testProxyRetryStopsOnUnknownReason()
     QCOMPARE(cm_->state_, ConnectionManager::State::kDisconnected);
 }
 
+void TestConnectionManager::testProxiedLookupFailure_data()
+{
+    QTest::addColumn<int>("error");
+    QTest::newRow("the server's name") << int(ConnectError::kProxiedLookupFailed);
+    QTest::newRow("a route's name") << int(ConnectError::kRouteLookupFailed);
+}
+
 void TestConnectionManager::testProxiedLookupFailure()
 {
     // No remote's name could be looked up through the proxy: a connected session tries again through the same
-    // proxy; the first connection ends with that error, and nothing is dialed.
+    // proxy; the first connection ends with that error, and nothing is dialed. The same for a route's name.
+    QFETCH(int, error);
     CONNECT_THROUGH_PROXY(makeOpenVpnUdpDescr());
     CurrentConnectionDescr none;
-    none.nodeError = ConnectError::kProxiedLookupFailed;
+    none.nodeError = ConnectError(error);
     none.protocol = types::Protocol::OPENVPN_UDP;  // known before the lookup, as with the real strategy
     attemptStrategyFactory_->lastCreated()->setCurrentConnectionSettings(none);
     conn->driveDisconnected();

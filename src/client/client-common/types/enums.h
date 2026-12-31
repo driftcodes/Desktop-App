@@ -94,7 +94,9 @@ enum class ConnectError {
     kEncryptedDnsFailed = 32,           // no proxy, encrypted App Internal DNS: its server did not answer, so the VPN
                                         // server's hostname is not known; not looked up in plain text; terminal
     kHostnameNotAllowed = 33,           // the OpenVPN configuration names a host where OpenVPN would look it up by
-                                        // itself, unprotected; terminal
+                                        // itself, unprotected, or the VPN server sent a route with one; terminal
+    kRouteLookupFailed = 34,            // a proxy or an encrypted App Internal DNS: a hostname in a route of the custom
+                                        // config could not be looked up; terminal
 };
 
 enum PROXY_SHARING_TYPE {

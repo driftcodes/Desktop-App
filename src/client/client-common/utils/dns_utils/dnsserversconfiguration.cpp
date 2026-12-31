@@ -74,6 +74,12 @@ QString DnsServersConfiguration::settingId() const
     return QString::number(policy_) + ' ' + customEncryptedUrl_ + ' ' + customEncryptedIp_;
 }
 
+bool DnsServersConfiguration::isEncryptedSelected() const
+{
+    QMutexLocker locker(&mutex_);
+    return encrypted_dns::isEncrypted(policy_);
+}
+
 void DnsServersConfiguration::setConnectedState(const QStringList &vpnDnsServers)
 {
     QMutexLocker locker(&mutex_);

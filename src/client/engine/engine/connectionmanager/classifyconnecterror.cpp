@@ -32,6 +32,8 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
         // The tunnel came up without its routes. Another attempt would fail the same way, and failing
         // over could pick a protocol that bypasses the configured proxy.
         case ConnectError::kRouteSetupFailure:
+        // The server sent a route with a hostname; it would do so again.
+        case ConnectError::kHostnameNotAllowed:
             return ConnectErrorClassification::ErrorAfterDisconnect;
         // The connector's DNS leak filter could not be installed; another attempt or protocol would
         // run without it as well.
@@ -65,7 +67,7 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
         case ConnectError::kSocksUdpNoResponse:
         case ConnectError::kProxiedLookupFailed:
         case ConnectError::kEncryptedDnsFailed:
-        case ConnectError::kHostnameNotAllowed:
+        case ConnectError::kRouteLookupFailed:
             return ConnectErrorClassification::Unknown;
     }
     return ConnectErrorClassification::Unknown;

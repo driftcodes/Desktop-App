@@ -138,6 +138,12 @@ private slots:
     void testGenuineEndsAreUnchanged();
     void testAuthFailureIsUnchanged();
     void testSocksUdpReloadFailureEndsAttempt();
+    void testRoutingNames();
+    void testPushedNames();
+    void testPrepareRefusesNames_data();
+    void testPrepareRefusesNames();
+    void testPushedNameEndsAttempt_data();
+    void testPushedNameEndsAttempt();
 public:
 #ifndef Q_OS_WIN
     static void useManagementSocket(OpenVPNConnection &conn, const QString &path);

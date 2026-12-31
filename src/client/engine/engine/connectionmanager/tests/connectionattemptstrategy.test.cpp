@@ -873,6 +873,40 @@ void TestConnectionAttemptStrategy::testCustomConfigHostnamesUnderProxy()
     QCOMPARE(tcp->directLookups() + both->directLookups() + udp->directLookups(), 0);
 }
 
+void TestConnectionAttemptStrategy::testCustomConfigRouteNames()
+{
+    // A config that needs a name nobody could look up is not dialed, whichever proxy and protocol.
+    const QString head = "dev tun\nauth-user-pass\nroute files.example.com 255.255.255.255\n";
+    for (const bool carriesUdp : {false, true}) {
+        const QString remote = QString("remote 5.6.7.8 443 %1\n").arg(carriesUdp ? "udp" : "tcp");
+        auto info = customconfig_fixtures::makeRecordedLookupsLocationInfo(head + remote);
+        CustomConfigConnectionAttemptStrategy strategy(info, true, carriesUdp);
+        QSignalSpy resolvedSpy(&strategy, &IConnectionAttemptStrategy::hostnamesResolved);
+        strategy.resolveHostnames();
+        QCOMPARE(resolvedSpy.count(), 0);
+        QCOMPARE(info->directLookups(), 0);
+        QCOMPARE(info->lookups.count(), 1);
+        info->lookups[0]->answer({});
+        QTRY_COMPARE(resolvedSpy.count(), 1);
+        CurrentConnectionDescr descr = strategy.getCurrentConnectionSettings();
+        QCOMPARE(descr.connectionNodeType, CONNECTION_NODE_ERROR);
+        QCOMPARE(descr.nodeError, ConnectError::kRouteLookupFailed);
+        strategy.resolveHostnames();
+        QCOMPARE(info->lookups.count(), 2);
+        info->lookups[1]->answer({"192.168.1.9"});
+        QTRY_COMPARE(resolvedSpy.count(), 2);
+        descr = strategy.getCurrentConnectionSettings();
+        QCOMPARE(descr.connectionNodeType, CONNECTION_NODE_CUSTOM_CONFIG);
+        QCOMPARE(descr.ip, QString("5.6.7.8"));
+        QVERIFY(descr.openVpn.customConfig.contains("route 192.168.1.9 255.255.255.255\n"));
+
+        CustomConfigConnectionAttemptStrategy refused(customconfig_fixtures::makeRecordedLookupsLocationInfo(head + "local host.example.com\n" + remote), true, carriesUdp);
+        refused.resolveHostnames();
+        QCOMPARE(refused.getCurrentConnectionSettings().connectionNodeType, CONNECTION_NODE_ERROR);
+        QCOMPARE(refused.getCurrentConnectionSettings().nodeError, ConnectError::kHostnameNotAllowed);
+    }
+}
+
 void TestConnectionAttemptStrategy::testCustomConfigUnderSocksUdpDropsToTcpRemotes()
 {
     auto li = makeOvpnCustomConfigLocationInfo(

@@ -31,4 +31,8 @@ private slots:
     void testAnswersOfAnotherDnsSettingAreNotUsed_data();
     void testAnswersOfAnotherDnsSettingAreNotUsed();
     void testProxiedConfigHasNoRouteToTheServersName();
+    void testRouteNamesAreLookedUpProtected_data();
+    void testRouteNamesAreLookedUpProtected();
+    void testRouteNameWithoutAddress();
+    void testRouteNamesOfAnotherDnsSetting();
 };

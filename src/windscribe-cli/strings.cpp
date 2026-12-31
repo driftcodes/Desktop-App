@@ -163,7 +163,9 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
         case ConnectError::kProxiedLookupFailed:
             return QString("Error: The VPN server's name could not be looked up through the proxy, and Windscribe never looks it up outside the proxy. Check that the proxy is running and that App Internal DNS, if Custom, has both a URL and an IP address, or use a server given by its IP address");
         case ConnectError::kHostnameNotAllowed:
-            return QString("Error: The OpenVPN configuration uses a hostname in a place where OpenVPN would look it up by itself, without the proxy or the encrypted DNS you chose. Use an IP address there (advanced parameters or custom config)");
+            return QString("Error: The OpenVPN configuration uses a hostname in a place where OpenVPN would look it up by itself, without the proxy or the encrypted DNS you chose. Use an IP address there (advanced parameters or custom config); if the VPN server sends such a route, only its operator can change that");
+        case ConnectError::kRouteLookupFailed:
+            return QString("Error: The custom config has a route to a hostname, and no IPv4 address was found for that name; it is never looked up without the proxy or the encrypted DNS you chose. Use an IP address in the route, check that the proxy is running, or choose another provider in App Internal DNS");
         default:
             if (!state.connectErrorDetail.isEmpty()) {
                 return QString("Error: %1").arg(static_cast<int>(state.connectError)) + QString(". ") + state.connectErrorDetail;

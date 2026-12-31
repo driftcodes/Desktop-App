@@ -3758,10 +3758,11 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
     } else if (connectState.connectError == ConnectError::kSocksUdpNoResponse) {
         msg = tr("The VPN server did not answer through the SOCKS5 proxy over UDP (the proxy, or the server it forwards to, may not carry UDP),"
                  " so Windscribe did not connect. Choose OpenVPN TCP (for a custom config, one with a TCP remote).");
-    } else if ((connectState.connectError == ConnectError::kEncryptedDnsFailed || connectState.connectError == ConnectError::kProxiedLookupFailed) &&
+    } else if ((connectState.connectError == ConnectError::kEncryptedDnsFailed || connectState.connectError == ConnectError::kProxiedLookupFailed ||
+                connectState.connectError == ConnectError::kRouteLookupFailed) &&
                encrypted_dns::isCustomIncomplete(backend_->getPreferences()->dnsPolicy(), backend_->getPreferences()->customEncryptedDnsUrl(),
                                                  backend_->getPreferences()->customEncryptedDnsIp())) {
-        msg = tr("The Custom DNS server in Preferences > Advanced > App Internal DNS is not complete, so the VPN server's name could not be"
+        msg = tr("The Custom DNS server in Preferences > Advanced > App Internal DNS is not complete, so a hostname could not be"
                  " looked up and Windscribe did not connect. Nothing was asked elsewhere instead. Enter both its address (URL) and its IP address,"
                  " or choose another option there.");
     } else if (connectState.connectError == ConnectError::kEncryptedDnsFailed) {
@@ -3773,7 +3774,12 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
                  " (a name that only your own network knows needs a Custom one there), or use a server given by its IP address.");
     } else if (connectState.connectError == ConnectError::kHostnameNotAllowed) {
         msg = tr("The OpenVPN configuration uses a hostname in a place where OpenVPN would look it up by itself, without the proxy"
-                 " or the encrypted DNS you chose, so Windscribe did not connect. Use an IP address there: in the Advanced Parameters, or in the custom config.");
+                 " or the encrypted DNS you chose, so Windscribe did not connect. Use an IP address there: in the Advanced Parameters, or in the custom config."
+                 " If the VPN server sends such a route, only its operator can change that.");
+    } else if (connectState.connectError == ConnectError::kRouteLookupFailed) {
+        msg = tr("The custom config has a route to a hostname, and no IPv4 address was found for that name, so Windscribe did not connect: it never looks it up"
+                 " without the proxy or the encrypted DNS you chose. Use an IP address in the route, check that the proxy is running, or choose another provider"
+                 " in Preferences > Advanced > App Internal DNS (a name that only your own network knows needs a Custom one there).");
     } else if (connectState.connectError == ConnectError::kSplitTunnelingFailed) {
         msg = tr("Split tunneling could not be started, so Windscribe disconnected: your proxy app (such as Throne) relies on its"
                  " exclusion to reach its server. Your split tunneling settings are kept; try connecting again.");

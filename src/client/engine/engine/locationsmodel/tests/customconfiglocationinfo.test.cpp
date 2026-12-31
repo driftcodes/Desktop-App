@@ -514,16 +514,170 @@ void TestCustomConfigLocationInfo::testProxiedConfigHasNoRouteToTheServersName()
     auto info = makeRecordedLookupsLocationInfo(body);
     info->resolveHostnamesThroughProxy("tcp");
     info->lookups[0]->answer({"5.6.7.8"});
-    QTRY_VERIFY(info->isExistSelectedNode());
+    QTRY_COMPARE(info->lookups.count(), 2);
+    QCOMPARE(info->lookups[1]->hostname, QString("other.example.com"));  // not the server's own
+    info->lookups[1]->answer({"5.6.7.20"});
+    QTRY_VERIFY(info->pendingRouteNames_.isEmpty());
     const QString config = info->getOvpnConfigForSelectedEndpoint();
     QCOMPARE(config.count("vpn.example.com", Qt::CaseInsensitive), 0);
-    QVERIFY(config.contains("route 10.0.0.0 255.0.0.0\n") && config.contains("route other.example.com\n"));
+    QVERIFY(config.contains("route 10.0.0.0 255.0.0.0\n") && config.contains("route 5.6.7.20\n"));
     // Unchanged without a proxy.
     auto direct = makeRecordedLookupsLocationInfo(body);
     direct->resolveHostnames();
     direct->lookups[0]->answer({"5.6.7.8"});
     QTRY_VERIFY(direct->bAllResolved_);
     QCOMPARE(direct->getOvpnConfigForSelectedEndpoint().count("vpn.example.com", Qt::CaseInsensitive), 2);
+}
+
+namespace {
+const QString kRoutes = "dev tun\nauth-user-pass\nroute files.example.com 255.255.255.255\nroute 10.1.0.0 255.255.0.0 gw.example.com\n"
+                        "route 10.2.0.0 255.255.0.0 vpn_gateway\n";
+}
+
+void TestCustomConfigLocationInfo::testRouteNamesAreLookedUpProtected_data()
+{
+    QTest::addColumn<bool>("isProxied");
+    QTest::addColumn<bool>("isEncrypted");
+    QTest::addColumn<QString>("remote");
+    for (const QString &remote : {QString("5.6.7.1"), QString("vpn.example.com")}) {
+        QTest::addRow("proxy, %s", qPrintable(remote)) << true << false << remote;
+        QTest::addRow("encrypted DNS, %s", qPrintable(remote)) << false << true << remote;
+        QTest::addRow("plain DNS, %s", qPrintable(remote)) << false << false << remote;
+    }
+}
+
+void TestCustomConfigLocationInfo::testRouteNamesAreLookedUpProtected()
+{
+    QFETCH(bool, isProxied);
+    QFETCH(bool, isEncrypted);
+    QFETCH(QString, remote);
+    auto &dns = DnsServersConfiguration::instance();
+    dns.setDnsServersPolicy(isEncrypted ? DNS_TYPE_CLOUDFLARE_ENCRYPTED : DNS_TYPE_CLOUDFLARE);
+    auto info = makeRecordedLookupsLocationInfo(kRoutes + "remote " + remote + " 443 tcp\n");
+    QSignalSpy resolvedSpy(info.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+    const auto resolve = [&]() { isProxied ? info->resolveHostnamesThroughProxy("tcp") : info->resolveHostnames(); };
+    const bool isName = remote == "vpn.example.com";
+    // The firewall opens the way for a direct lookup by this.
+    QCOMPARE(info->needsHostnameLookup(), isEncrypted || isName);
+    resolve();
+    if (isName) {
+        QCOMPARE(info->lookups.count(), 1);
+        info->lookups[0]->answer({"5.6.7.1"});
+    }
+    const int first = isName ? 1 : 0;
+    if (!isProxied && !isEncrypted) {
+        // As before: OpenVPN asks the servers Windows has.
+        QTRY_COMPARE(resolvedSpy.count(), 1);
+        QCOMPARE(info->lookups.count(), first);
+        QCOMPARE(info->routingNamesError(), ConnectError::kNoError);
+        QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains("route files.example.com 255.255.255.255\n"));
+        return;
+    }
+    QTRY_COMPARE(info->lookups.count(), first + 2);
+    for (int i = first; i < first + 2; ++i) {
+        // Through the proxy the encrypted server is named; without one wsnet uses the encrypted setting.
+        QCOMPARE(info->lookups[i]->encryptedServerUrl.isEmpty(), !isProxied);
+    }
+    QCOMPARE(info->lookups[first]->hostname, QString("files.example.com"));
+    QCOMPARE(info->lookups[first + 1]->hostname, QString("gw.example.com"));
+    // Another attempt while they run: neither asked twice, nor done early.
+    resolve();
+    info->lookups[first]->answer({"5.6.7.8", "2001:db8::8", "5.6.7.9"});
+    QCoreApplication::processEvents();
+    QCOMPARE(resolvedSpy.count(), 0);
+    info->lookups[first + 1]->answer({"192.168.1.7", "192.168.1.8"});
+    QTRY_COMPARE(resolvedSpy.count(), 1);
+    QCOMPARE(info->lookups.count(), first + 2);
+    QCOMPARE(info->routingNamesError(), ConnectError::kNoError);
+    const QString config = info->getOvpnConfigForSelectedEndpoint();
+    QVERIFY(!config.contains("example.com"));
+    QVERIFY(config.contains("route 5.6.7.8 255.255.255.255\nroute 5.6.7.9 255.255.255.255\nroute 10.1.0.0 255.255.0.0 192.168.1.7\n"
+                            "route 10.2.0.0 255.255.0.0 vpn_gateway\n"));
+    // A reconnect has the answers.
+    QVERIFY(!info->needsHostnameLookup());
+    resolve();
+    QCOMPARE(resolvedSpy.count(), 2);
+    QCOMPARE(info->lookups.count(), first + 2);
+    dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
+}
+
+void TestCustomConfigLocationInfo::testRouteNameWithoutAddress()
+{
+    auto &dns = DnsServersConfiguration::instance();
+    for (const bool isProxied : {true, false}) {
+        dns.setDnsServersPolicy(isProxied ? DNS_TYPE_CLOUDFLARE : DNS_TYPE_CLOUDFLARE_ENCRYPTED);
+        auto info = makeRecordedLookupsLocationInfo(kRoutes + "remote 5.6.7.1 443 tcp\n");
+        QSignalSpy resolvedSpy(info.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+        const auto resolve = [&]() { isProxied ? info->resolveHostnamesThroughProxy("tcp") : info->resolveHostnames(); };
+        resolve();
+        QCOMPARE(info->lookups.count(), 2);
+        info->lookups[0]->answer({"5.6.7.8"});
+        info->lookups[1]->answer({"2001:db8::8"});  // of no use to an IPv4 route
+        QTRY_COMPARE(resolvedSpy.count(), 1);
+        QCOMPARE(info->routingNamesError(), ConnectError::kRouteLookupFailed);
+        info->isEncryptedDnsFailingNow = true;
+        QCOMPARE(info->routingNamesError(), isProxied ? ConnectError::kRouteLookupFailed : ConnectError::kEncryptedDnsFailed);
+        // The next attempt asks again, only for that one; canceled, for both again.
+        resolve();
+        QCOMPARE(info->lookups.count(), 3);
+        QCOMPARE(info->lookups[2]->hostname, QString("gw.example.com"));
+        info->cancelLookups();
+        QVERIFY(info->lookups[2]->isCanceled);
+        info->lookups[2]->answer({"192.168.1.7"});
+        QCoreApplication::processEvents();
+        QCOMPARE(resolvedSpy.count(), 1);
+        resolve();
+        QCOMPARE(info->lookups.count(), 4);
+        info->lookups[3]->answer({"192.168.1.7"});
+        QTRY_COMPARE(resolvedSpy.count(), 2);
+        QCOMPARE(info->routingNamesError(), ConnectError::kNoError);
+
+        // Nothing here can look this one up in OpenVPN's place: refused before any lookup.
+        auto local = makeRecordedLookupsLocationInfo(kRoutes + "local host.example.com\nremote 5.6.7.1 443 tcp\n");
+        QSignalSpy localSpy(local.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+        isProxied ? local->resolveHostnamesThroughProxy("tcp") : local->resolveHostnames();
+        QCOMPARE(localSpy.count(), 1);
+        QVERIFY(local->lookups.isEmpty());
+        QCOMPARE(local->routingNamesError(), ConnectError::kHostnameNotAllowed);
+    }
+    // An incomplete Custom server: the error, no lookup.
+    dns.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, "https://a.example.com/dns-query", "");
+    auto info = makeRecordedLookupsLocationInfo(kRoutes + "remote 5.6.7.1 443 tcp\n");
+    QSignalSpy resolvedSpy(info.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+    info->resolveHostnamesThroughProxy("tcp");
+    QCOMPARE(resolvedSpy.count(), 1);
+    QVERIFY(info->lookups.isEmpty());
+    QCOMPARE(info->routingNamesError(), ConnectError::kRouteLookupFailed);
+    dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
+}
+
+void TestCustomConfigLocationInfo::testRouteNamesOfAnotherDnsSetting()
+{
+    auto &dns = DnsServersConfiguration::instance();
+    for (const bool isProxied : {true, false}) {
+        dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE_ENCRYPTED);
+        auto info = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nroute files.example.com\nremote 5.6.7.1 443 tcp\n");
+        QSignalSpy resolvedSpy(info.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+        const auto resolve = [&]() { isProxied ? info->resolveHostnamesThroughProxy("tcp") : info->resolveHostnames(); };
+        resolve();
+        QCOMPARE(info->lookups.count(), 1);
+        info->lookups[0]->answer({"5.6.7.8"});
+        QTRY_COMPARE(resolvedSpy.count(), 1);
+        dns.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, "https://a.example.com/dns-query", "192.168.1.53");
+        QVERIFY(info->needsHostnameLookup());
+        resolve();
+        QCOMPARE(resolvedSpy.count(), 1);
+        QCOMPARE(info->lookups.count(), 2);
+        // Changed during the lookup: the late answer is the previous server's.
+        dns.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, "https://b.example.com/dns-query", "192.168.1.53");
+        info->lookups[1]->answer({"5.6.7.9"});
+        QTRY_COMPARE(info->lookups.count(), 3);
+        QCOMPARE(resolvedSpy.count(), 1);
+        info->lookups[2]->answer({"5.6.7.10"});
+        QTRY_COMPARE(resolvedSpy.count(), 2);
+        QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains("route 5.6.7.10\n"));
+    }
+    dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }
 
 QTEST_MAIN(TestCustomConfigLocationInfo)

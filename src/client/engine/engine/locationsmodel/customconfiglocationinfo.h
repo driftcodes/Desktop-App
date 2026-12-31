@@ -7,6 +7,7 @@
 #include <wsnet/WSNet.h>
 #include "baselocationinfo.h"
 #include "engine/customconfigs/icustomconfig.h"
+#include "engine/customconfigs/ovpnroutingpolicy.h"
 #include "engine/wireguardconfig/wireguardconfig.h"
 
 #ifdef WINDSCRIBE_BUILD_TESTS
@@ -38,6 +39,9 @@ public:
     // A remote whose lookup fails is skipped, and looked up again the next time its turn comes; with none left,
     // no node is selected (isExistSelectedNode).
     void resolveHostnamesThroughProxy(const QString &onlyProtocol);
+    // Both, for an OpenVPN config with a proxy or an encrypted App Internal DNS: the hostnames in its route lines are
+    // looked up in the same way before hostnamesResolved(), and OpenVPN gets their addresses. It would ask the
+    // system's DNS servers, in plain text. See routingNamesError().
     // Both: what was looked up with another App Internal DNS setting is not used, also when the setting is changed
     // while the lookup runs; it is looked up again.
     // Ends the lookups under way: no hostnamesResolved() comes from them, and nothing more is sent.
@@ -48,6 +52,9 @@ public:
     // Whether App Internal DNS is an encrypted one whose server did not answer the last time (or is not set
     // completely). Not about lookups through the proxy.
     virtual bool isEncryptedDnsFailing() const;
+    // Why the config cannot be used although a node is selected: kNoError; kHostnameNotAllowed (a name where only
+    // OpenVPN itself could look it up); kRouteLookupFailed or kEncryptedDnsFailed (a route's name was not found).
+    ConnectError routingNamesError() const;
     // Whether the OpenVPN config has a remote using this protocol (always false for WireGuard).
     bool hasRemoteWithProtocol(const QString &protocol) const;
 
@@ -102,7 +109,13 @@ private:
 
     void resolveHostnamesForWireGuardConfig();
     void resolveHostnamesForOVPNConfig(const QString &onlyProtocol);
-    void lookUp(const QString &hostname, const QString &encryptedServerUrl);
+    enum class LookupFor { kRemote, kRoute };
+    void lookUp(const QString &hostname, const QString &encryptedServerUrl, LookupFor lookupFor = LookupFor::kRemote);
+    // The remotes are done: the routes' names, then hostnamesResolved().
+    void finishResolving();
+    void onRouteLookupFinished(const QString &hostname, std::shared_ptr<wsnet::WSNetDnsRequestResult> result);
+    bool areNamesProtected() const;
+    customconfigs::OvpnRoutingNames routingNames() const;
     void onDnsRequestFinished(const QString &hostname, std::shared_ptr<wsnet::WSNetDnsRequestResult> result);
     void resolveSelectedNodeThroughProxy();
     void dropAnswersOfAnotherSetting();
@@ -130,6 +143,9 @@ private:
     bool isThroughProxy_ = false;
     QStringList failedProxiedLookups_;  // of this attempt
     bool isProxiedLookupActive_ = false;
+    QMap<QString, QStringList> routeAddresses_;  // the names of the route lines
+    QStringList pendingRouteNames_;
+    QStringList failedRouteNames_;               // of this attempt
 };
 
 } //namespace locationsmodel

@@ -60,7 +60,12 @@ bool CustomConfigLocationInfo::hasRemoteWithProtocol(const QString &protocol) co
 
 bool CustomConfigLocationInfo::needsHostnameLookup(const QString &onlyProtocol) const
 {
-    if (bAllResolved_) {
+    const QStringList routeNames = routingNames().routeNames;
+    const bool isSameSetting = dnsSetting_ == DnsServersConfiguration::instance().settingId();
+    if (std::any_of(routeNames.cbegin(), routeNames.cend(), [&](const QString &name) { return !isSameSetting || !routeAddresses_.contains(name); })) {
+        return true;
+    }
+    if (bAllResolved_ && isSameSetting) {
         return false;
     }
     if (auto *config = dynamic_cast<customconfigs::OvpnCustomConfig const *>(config_.data())) {
@@ -87,10 +92,11 @@ void CustomConfigLocationInfo::dropAnswersOfAnotherSetting()
         return;
     }
     dnsSetting_ = setting;
+    cancelLookups();
+    routeAddresses_.clear();
     if (std::none_of(remotes_.cbegin(), remotes_.cend(), [](const RemoteDescr &rd) { return rd.isHostname; })) {
         return;
     }
-    cancelLookups();
     if (isThroughProxy_) {
         for (RemoteDescr &rd : remotes_) {
             rd.ipsForHostname_.clear();
@@ -108,9 +114,12 @@ void CustomConfigLocationInfo::resolveHostnames(const QString &onlyProtocol)
 {
     dropAnswersOfAnotherSetting();
     onlyProtocol_ = onlyProtocol;
+    if (!pendingRouteNames_.isEmpty()) {
+        return;  // their answers are for this attempt too
+    }
     if (bAllResolved_)
     {
-        emit hostnamesResolved();
+        finishResolving();
         return;
     }
 
@@ -145,6 +154,7 @@ void CustomConfigLocationInfo::cancelLookups()
         }
     }
     isProxiedLookupActive_ = false;
+    pendingRouteNames_.clear();
     if (!bAllResolved_) {
         remotes_.clear();  // the next resolveHostnames() starts from the beginning
     }
@@ -169,14 +179,14 @@ std::uint64_t CustomConfigLocationInfo::dnsConfigurationNumber() const
     return WSNet::instance()->dnsResolver()->configurationNumber();
 }
 
-void CustomConfigLocationInfo::lookUp(const QString &hostname, const QString &encryptedServerUrl)
+void CustomConfigLocationInfo::lookUp(const QString &hostname, const QString &encryptedServerUrl, LookupFor lookupFor)
 {
     const int generation = lookupGeneration_;
     const std::uint64_t configurationNumber = dnsConfigurationNumber();
     // The callback runs on wsnet's thread. `this` is valid there: the destructor cancels it first.
     lookups_.push_back(startLookup(hostname, encryptedServerUrl,
-        [this, hostname, encryptedServerUrl, generation, configurationNumber](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> result) {
-            QMetaObject::invokeMethod(this, [this, hostname, encryptedServerUrl, generation, configurationNumber, result] { // NOLINT: false positive for memory leak
+        [this, hostname, encryptedServerUrl, lookupFor, generation, configurationNumber](std::uint64_t, const std::string &, std::shared_ptr<WSNetDnsRequestResult> result) {
+            QMetaObject::invokeMethod(this, [this, hostname, encryptedServerUrl, lookupFor, generation, configurationNumber, result] { // NOLINT: false positive for memory leak
                 if (generation != lookupGeneration_) {
                     return;
                 }
@@ -184,7 +194,9 @@ void CustomConfigLocationInfo::lookUp(const QString &hostname, const QString &en
                     qCInfo(LOG_CONNECTION) << "App Internal DNS was changed during the lookup; it is repeated";
                     isThroughProxy_ ? resolveHostnamesThroughProxy(onlyProtocol_) : resolveHostnames(onlyProtocol_);
                 } else if (!isThroughProxy_ && configurationNumber != dnsConfigurationNumber()) {
-                    lookUp(hostname, encryptedServerUrl);  // the tunnel's DNS came or went
+                    lookUp(hostname, encryptedServerUrl, lookupFor);  // the tunnel's DNS came or went
+                } else if (lookupFor == LookupFor::kRoute) {
+                    onRouteLookupFinished(hostname, result);
                 } else {
                     onDnsRequestFinished(hostname, result);
                 }
@@ -201,13 +213,14 @@ void CustomConfigLocationInfo::resolveHostnamesThroughProxy(const QString &onlyP
     }
     dropAnswersOfAnotherSetting();
     onlyProtocol_ = onlyProtocol;
-    if (isProxiedLookupActive_) {
+    if (isProxiedLookupActive_ || (isThroughProxy_ && !pendingRouteNames_.isEmpty())) {
         return;  // its answer is for this attempt too
     }
     if (!isThroughProxy_) {
         // Nothing found out without the proxy is used with it.
         cancelLookups();
         remotes_.clear();
+        routeAddresses_.clear();
         selected_ = selectedHostname_ = 0;
         isThroughProxy_ = true;
         bAllResolved_ = true;
@@ -237,7 +250,7 @@ void CustomConfigLocationInfo::resolveSelectedNodeThroughProxy()
     for (int i = nodeCount(); i > 0; --i) {
         const bool isWanted = onlyProtocol_.isEmpty() || getSelectedProtocol().compare(onlyProtocol_, Qt::CaseInsensitive) == 0;
         if (isWanted && isSelectedNodeResolved()) {
-            emit hostnamesResolved();
+            finishResolving();
             return;
         }
         if (isWanted && !failedProxiedLookups_.contains(remotes_[selected_].ipOrHostname_)) {
@@ -255,7 +268,82 @@ void CustomConfigLocationInfo::resolveSelectedNodeThroughProxy()
         }
         selectNextNode();
     }
+    finishResolving();
+}
+
+bool CustomConfigLocationInfo::areNamesProtected() const
+{
+    return config_->type() == CUSTOM_CONFIG_OPENVPN && (isThroughProxy_ || DnsServersConfiguration::instance().isEncryptedSelected());
+}
+
+customconfigs::OvpnRoutingNames CustomConfigLocationInfo::routingNames() const
+{
+    if (!areNamesProtected()) {
+        return customconfigs::OvpnRoutingNames();
+    }
+    return customconfigs::routingNames(isThroughProxy_ ? customconfigs::removeRoutesTo(getOvpnData(), config_->hostnames()) : getOvpnData());
+}
+
+void CustomConfigLocationInfo::finishResolving()
+{
+    failedRouteNames_.clear();
+    const customconfigs::OvpnRoutingNames names = routingNames();
+    if (isExistSelectedNode() && names.unsupportedLine.isEmpty()) {
+        const auto server = isThroughProxy_ ? DnsServersConfiguration::instance().serverForProxiedLookups() : encrypted_dns::Server();
+        for (const QString &name : names.routeNames) {
+            if (routeAddresses_.contains(name)) {
+                continue;
+            }
+            if (isThroughProxy_ && server.url.isEmpty()) {
+                qCWarning(LOG_CONNECTION) << "The custom encrypted DNS server is not set completely, no lookup of a route's name";
+                failedRouteNames_ << name;
+                continue;
+            }
+            pendingRouteNames_ << name;
+        }
+        const QStringList pending = pendingRouteNames_;
+        for (const QString &name : pending) {
+            qCInfo(LOG_CONNECTION) << "Looking up" << name << "of a route in the custom config over HTTPS";
+            lookUp(name, server.url, LookupFor::kRoute);
+        }
+        if (!pending.isEmpty()) {
+            return;
+        }
+    }
     emit hostnamesResolved();
+}
+
+void CustomConfigLocationInfo::onRouteLookupFinished(const QString &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
+{
+    pendingRouteNames_.removeAll(hostname);
+    QStringList addresses;
+    for (const auto &ip : result->ips()) {
+        if (NetworkingValidation::isIpv4(QString::fromStdString(ip))) {
+            addresses << QString::fromStdString(ip);
+        }
+    }
+    if (addresses.isEmpty()) {
+        qCWarning(LOG_CONNECTION) << "No IPv4 address was found for" << hostname << "in a route of the custom config; it is not looked up elsewhere";
+        failedRouteNames_ << hostname;
+    } else {
+        routeAddresses_[hostname] = addresses;
+    }
+    if (pendingRouteNames_.isEmpty()) {
+        emit hostnamesResolved();
+    }
+}
+
+ConnectError CustomConfigLocationInfo::routingNamesError() const
+{
+    const QString unsupportedLine = routingNames().unsupportedLine;
+    if (!unsupportedLine.isEmpty()) {
+        qCWarning(LOG_CONNECTION) << "The custom config has a hostname where only OpenVPN could look it up, in plain DNS:" << unsupportedLine;
+        return ConnectError::kHostnameNotAllowed;
+    }
+    if (failedRouteNames_.isEmpty()) {
+        return ConnectError::kNoError;
+    }
+    return !isThroughProxy_ && isEncryptedDnsFailing() ? ConnectError::kEncryptedDnsFailed : ConnectError::kRouteLookupFailed;
 }
 
 bool CustomConfigLocationInfo::isEncryptedDnsFailing() const
@@ -317,7 +405,7 @@ void CustomConfigLocationInfo::resolveHostnamesForWireGuardConfig()
     if (!isExistsHostnames)
     {
         bAllResolved_ = true;
-        emit hostnamesResolved();
+        finishResolving();
     }
 }
 
@@ -389,7 +477,7 @@ void CustomConfigLocationInfo::resolveHostnamesForOVPNConfig(const QString &only
     if (!isExistsHostnames)
     {
         bAllResolved_ = true;
-        emit hostnamesResolved();
+        finishResolving();
     }
 }
 
@@ -459,6 +547,9 @@ QString CustomConfigLocationInfo::getOvpnConfigForSelectedEndpoint() const
         // OpenVPN looks up a hostname in a route by itself. A route around the tunnel to the server is not
         // needed with a proxy, which is what is dialed.
         data = customconfigs::removeRoutesTo(data, config_->hostnames());
+    }
+    if (areNamesProtected()) {
+        data = customconfigs::withRouteAddresses(data, routeAddresses_);
     }
     return data + line + "\r\n";
 }
@@ -619,7 +710,7 @@ void CustomConfigLocationInfo::onDnsRequestFinished(const QString &qHostname, st
     // attempt's preparation a second time.
     if (!bAllResolved_ && isAllResolved()) {
         bAllResolved_ = true;
-        emit hostnamesResolved();
+        finishResolving();
     }
 }
 
