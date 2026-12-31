@@ -42,6 +42,11 @@ bool DnsConfigurator::usesDnsProxy() const
            !connectedDnsInfo_.isCustomIPv4Address();
 }
 
+bool DnsConfigurator::needsDnsProxyBootstrap() const
+{
+    return usesDnsProxy() && connectedDnsInfo_.hasHostnameUpstream();
+}
+
 bool DnsConfigurator::prepare()
 {
     if (connectedDnsInfo_.type == CONNECTED_DNS_TYPE_AUTO) {

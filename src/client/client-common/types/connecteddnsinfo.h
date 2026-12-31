@@ -48,6 +48,8 @@ struct ConnectedDnsInfo
     // DNS-leak protection. DoH/DoT (https:// / hostname) upstreams are excluded — they use :443 and
     // are governed by the general firewall, not the :53 leak block.
     QStringList ctrldPlainUpstreamIps() const;
+    // Whether an upstream is given by hostname: ctrld then has to look its address up before it can use it.
+    bool hasHostnameUpstream() const;
 
     friend QDataStream& operator <<(QDataStream &stream, const ConnectedDnsInfo &o);
     friend QDataStream& operator >>(QDataStream &stream, ConnectedDnsInfo &o);

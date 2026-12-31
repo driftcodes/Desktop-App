@@ -117,7 +117,7 @@ void TestFirewallPolicy::testNotConnectedExceptionsUnderProxy()
     QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, false).isEmpty());
 
     // Windows: nothing the app does through a proxy asks the App Internal DNS servers; they are not opened,
-    // not even for Windscribe's programs. ControlD's stay, for those only (ctrld, the Connected DNS program).
+    // not even for Windscribe's programs, nor are ControlD's (testCtrldBootstrapOnlyDuringItsAttempts).
     const QSet<QString> scoped = exceptions.getIPAddressesForNotConnectedState(false, true);
     const QSet<QString> windscribeOnly = exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true);
     QVERIFY(scoped.contains("127.0.0.1"));
@@ -127,9 +127,9 @@ void TestFirewallPolicy::testNotConnectedExceptionsUnderProxy()
     }
     for (const QString &controld : HardcodedSettings::instance().controldDns()) {
         QVERIFY(!scoped.contains(controld));
-        QVERIFY(windscribeOnly.contains(controld));
+        QVERIFY(!ips.contains(controld));
     }
-    QCOMPARE(windscribeOnly.size(), HardcodedSettings::instance().controldDns().size());
+    QVERIFY(windscribeOnly.isEmpty());
     // Always On+ scopes nothing (its list has no DNS servers at all).
     QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(true, true).isEmpty());
 }
@@ -180,12 +180,12 @@ void TestFirewallPolicy::testEncryptedDnsExceptions()
         for (const QString &ip : dohIps) {
             QCOMPARE(windscribeOnly.contains(ip), !withProxy);
         }
-        // The plain servers are not opened, whatever was chosen before. ctrld's stay.
+        // The plain servers are not opened, whatever was chosen before, nor ControlD's.
         for (const QString &dns : HardcodedSettings::instance().cloudflareDns() + HardcodedSettings::instance().googleDns()) {
             QVERIFY(!windscribeOnly.contains(dns));
         }
         for (const QString &dns : HardcodedSettings::instance().controldDns()) {
-            QVERIFY(windscribeOnly.contains(dns));
+            QVERIFY(!windscribeOnly.contains(dns));
         }
         // Always On+ and the connected state open nothing for it.
         for (const QString &ip : dohIps) {
@@ -286,6 +286,54 @@ void TestFirewallPolicy::testCustomRemoteOnlyForOpenVpnDuringASession()
     QCOMPARE(controller.lastIps, QSet<QString>{"127.0.0.1"});
 }
 
+void TestFirewallPolicy::testCtrldBootstrapOnlyDuringItsAttempts()
+{
+    const QString server = HardcodedSettings::instance().ctrldBootstrapDns();
+    const QSet<QString> controlD{server, "76.76.10.0"};
+    const auto opened = [&](const FirewallExceptions &e) {  // to more than ctrld
+        QSet<QString> ips;
+        for (const bool isPlus : {false, true}) {
+            ips += e.getIPAddressesForNotConnectedState(isPlus, true) + e.getWindscribeOnlyIPAddressesForNotConnectedState(isPlus, true);
+        }
+        return ips & controlD;
+    };
+    for (const DNS_POLICY_TYPE policy : {DNS_TYPE_OS_DEFAULT, DNS_TYPE_CLOUDFLARE, DNS_TYPE_CLOUDFLARE_ENCRYPTED, DNS_TYPE_CONTROLD}) {
+        for (const bool withProxy : {false, true}) {
+            FirewallExceptions exceptions = makeExceptions(withProxy);
+            exceptions.setDnsPolicy(policy);
+            // The plain ControlD setting itself keeps its servers, without a proxy.
+            const QSet<QString> chosen = policy == DNS_TYPE_CONTROLD && !withProxy ? controlD : QSet<QString>();
+            QCOMPARE(opened(exceptions), chosen);
+            QVERIFY(exceptions.getScopedEndpoints(false, false).ctrldBootstrapDns.isEmpty());
+
+            bool isChanged = false;
+            exceptions.setCtrldBootstrap(true, isChanged);
+            QVERIFY(isChanged);
+            exceptions.setCtrldBootstrap(true, isChanged);
+            QVERIFY(!isChanged);
+            QCOMPARE(opened(exceptions), chosen);
+            QCOMPARE(exceptions.getScopedEndpoints(false, false).ctrldBootstrapDns, withProxy ? QString() : server);
+            QVERIFY(exceptions.getScopedEndpoints(true, false).ctrldBootstrapDns.isEmpty());
+            QVERIFY(exceptions.getScopedEndpoints(false, true).ctrldBootstrapDns.isEmpty());
+            // macOS and Linux cannot limit it to a program.
+            if (policy == DNS_TYPE_CLOUDFLARE) {
+                QCOMPARE(exceptions.getIPAddressesForNotConnectedState(false, false) & controlD, withProxy ? QSet<QString>() : QSet<QString>{server});
+            }
+
+            FakeFirewallController controller(true);
+            firewall_policy::leaveConnection(controller, exceptions,
+                                             [&]() { return exceptions.getIPAddressesForNotConnectedState(false, true); },
+                                             [&]() { return exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true); },
+                                             false, false);
+            QVERIFY(controller.scopedEndpoints().ctrldBootstrapDns.isEmpty());
+            QCOMPARE(controller.lastWindscribeOnlyIps & controlD, chosen);
+        }
+    }
+    ScopedEndpoints with;
+    with.ctrldBootstrapDns = server;
+    QVERIFY(with != ScopedEndpoints());  // a change the helper must hear about
+}
+
 void TestFirewallPolicy::testCustomRemoteTransport()
 {
     using P = types::Protocol;
@@ -339,10 +387,9 @@ void TestFirewallPolicy::testLeaveConnectionForgetsEndpointAndKeepsFirewallOn()
     QVERIFY(!controller.lastIsVpnConnected);
     QVERIFY(!controller.lastIps.contains("203.0.113.7"));
     QVERIFY(!controller.lastIps.contains("10.8.0.1"));
-    // The DNS servers reach the helper as Windscribe-only, not as an every-program permit: with a proxy
-    // ControlD's alone, the App Internal DNS servers not at all.
+    // With a proxy no DNS server is left open.
     for (const QString &dns : HardcodedSettings::instance().controldDns()) {
-        QVERIFY(controller.lastWindscribeOnlyIps.contains(dns));
+        QVERIFY(!controller.lastWindscribeOnlyIps.contains(dns));
         QVERIFY(!controller.lastIps.contains(dns));
     }
     for (const QString &dns : HardcodedSettings::instance().cloudflareDns()) {
@@ -1374,6 +1421,8 @@ void TestFirewallPolicy::testConnectedRetrySendsConnectedRules()
 {
     using namespace firewall_policy;
     FirewallExceptions exceptions = makeExceptions(true);
+    bool isChanged = false;
+    exceptions.setDNSServers({"203.0.113.99"}, isChanged);
     const QSet<QString> connected = exceptions.getIPAddressesForFirewallForConnectedState(true);
     // The not-connected request is told apart by its connected flag and its Windscribe-only DNS list
     // (here the address lists happen to be the same).
@@ -1697,7 +1746,7 @@ void TestFirewallPolicy::testInvalidProxyKeepsProxiedExceptions()
         QVERIFY(!ips.contains("185.1.1.1"));
         QVERIFY(!exceptions.getIPAddressesForFirewall().contains("not-an-ip"));
         QVERIFY(!exceptions.getIPAddressesForFirewallForConnectedState(true).contains("not-an-ip"));
-        QVERIFY(!exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).isEmpty());
+        QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true).isEmpty());
 
         // a valid port but bad credentials: the address is an IP but the proxy is unusable
         exceptions.setProxyIP(types::ProxySettings(option, "127.0.0.2", 2080, "", QString(300, 'x')));

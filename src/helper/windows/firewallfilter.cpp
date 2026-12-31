@@ -639,6 +639,9 @@ bool FirewallFilter::addFilters(HANDLE engineHandle, const wchar_t *connectingIp
     if (!addCustomRemotePermits(engineHandle, endpoints, lanRequest)) {
         isComplete = false;
     }
+    if (!addCtrldBootstrapPermits(engineHandle, endpoints, lanRequest)) {
+        isComplete = false;
+    }
 
     if (!addEssentialPermits(engineHandle, &filterIdsRequired_)) {
         isComplete = false;
@@ -797,6 +800,31 @@ bool FirewallFilter::addLocalPermits(HANDLE engineHandle, const lan_rules::Endpo
             !Utils::addFilterV6(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, lan_rules::kLocalEndpointWeight, subLayerGUID_,
                                 FIREWALL_SUBLAYER_NAMEW, nullptr, &range, 0, permit.remotePort, &programs, false, permit.protocol)) {
             spdlog::error("Could not add the allow filter for one of the connection's addresses in the local network");
+            isComplete = false;
+        }
+    }
+    return isComplete;
+}
+
+bool FirewallFilter::addCtrldBootstrapPermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest)
+{
+    const std::vector<lan_rules::CtrldBootstrapPermit> permits = lan_rules::ctrldBootstrapPermits(lanRequest, endpoints);
+    if (permits.empty()) {
+        return true;
+    }
+    AppsIds programs;
+    programs.setFromList({Utils::getExePath() + L"\\" WS_PRODUCT_NAME_LOWER_W L"ctrld.exe"});
+    if (programs.count() == 0) {
+        // Without a program condition the permit would apply to every program.
+        spdlog::error("FirewallFilter: ctrld is unknown, not permitting its DNS server for any program");
+        return false;
+    }
+    bool isComplete = true;
+    for (const auto &permit : permits) {
+        const std::vector<types::IpAddressRange> range = { permit.range };
+        if (!Utils::addFilterV4(engineHandle, &filterIdsRequired_, FWP_ACTION_PERMIT, 2, subLayerGUID_, FIREWALL_SUBLAYER_NAMEW,
+                                nullptr, &range, 0, permit.remotePort, &programs, false, permit.protocol)) {
+            spdlog::error("Could not add the allow filter for ctrld's DNS server");
             isComplete = false;
         }
     }

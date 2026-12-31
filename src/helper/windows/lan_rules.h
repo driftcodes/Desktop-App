@@ -147,6 +147,8 @@ struct Endpoints
     types::IpAddress customRemote;
     uint16_t customRemotePort = 0;     // 0: not known, any
     uint8_t customRemoteProtocol = 0;  // kTcp, kUdp; 0: not known, either
+    // Where ctrld (Connected DNS) looks its upstream's name up before the tunnel is up. See ctrldBootstrapPermits.
+    types::IpAddress ctrldBootstrapDns;
 };
 
 // A permit above the local-network block: one address, the programs that use it, and what they use it for.
@@ -206,6 +208,22 @@ inline std::vector<CustomRemotePermit> customRemotePermits(const Request &r, con
         }
     }
     return permits;
+}
+
+// For ctrld only, and only a question to that one server: UDP, port 53. Two of Control D's servers were open to all of
+// Windscribe's programs, on every port, whenever the VPN was not connected, whether ctrld ran or not.
+struct CtrldBootstrapPermit
+{
+    types::IpAddressRange range;
+    uint8_t protocol;
+    uint16_t remotePort;
+};
+inline std::vector<CtrldBootstrapPermit> ctrldBootstrapPermits(const Request &r, const Endpoints &e)
+{
+    if (!e.ctrldBootstrapDns.isV4() || endpointPermit(r, e.ctrldBootstrapDns) != EndpointPermit::kOrdinary) {
+        return {};
+    }
+    return {{types::IpAddressRange(e.ctrldBootstrapDns, 32), kUdp, kDnsPort}};
 }
 
 // DHCPv6: UDP from port 546 to a server's port 547 and its replies. Requests go to the link's servers and

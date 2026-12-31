@@ -1530,6 +1530,11 @@ void Engine::onAttemptStarting(bool isSocksUdp)
 {
     // The previous attempt's relay; this one's is not known before OpenVPN has asked for it.
     onSocksUdpRelayNegotiated(QString(), 0);
+    bool isChanged = false;
+    firewallExceptions_.setCtrldBootstrap(dnsConfigurator_->needsDnsProxyBootstrap(), isChanged);
+    if (isChanged) {
+        updateFirewallSettings();  // before ctrld starts
+    }
 #ifdef Q_OS_WIN
     // Decided, and confirmed by the helper, before the attempt opens anything at the proxy; for any other
     // attempt (the TCP fallback included) an exemption left from before is removed here.

@@ -15,6 +15,11 @@ const QStringList HardcodedSettings::cloudflareDns() const
     return QStringList() << "1.1.1.1" << "1.0.0.1";
 }
 
+const QString HardcodedSettings::ctrldBootstrapDns() const
+{
+    return "76.76.2.22";
+}
+
 const QStringList HardcodedSettings::controldDns() const
 {
     return QStringList() << "76.76.2.22" << "76.76.10.0";

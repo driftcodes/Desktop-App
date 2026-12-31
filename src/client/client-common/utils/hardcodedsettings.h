@@ -27,6 +27,9 @@ public:
     const QStringList googleDns() const;
     const QStringList cloudflareDns() const;
     const QStringList controldDns() const;
+    // Where ctrld, the Connected DNS program, asks for the address of an upstream given by hostname when the system's
+    // servers do not answer (PremiumDNSBoostrapIP in its source): UDP, port 53.
+    const QString ctrldBootstrapDns() const;
 
 private:
     HardcodedSettings();

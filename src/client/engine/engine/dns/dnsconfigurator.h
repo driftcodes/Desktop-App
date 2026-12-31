@@ -26,6 +26,7 @@ public:
     void overrideAdapterDns(AdapterGatewayInfo &adapterInfo) const override;
     void applyWhileConnected(const AdapterGatewayInfo &vpnAdapter, bool isWireGuard) override;
     void stopDnsProxy() override;
+    bool needsDnsProxyBootstrap() const override;
     void restoreSystemDns() override;
 
     // Cleans up DNS/system state left over from a previous app run (stale ctrld processes, system

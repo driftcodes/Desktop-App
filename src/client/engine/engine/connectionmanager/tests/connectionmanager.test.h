@@ -124,6 +124,7 @@ private slots:
     void testDnsCtrldStartFailureAbortsConnect();
     void testDnsCtrldKilledOnUserDisconnect();
     void testDnsCtrldKilledOnReconnect();
+    void testDnsCtrldBootstrapKnownBeforeItStarts();
     void testDnsSplitDnsPassesUpstreamsAndHostnames();
     void testDnsIncompleteSplitDns_data();
     void testDnsIncompleteSplitDns();

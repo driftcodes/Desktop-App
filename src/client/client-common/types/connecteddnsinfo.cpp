@@ -1,5 +1,6 @@
 #include "connecteddnsinfo.h"
 #include <QObject>
+#include <QUrl>
 #include "utils/log/categories.h"
 #include "utils/networkingvalidation.h"
 #include "utils/utils.h"
@@ -55,6 +56,19 @@ bool ConnectedDnsInfo::isCustomIPv4Address() const
 bool ConnectedDnsInfo::isSplitDnsActive() const
 {
     return isSplitDns && !upStream2.isEmpty() && !hostnames.isEmpty();
+}
+
+bool ConnectedDnsInfo::hasHostnameUpstream() const
+{
+    const auto isByName = [](const QString &upstream) {
+        if (upstream.isEmpty() || NetworkingValidation::isIp(upstream)) {
+            return false;
+        }
+        // "https://host/path", "host:port", "[address]:port"
+        const QString host = QUrl(upstream.contains("://") ? upstream : "any://" + upstream).host();
+        return !NetworkingValidation::isIp(host);  // not understood: as a name
+    };
+    return isByName(upStream1) || (isSplitDnsActive() && isByName(upStream2));
 }
 
 QStringList ConnectedDnsInfo::ctrldPlainUpstreamIps() const

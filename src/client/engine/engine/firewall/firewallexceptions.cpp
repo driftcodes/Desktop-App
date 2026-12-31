@@ -87,6 +87,12 @@ void FirewallExceptions::setHostnameLookup(bool isActive, bool &bChanged)
     isHostnameLookup_ = isActive;
 }
 
+void FirewallExceptions::setCtrldBootstrap(bool isNeeded, bool &bChanged)
+{
+    bChanged = isCtrldBootstrap_ != isNeeded;
+    isCtrldBootstrap_ = isNeeded;
+}
+
 void FirewallExceptions::setDNSServers(const QStringList &ips, bool &bChanged)
 {
     if (dnsIps_ != ips) {
@@ -147,15 +153,13 @@ void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
 {
     addDnsPolicyServers(ipList);
     addConnectionDnsServers(ipList);
+    if (isCtrldBootstrap_ && !isProxySet()) {
+        ipList.add(HardcodedSettings::instance().ctrldBootstrapDns());
+    }
 }
 
 void FirewallExceptions::addConnectionDnsServers(UniqueIpList &ipList) const
 {
-    // we should always add ControlD DNS servers because the ctrld-utility uses them
-    for (const QString &s : HardcodedSettings::instance().controldDns()) {
-        ipList.add(s);
-    }
-
     for (const QString &s : dnsIps_)
             ipList.add(s);
 }
@@ -257,6 +261,7 @@ void FirewallExceptions::clearConnectionExceptions()
     customRemoteProtocol_ = 0;
     socksRelayPort_ = 0;
     isHostnameLookup_ = false;
+    isCtrldBootstrap_ = false;
 }
 
 ScopedEndpoints FirewallExceptions::getScopedEndpoints(bool isVpnConnected, bool isAlwaysOnPlus) const
@@ -272,6 +277,9 @@ ScopedEndpoints FirewallExceptions::getScopedEndpoints(bool isVpnConnected, bool
         UniqueIpList servers;
         addDnsPolicyServers(servers);
         endpoints.dnsServers = firewall_policy::lookupDnsServers(servers.get(), isHostnameLookup_, isVpnConnected, isAlwaysOnPlus);
+    }
+    if (isCtrldBootstrap_ && !isProxySet() && !isVpnConnected && !isAlwaysOnPlus) {
+        endpoints.ctrldBootstrapDns = HardcodedSettings::instance().ctrldBootstrapDns();
     }
     if (isCustomRemoteUsed_ && !remoteIP_.isEmpty() && !isProxySet()) {
         endpoints.customRemoteIp = remoteIP_;

@@ -18,13 +18,15 @@ struct ScopedEndpoints
     QString customRemoteIp;
     uint customRemotePort = 0;      // 0 not known (any)
     uint customRemoteProtocol = 0;  // IPPROTO_TCP, IPPROTO_UDP; 0 not known (either)
+    // Where ctrld looks its upstream's name up, for ctrld only, UDP port 53, during an attempt that uses it; "" none.
+    QString ctrldBootstrapDns;
 
     bool operator==(const ScopedEndpoints &o) const
     {
         return proxyIp == o.proxyIp && proxyPort == o.proxyPort && proxyRelayPort == o.proxyRelayPort &&
                serverPort == o.serverPort && serverProtocol == o.serverProtocol && dnsServers == o.dnsServers &&
                customRemoteIp == o.customRemoteIp && customRemotePort == o.customRemotePort &&
-               customRemoteProtocol == o.customRemoteProtocol;
+               customRemoteProtocol == o.customRemoteProtocol && ctrldBootstrapDns == o.ctrldBootstrapDns;
     }
     bool operator!=(const ScopedEndpoints &o) const { return !(*this == o); }
 };

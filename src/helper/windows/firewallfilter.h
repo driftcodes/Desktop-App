@@ -119,6 +119,7 @@ private:
     bool addLocalPermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest);
     // The advanced parameters' remote, for OpenVPN (lan_rules::customRemotePermits).
     bool addCustomRemotePermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest);
+    bool addCtrldBootstrapPermits(HANDLE engineHandle, const lan_rules::Endpoints &endpoints, const lan_rules::Request &lanRequest);
     bool addLanRule(HANDLE engineHandle, const lan_rules::Rule &rule, NET_LUID *luid);
     bool addLinkLocalDnsBlock(HANDLE engineHandle, std::vector<UINT64> *filterIds);
     // What stays permitted whatever the settings: DHCP, loopback, IPv6 link-local and neighbor discovery.

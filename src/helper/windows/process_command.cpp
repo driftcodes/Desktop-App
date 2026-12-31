@@ -820,8 +820,9 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
     std::wstring customRemote;
     unsigned int customRemotePort = 0;
     unsigned int customRemoteProtocol = 0;
+    std::wstring ctrldBootstrapDns;
     deserializePars(pars, connectingIp, ips, windscribeOnlyIps, bAllowLanTraffic, bIsCustomConfig, proxyIp, proxyPort, proxyRelayPort,
-                    serverPort, serverProtocol, dnsServers, customRemote, customRemotePort, customRemoteProtocol);
+                    serverPort, serverProtocol, dnsServers, customRemote, customRemotePort, customRemoteProtocol, ctrldBootstrapDns);
 
     // connectingIp may be empty (always-on firewall before any connection); when present it must
     // be a single IP. Rather than reject the whole request on bad input, sanitize it: drop an
@@ -864,6 +865,13 @@ bool firewallOnImpl(const std::string &pars, bool requireComplete)
             endpoints.customRemoteProtocol = static_cast<uint8_t>(customRemoteProtocol);
         } else {
             spdlog::error("firewallOn: dropping an invalid advanced-parameters remote");
+        }
+    }
+    if (!ctrldBootstrapDns.empty()) {
+        if (NetworkValidation::isValidIpAddress(ctrldBootstrapDns)) {
+            endpoints.ctrldBootstrapDns = types::IpAddress(ctrldBootstrapDns);
+        } else {
+            spdlog::error("firewallOn: dropping an invalid DNS server for ctrld");
         }
     }
 

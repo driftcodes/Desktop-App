@@ -335,7 +335,8 @@ bool Helper_win::firewallOn(const QString &connectingIp, const QStringList &ips,
                                                   endpoints.proxyIp.toStdWString(), endpoints.proxyPort, endpoints.proxyRelayPort,
                                                   endpoints.serverPort, endpoints.serverProtocol,
                                                   toStdVector(QStringList(endpoints.dnsServers.begin(), endpoints.dnsServers.end())),
-                                                  endpoints.customRemoteIp.toStdWString(), endpoints.customRemotePort, endpoints.customRemoteProtocol);
+                                                  endpoints.customRemoteIp.toStdWString(), endpoints.customRemotePort, endpoints.customRemoteProtocol,
+                                                  endpoints.ctrldBootstrapDns.toStdWString());
     recordSent(kStepFirewall, HelperCommand::firewallOn, pars);
     {
         std::lock_guard<std::mutex> lock(sentStateMutex_);

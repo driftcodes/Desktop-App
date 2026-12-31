@@ -142,6 +142,24 @@ void testCustomRemotePermits()
     VERIFY(lan_rules::localPermits(request, endpoints).empty());
 }
 
+// ctrld's look-up of its upstream's name: one public server, UDP port 53, nothing else.
+void testCtrldBootstrapPermits()
+{
+    lan_rules::Endpoints endpoints;
+    const lan_rules::Request request;
+    VERIFY(lan_rules::ctrldBootstrapPermits(request, endpoints).empty());
+    endpoints.ctrldBootstrapDns = ip("203.0.113.53");
+    const auto permits = lan_rules::ctrldBootstrapPermits(request, endpoints);
+    VERIFY(permits.size() == 1);
+    VERIFY(permits[0].protocol == lan_rules::kUdp && permits[0].remotePort == 53);
+    VERIFY(permits[0].range.isV4() && permits[0].range.prefixLength() == 32 && scoped_permits::rangeContains(permits[0].range, ip("203.0.113.53")));
+    VERIFY(lan_rules::localPermits(request, endpoints).empty() && lan_rules::customRemotePermits(request, endpoints).empty());
+    for (const char *address : {"192.168.1.30", "10.255.255.2", "2606:4700:4700::1111"}) {
+        endpoints.ctrldBootstrapDns = ip(address);
+        VERIFY(lan_rules::ctrldBootstrapPermits(request, endpoints).empty());
+    }
+}
+
 void testRangeContains()
 {
     VERIFY(scoped_permits::rangeContains(IpAddressRange(std::string("172.16.0.0/12")), ip("172.31.255.1")));
@@ -6092,6 +6110,7 @@ int main()
     testWindscribeOnlyPermitsNeedKnownPrograms();
     testObsoletePermits();
     testCustomRemotePermits();
+    testCtrldBootstrapPermits();
     testRangeContains();
     testNotConnectedRulesCoverWifiRouterAndCloudflare();
     testCustomDnsExclusionOnlyWhileConnected();

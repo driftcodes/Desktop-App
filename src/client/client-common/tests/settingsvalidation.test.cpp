@@ -739,6 +739,29 @@ void TestSettingsValidation::testConnectedDnsInfo_badUpstream1()
     QCOMPARE(dns.type, CONNECTED_DNS_TYPE_AUTO);
 }
 
+void TestSettingsValidation::testConnectedDnsInfo_hostnameUpstream()
+{
+    // Decides whether ctrld needs a DNS server outside the tunnel at all.
+    types::ConnectedDnsInfo dns;
+    dns.type = CONNECTED_DNS_TYPE_CUSTOM;
+    for (const char *upstream : {"192.168.1.1", "192.168.1.1:5353", "2001:db8::1", "[2001:db8::1]:53", "https://192.168.1.1/dns-query",
+                                 "https://[2001:db8::1]/dns-query", "tls://192.168.1.1", "tls://192.168.1.1:853", ""}) {
+        dns.upStream1 = upstream;
+        QVERIFY2(!dns.hasHostnameUpstream(), upstream);
+    }
+    for (const char *upstream : {"https://dns.example.com/dns-query", "HTTPS://dns.example.com:8443/q?a=b", "tls://dns.example.com", "dns.example.com",
+                                 "dns.example.com:853", "https://dns.controld.com/abc", "https://"}) {
+        dns.upStream1 = upstream;
+        QVERIFY2(dns.hasHostnameUpstream(), upstream);
+    }
+    dns.upStream1 = "192.168.1.1";
+    dns.upStream2 = "https://dns.example.com/dns-query";
+    QVERIFY(!dns.hasHostnameUpstream());
+    dns.isSplitDns = true;
+    dns.hostnames = QStringList{"corp.example.com"};
+    QVERIFY(dns.isSplitDnsActive() && dns.hasHostnameUpstream());
+}
+
 void TestSettingsValidation::testConnectedDnsInfo_badTlsUpstream()
 {
     types::ConnectedDnsInfo dns;

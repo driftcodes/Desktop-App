@@ -46,6 +46,8 @@ public:
 
     // Stops the ctrld proxy if it is running.
     virtual void stopDnsProxy() = 0;
+    // Whether the next prepare() starts ctrld with an upstream whose name it has to look up.
+    virtual bool needsDnsProxyBootstrap() const = 0;
 
     // macOS: restores the system DNS the tunnel replaced.
     virtual void restoreSystemDns() = 0;

@@ -1828,6 +1828,33 @@ void TestConnectionManager::testDnsCtrldKilledOnReconnect()
     QCOMPARE(cm_->state_, ConnectionManager::State::kReconnecting);
 }
 
+void TestConnectionManager::testDnsCtrldBootstrapKnownBeforeItStarts()
+{
+    // The engine opens the server ctrld asks for its upstream's name in attemptStarting: by then the need must be known,
+    // and ctrld not started, in the first attempt and in a reconnect.
+    QList<QPair<bool, int>> seen;
+    connect(cm_, &ConnectionManager::attemptStarting, this, [&]() {
+        seen << qMakePair(dnsConfigurator_->needsDnsProxyBootstrap(), ctrldManager_->runCount());
+    });
+    dnsConfigurator_->setConnectedDnsInfo(makeControldDnsInfo());
+    FakeConnection *conn = connectIkev2();
+    QCOMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    conn->driveError(ConnectError::kTransientTunnelFailure);
+    QTRY_COMPARE(ctrldManager_->runCount(), 2);
+    disconnect(cm_, &ConnectionManager::attemptStarting, this, nullptr);
+    QCOMPARE(seen, (QList<QPair<bool, int>>{{true, 0}, {true, 1}}));
+
+    // No ctrld, or one that has nothing to look up.
+    for (const types::ConnectedDnsInfo &info : {makeDnsInfo(CONNECTED_DNS_TYPE_AUTO), makeDnsInfo(CONNECTED_DNS_TYPE_CUSTOM, "1.2.3.4"),
+                                                makeDnsInfo(CONNECTED_DNS_TYPE_AUTO, "https://dns.example.com/dns-query"),
+                                                makeDnsInfo(CONNECTED_DNS_TYPE_CUSTOM, "https://1.2.3.4/dns-query")}) {
+        dnsConfigurator_->setConnectedDnsInfo(info);
+        QVERIFY(!dnsConfigurator_->needsDnsProxyBootstrap());
+    }
+    dnsConfigurator_->setConnectedDnsInfo(makeDnsInfo(CONNECTED_DNS_TYPE_CUSTOM, "https://dns.example.com/dns-query"));
+    QVERIFY(dnsConfigurator_->needsDnsProxyBootstrap());
+}
+
 void TestConnectionManager::testDnsSplitDnsPassesUpstreamsAndHostnames()
 {
     // Split DNS routes through ctrld even with an IPv4 upstream, passing both upstreams and the
