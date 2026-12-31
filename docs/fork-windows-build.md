@@ -6,6 +6,9 @@ by Windscribe's own servers.
 
 ## What changes when a proxy is set
 
+- **Login and signup** use the proxy from the first start: "Proxy Settings" is on the login window. A failed first login no longer
+  blocks later ones until a restart. Changing the proxy ends a login that is under way, with a message, and never sends the
+  password again by itself. After the first login no page opens in the browser any more (it bypassed the proxy).
 - **Imported OpenVPN profiles** connect through the proxy. Only their `remote` lines that use TCP are
   dialed; UDP lines are skipped. A profile with no TCP `remote` is refused with a message.
 - **Windscribe servers** connect only with OpenVPN TCP. In Automatic mode the other protocols are
@@ -59,6 +62,10 @@ by Windscribe's own servers.
   route 0.0.0.0 128.0.0.0 vpn_gateway
   route 128.0.0.0 128.0.0.0 vpn_gateway
   ```
+- **The VPN server's name in an imported profile is not looked up directly.** With TCP the proxy gets the name and looks it up. With
+  UDP through SOCKS5, OpenVPN needs an address, so the app looks the name up over HTTPS through the same proxy, at the service chosen
+  in App Internal DNS (OS Default: Cloudflare). If that fails, the profile's next `remote` is tried, then the bounded retry, then an
+  error; Windows' DNS is never used instead.
 - **No diagnostic lookups while a proxy is set.** When the app cannot reach Windscribe's servers it
   runs a short connection diagnostic. With a proxy selected (HTTP or SOCKS5, working or not, or
   Auto-detect) it now only records local information (adapter, routes, firewall state) and sends
@@ -89,19 +96,21 @@ Emergency Connect is unchanged and never uses the proxy.
 
 ### Still direct (not changed yet)
 
-- When you connect to an imported profile whose TCP `remote` is a hostname, the app looks it up with
-  your normal DNS before handing the resulting IP to OpenVPN. Use IP addresses in `remote` lines to
-  avoid this lookup. With the proxy on, UDP remotes are never looked up (unless OpenVPN UDP through
-  SOCKS5 is enabled, see below), and a profile with no TCP remote is refused without any lookup.
+- A `route` line in an imported profile that names another host (and one the VPN server sends) is still looked up by OpenVPN itself
+  with Windows' DNS. Lines that name the VPN server are left out while a proxy is set. Use IP addresses in the others.
+- Throne's own lookup of its server's name is not Windscribe's. If that server is entered by name, Throne needs a DNS server it can
+  reach while the firewall is on (an IP address there avoids the question).
+- With a proxy that looks up the VPN server's name itself (TCP), the app does not know the address, so it cannot check that the name
+  does not point into your local network.
 - Windscribe's API requests no longer look up the API host with your DNS while a proxy is set (see
   above). Without a proxy they use your DNS as in the official app.
 - While connecting and connected, the server's IP is on the firewall's allowed list (as in the official
   app). That permits traffic to it but does not send any. Only OpenVPN and Windows system services may
   use it, and it is removed when the connection ends, including after a `CONNECTED,ROUTE_ERROR`.
 - While not connected (disconnected, connecting, or reconnecting after Wi-Fi or Throne drops) with a
-  proxy set, the firewall on Windows allows your DNS servers (and ControlD's) only for Windscribe's own
-  programs: the app (which does Windscribe's DNS lookups, including for hostname-based imported
-  profiles), its bundled tools, ctrld and the helper service. The Windows DNS Client service is not on
+  proxy set, the firewall on Windows does not allow the App Internal DNS servers (nor, with OS Default,
+  your adapters' DNS servers), and allows ControlD's, for ctrld, only for Windscribe's own programs: the
+  app, its bundled tools, ctrld and the helper service. The Windows DNS Client service is not on
   that list, so programs cannot route lookups through it either. Throne and other excluded apps keep
   their own split-tunnel permit. The API server addresses and the ping targets are not allowed at all
   in that state; the API goes through the proxy. If the helper cannot identify Windscribe's programs,
@@ -300,6 +309,26 @@ Emergency Connect is unchanged and never uses the proxy.
   permit. Lifting the block is checked against Windows itself, so the removal tool also removes a
   block an earlier run left behind. A pending lift is not turned back into a block by a split
   tunneling change.
+
+### App Internal DNS (Preferences > Advanced Options)
+
+The DNS that Windscribe uses for its own lookups outside the VPN. "Connected DNS" is something else: the DNS inside the tunnel.
+
+| Choice | Without a proxy | With a proxy |
+| --- | --- | --- |
+| OS Default | Windows' DNS servers, plain | Nothing direct. The proxy looks up names; the lookup for UDP goes over HTTPS through the proxy to Cloudflare |
+| Cloudflare (default), Google, OpenDNS, Control D | that service, plain DNS | the same, with that service |
+| the same four, "(encrypted)" | that service, over HTTPS | the same, with that service |
+| Custom (encrypted) | your server, over HTTPS | the same, with your server |
+
+- **Encrypted is a choice you make**; the default is as before. While connected, lookups use the tunnel's DNS as before.
+- **It never turns into plain DNS.** If the server is blocked or does not answer, the login says "The encrypted DNS server does not
+  answer. Change App Internal DNS in Advanced Options.", an imported profile the same. An app without a proxy needs a DNS that works:
+  on a network that blocks the service, choose another one or set a proxy.
+- **Custom** needs the server's `https://name/path` address and its IPv4 address. The name is never looked up. The certificate must be
+  valid for the name. A server in your own network needs "Allow LAN Traffic" while the firewall is on.
+- With the firewall on, only Windscribe's programs may reach the chosen server, and none may with a proxy set.
+- Build #42 reads these settings as well; it takes an encrypted choice for plain Cloudflare.
 
 ### OpenVPN UDP through SOCKS5 (on by default)
 
@@ -579,7 +608,19 @@ as SYSTEM. Use it to test, not for daily use.
      Automatic mode.
    - Remove the three route lines from Advanced Parameters (see above).
 
-**Updates.** A signed build rejects Windscribe's official updates (they are signed by Windscribe, not
-by your certificate), so the app cannot replace itself with the official version. A dev-mode build
-does not check, so decline update prompts there. To get Windscribe's fixes, merge their new stable
-release into this branch and let the workflow build it.
+**Updates.** On Windows this fork does not update itself and never offers, downloads or starts Windscribe's official installer (it
+would replace the fork). There is no update banner and no update channel; `windscribe-cli update` says how to upgrade. About shows the
+version and the commit of the build. To upgrade, run the newer build's installer over the installed one; settings are kept. To go
+back to build #42, run its installer the same way.
+
+The app still asks the service whether its version is supported. If it is not, no new connection is made and the message says that a
+newer, compatible build of the fork is needed. An installer that the official updater left behind is still removed.
+
+**For the maintainer: Windscribe's security fixes.** Nobody is told about them by the app any more, so look regularly (once a month,
+and when Windscribe announces a fix):
+1. `git fetch upstream --tags` (upstream: `https://github.com/Windscribe/Desktop-App.git`), then
+   `git log --oneline <our base>..<newest stable tag>`. The base is in the handoff, section 3. Read the changelog as well.
+2. Do the same for wsnet (`https://github.com/Windscribe/wsnet.git`, the commit pinned in `cmake/fetch_wsnet.cmake`), OpenVPN, OpenSSL,
+   curl and c-ares (`tools/vcpkg/vcpkg-configuration.json` and the registry).
+3. Merge a stable tag, or take a single fix, on a branch of its own; run all tests; build; test; only then use it.
+4. The message "no longer supports this version" means the same, urgently.

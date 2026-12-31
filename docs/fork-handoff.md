@@ -100,7 +100,13 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-29, build #42 live)** (section 11.28). Build #42 (`f9278b37`) passed the reviewer's seven targeted tests on
+**Latest (2026-12-31, build #43 prepared, not built)** (section 11.29). On the reviewer's package for build #43: first login and
+signup, no direct lookup of a VPN server reached through a proxy, encrypted App Internal DNS, no official updater on Windows. On the
+local branch `build43/first-login-dns-updates`, based on `d83f5891`; not pushed. Automated tests pass on Windows; nothing was run
+live. **Next: the review of the diff and of the live test plan, then, on the user's word, build #43 and its tests on a new
+disposable VPS. The Linux suite (paused by the user) is still required before a merge.** The second VPS no longer exists.
+
+**Earlier (2026-12-29, build #42 live)** (section 11.28). Build #42 (`f9278b37`) passed the reviewer's seven targeted tests on
 the main VPS; no leak. OpenVPN TCP now also comes back by itself after a proxy that stays silent. **The Windows part of Phase 3
 is complete and the product code is frozen. Next: the review of `f9278b37` and of these results, then the Linux test suite,
 both before a merge.** The main VPS has build #42, build #41's installer is kept there; the second VPS has build #40.
@@ -875,7 +881,8 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   `cmake/fetch_wsnet.cmake` (`GIT_CONFIG core.autocrlf=false core.eol=lf`, `UPDATE_DISCONNECTED`,
   `PATCH_COMMAND` → `cmake/apply_wsnet_patches.cmake`, idempotent: an applied patch is skipped, one that
   neither applies nor is applied stops the build). Patches: `cmake/wsnet-patches/0001-proxied-requests-no-local-dns.patch`
-  and `0002-certificate-refusal-is-reported.patch` (11.22), in this order (details in `cmake/wsnet-patches/README.md`).
+  `0002-certificate-refusal-is-reported.patch` (11.22), `0003-new-login-attempts-and-proxy-changes.patch` and
+  `0004-encrypted-dns.patch` (11.29), in this order (details in `cmake/wsnet-patches/README.md`).
 - In wsnet: one proxy decision per request (`RequestData::proxy`, snapshot at `executeRequest()`), which
   only gets stricter: when a proxy or refusal comes into force (tunnel down → the engine sets the proxy
   again), DNS-pending unproxied requests go through the proxy at once and unproxied requests already in
@@ -1665,7 +1672,7 @@ fetched them with wsnet HTTP, bypassing any proxy. Now:
   caught. The two `mayLaunch` lambdas in the orchestrator are a second layer behind checks that are
   tested, so breaking one alone changes nothing; the probes' own checks are tested directly.
 
-**Design: imported profiles (report only, nothing changed).**
+**Design: imported profiles (report only then; implemented for build #43, section 11.29).**
 - Today `CustomConfigLocationInfo::resolveHostnames*` resolves an imported profile's `remote`
   hostnames directly right before connecting, also with a proxy selected.
 - Proposal for TCP through a proxy (HTTP CONNECT, SOCKS5 TCP): skip the local lookup and give OpenVPN
@@ -3119,6 +3126,54 @@ end), E6U-LONG (UDP; 11 s). Waits 5, 10, 20, 30 s as designed, TCP stayed TCP. 1
 under protection, never the real one; no OpenVPN attempt past the proxy. E8T's first run is a HARNESS_ERROR and does not count:
 the test program could not replace a control file that its own proxy was reading. Corrected and repeated.
 
+### 11.29 First login, DNS privacy, the updater (2026-12-31; for build #43, not built)
+
+Branch `build43/first-login-dns-updates`. The reviewer's findings were checked against the code first; all four areas were real.
+
+**1. First login and signup.** After one failed login wsnet's failover was used up and every later attempt failed until a restart;
+a proxy set afterwards changed nothing. Now each new attempt by the user starts the failover again, and a proxy change ends what is
+under way (patch 0003). Nothing is repeated by itself and the password is never sent again without a new click. "Proxy Settings" is on
+the login window. The first login no longer opens a web page with the user id in the browser (it went past the proxy).
+
+**2. Imported profiles.** Through a proxy no VPN server's name is looked up directly. TCP: OpenVPN gets the name and the proxy looks
+it up. UDP through SOCKS5: the app looks it up over HTTPS through the same proxy (`lookupThroughProxy`, patch 0004). A failure means
+the next `remote`, then the bounded retry, then an error; never Windows' DNS. Answers found without a proxy are not used with one.
+
+**3. App Internal DNS** has "(encrypted)" choices and a custom server: DNS over HTTPS in wsnet (patch 0004). Never a fallback to
+plain DNS. An incomplete custom server sends nothing. Off while connected, as the plain setting. The default is unchanged.
+
+**4. DNS and the firewall (Windows).** Who opens what, outside the VPN:
+
+| Resolver | Used for | Exception |
+| --- | --- | --- |
+| the plain App Internal DNS servers | the app's own lookups without a proxy | no proxy set, not connected, not Always On+; Windscribe's programs only |
+| the same, in the local network | an imported profile's name without a proxy | only while that lookup runs |
+| the encrypted server's addresses | the app's own lookups without a proxy | as the first line; no plain server is opened |
+| the encrypted service through the proxy | an imported profile's name, UDP through SOCKS5 | none; only the proxy is reached |
+| ControlD's servers | ctrld (Connected DNS) | as before, Windscribe's programs only |
+
+With a proxy set the App Internal DNS servers are no longer opened at all. The test that expected them was changed on purpose. Throne's
+own lookup of its server's name is Throne's; it reaches what its split-tunneling exclusion allows, as before.
+
+**5. No official updater on Windows.** Downloading, checking and starting the installer is not compiled in; the helper refuses the
+staging command; the CLI and the app say how to upgrade by hand. The version check stays: an unsupported version still makes no new
+connection. About and the log show the commit. How to follow Windscribe's security fixes is in `docs/fork-windows-build.md`.
+
+**Known limits.** The app cannot check that a name the proxy looks up does not point into the local network. `route` lines with other
+names are still looked up by OpenVPN. Split tunneling's names and Connected DNS are apart from this. A custom server: IPv4 only, and
+"Allow LAN Traffic" for one in the local network. Linux and macOS permit the encrypted servers for every program, as the plain ones
+before; their changes were only read. The new texts are English only. Private builds only: Emergency Connect would look its server up
+directly (`getIpEndpoints`; the public build has none).
+
+**Checked, without a build (Windows).** Local MSVC compile of the engine and the tests: `connectionmanager` 307,
+`openvpnconnection` 174, `connectionattemptstrategy` 52, `emergencyconnectionattemptstrategy` 9, `customconfiglocationinfo` 24,
+`firewallpolicy` 62, `firewallcontrollerwin` 7, `proxysettings` 52, `settingsvalidation` 61, `forkupdates` 6, `connectivitydiagnostic`
+30, `extraconfig` 11, `ikev2connection` 8, `wireguardconnection` 19, the plain programs, and wsnet's four (`tools/wsnet-serverapi-tests`).
+Deliberate breaks: 34. 31 were noticed at once, one after a test was added for it (an encrypted server in the local network), two
+not: each removes a second layer behind one that is tested (`sessionEpoch_` in `cancelLogin`, the obsolete check of a lookup). **Not checked:** the windows on screen, the CMake build as a whole, the installer, the reply
+to an update command by a running app, going from #42 to #43 and back, anything live.
+**Linux:** `tools/fork-linux-tests/run_all.sh` was not run and needs the new source files as well.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -3135,7 +3190,12 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-29, build #42 tested; supersedes the paragraphs below):** read section 1, section 4's first "Latest"
+**Current (2026-12-31, build #43 prepared; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
+and sections 11.21 to 11.29. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
+Wait for the review and the user's word: no build #43, PR, merge, push or upstream sync before it. Signing, F2 and the missed stop
+command stay deferred; the Linux suite is paused and required before a merge; never cmake or ninja in the local `build/`.
+
+**Earlier (2026-12-29, build #42 tested):** read section 1, section 4's first "Latest"
 paragraph and sections 11.21 to 11.28. The product code is frozen at `f9278b37` on `phase3/throne-udp`; keep `adc34884` in its
 history. No change to the product, no build #43, PR, merge or upstream sync without a new word; F2 and the missed stop command
 stay deferred; never cmake or ninja in the local `build/`. Open: the review of `f9278b37`, then the Linux suite before a merge.
