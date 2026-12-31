@@ -101,6 +101,7 @@ public:
     int requests() { return count(""); }
     int tunnels() const { return tunnels_; }
     int badTargets() const { return badTargets_; }  // anything but the API's name on port 443
+    void setTokenAnswer(const std::string &json) { set(tokenAnswer_, json); }
     bool waitFor(const std::string &part, int n, std::chrono::milliseconds limit = 10s)
     {
         const auto end = std::chrono::steady_clock::now() + limit;
@@ -116,6 +117,11 @@ private:
     {
         std::lock_guard<std::mutex> l(m_);
         member = value;
+    }
+    std::string tokenAnswer()
+    {
+        std::lock_guard<std::mutex> l(m_);
+        return tokenAnswer_;
     }
     bool matches(const std::string &member, const std::string &request)
     {
@@ -210,7 +216,7 @@ private:
                 if (!matches(dropped_, request) && !stop_) {
                     const std::string body = request.find("MyIp") != std::string::npos ? R"({"data":{"user_ip":"192.0.2.1"}})"
                                              : request.find("/AuthToken") != std::string::npos
-                                                 ? R"({"data":{"token":"test-token"}})"
+                                                 ? tokenAnswer()
                                                  : R"({"errorCode":702,"errorMessage":"test"})";
                     const std::string answer = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) +
                                                "\r\n\r\n" + body;
@@ -232,6 +238,7 @@ private:
     std::mutex m_;
     std::string dropped_;
     std::string held_;
+    std::string tokenAnswer_ = R"({"data":{"token":"test-token"}})";
     std::vector<std::string> requests_;
     std::vector<std::thread> clients_;
     std::thread thread_;
@@ -687,6 +694,63 @@ int main(int argc, char **argv)
         VERIFY(std::chrono::steady_clock::now() - start < 40s);
         server = std::make_unique<ProxyWithApi>(good, port);
         rig.verifyReachesTheApi(*server, false);
+    });
+    test("the API answers the token request with an error: the login is over, and a later one works", [&] {
+        // Live finding F1: "rate limited" came with a successful request, and wsnet kept the login as under way: the
+        // next change of the proxy settings then reported a login that it had stopped.
+        const std::string kAnswers[] = {R"({"errorCode":707,"errorMessage":"rate limited"})",
+                                        R"({"errorCode":707,"data":{"token":"test-token"}})",
+                                        R"({"errorCode":503,"errorMessage":"test"})",
+                                        R"({"data":{}})", R"({"data":{"token":""}})", R"({"data":{"token":5}})", R"({"data":"x"})"};
+        for (const char *scheme : kSchemes) {
+            for (bool isSignup : {false, true}) {
+                ProxyWithApi server(good);
+                Rig rig;
+                rig.proxy(scheme, server.port());
+                for (const std::string &answer : kAnswers) {
+                    server.setTokenAnswer(answer);
+                    // delivered as an answer: its content is the caller's to read
+                    VERIFY(rig.result([&] { rig.token(isSignup); }) == LoginResult::kSuccess);
+                    VERIFY(rig.manager->authTokenResult() == answer);
+                    VERIFY(!rig.manager->cancelLogin());    // what the engine asks before it changes the proxy
+                }
+                VERIFY(server.count("secret-password") == 0);
+                server.setTokenAnswer(R"({"data":{"token":"test-token"}})");
+                rig.verifyReachesTheApi(server, isSignup);
+                VERIFY(!rig.manager->cancelLogin());
+            }
+        }
+    });
+    test("a token or a captcha: the login goes on, and a proxy change still ends it", [&] {
+        for (const std::string &answer : {std::string(R"({"data":{"token":"test-token"}})"),
+                                          std::string(R"({"data":{"token":"test-token","captcha":{"background":"","slider":"","top":1}}})"),
+                                          std::string(R"({"data":{"token":"test-token","captcha":{"ascii_art":"x"}}})")}) {
+            for (bool isSignup : {false, true}) {
+                ProxyWithApi server(good);
+                server.setTokenAnswer(answer);
+                Rig rig;
+                rig.proxy("http", server.port());
+                VERIFY(rig.result([&] { rig.token(isSignup); }) == LoginResult::kSuccess);
+                VERIFY(rig.manager->cancelLogin() && !rig.manager->cancelLogin());
+                rig.verifyReachesTheApi(server, isSignup);
+            }
+        }
+    });
+    test("an earlier attempt's error answer does not end the attempt that replaced it", [&] {
+        ProxyWithApi server(good);
+        Rig rig;
+        rig.proxy("http", server.port());
+        server.setTokenAnswer(R"({"errorCode":707})");
+        server.holdRequests("/AuthToken");
+        rig.token();
+        VERIFY(server.waitFor("/AuthToken", 1));
+        VERIFY(rig.manager->cancelLogin());
+        const size_t before = rig.eventCount();
+        rig.token();
+        VERIFY(server.waitFor("/AuthToken", 2));
+        VERIFY(rig.eventCount() == before);
+        VERIFY(rig.manager->cancelLogin());     // the second is still under way
+        server.holdRequests("");
     });
     test("the installation record goes through the proxy, or nowhere", [&] {
         for (const char *scheme : kSchemes) {

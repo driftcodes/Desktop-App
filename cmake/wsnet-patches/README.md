@@ -311,6 +311,14 @@ later, and were closed then.
 - Closing a TCP connection sends packets without data to the server it was open to (FIN, its acknowledgement, or a RST).
   They cannot be avoided, and Windows repeats them if they are not answered. No request, lookup or new connection is sent.
 
+## 0009-token-answer-with-an-error-ends-the-login.patch
+
+Finding F1 of build #43's live test: an answer to the token request that carried an error of the API (rate limited, say)
+left the login marked as running, so a later change of the proxy "stopped" a login that had ended.
+
+- Such an answer, or one that cannot be read, ends the login and signup in `ApiResourcesManager`. A token or a captcha
+  keeps it running, and an answer to an earlier attempt does not end a later one.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
@@ -322,7 +330,7 @@ with the whole HTTP layer through a proxy of its own on 127.0.0.1, HTTP CONNECT 
 DNS-over-HTTPS server, a proxy and a counting plain DNS server of its own (`encrypted_dns.test.cpp`, 0004 to 0006;
 `dns_tests.exe --live` asks the four real services that the app offers;
 0007 in `tunnel_only.test.cpp` and 0008 in `connection_retirement.test.cpp`, with web, DNS and proxy servers of their own
-on several addresses of 127/8, which stand for the tunnel's and the computer's own).
+on several addresses of 127/8, which stand for the tunnel's and the computer's own; 0009 in `proxied_login.test.cpp`).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)

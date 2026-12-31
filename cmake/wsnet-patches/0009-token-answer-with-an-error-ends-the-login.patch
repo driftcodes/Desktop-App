@@ -1,0 +1,37 @@
+diff --git a/src/apiresourcesmanager/apiresourcesmanager.cpp b/src/apiresourcesmanager/apiresourcesmanager.cpp
+index 461fe42..e6b6175 100644
+--- a/src/apiresourcesmanager/apiresourcesmanager.cpp
++++ b/src/apiresourcesmanager/apiresourcesmanager.cpp
+@@ -841,6 +841,21 @@ void ApiResourcesManager::onFetchTimer(const boost::system::error_code &err)
+ // Callbacks
+ // ---------------------------------------------------------------------------
+ 
++// Whether the caller goes on with the login or signup after this answer to its token request: with the token, or with
++// a captcha first. Any error code ends it, as does an answer without a token.
++static bool isLoginToContinue(const std::string &authTokenJson)
++{
++    rapidjson::Document doc;
++    doc.Parse(authTokenJson.c_str());
++    if (doc.HasParseError() || !doc.IsObject() || doc.HasMember("errorCode"))
++        return false;
++    const auto data = doc.FindMember("data");
++    if (data == doc.MemberEnd() || !data->value.IsObject())
++        return false;
++    const auto token = data->value.FindMember("token");
++    return token != data->value.MemberEnd() && token->value.IsString() && token->value.GetStringLength() != 0;
++}
++
+ void ApiResourcesManager::onAuthTokenAnswer(const std::string &username, bool useAsciiCaptcha,
+                                              ServerApiRetCode serverApiRetCode,
+                                              const std::string &jsonData, bool isLoginCall)
+@@ -860,8 +875,8 @@ void ApiResourcesManager::onAuthTokenAnswer(const std::string &username, bool us
+     // Without a token no login follows: that is its result.
+     if (serverApiRetCode == ServerApiRetCode::kNetworkError)
+         serverApiRetCode = ServerApiRetCode::kFailoverFailed;
+-    if (serverApiRetCode == ServerApiRetCode::kNoNetworkConnection || serverApiRetCode == ServerApiRetCode::kIncorrectJson ||
+-        serverApiRetCode == ServerApiRetCode::kFailoverFailed || serverApiRetCode == ServerApiRetCode::kCertificateError)
++    // The request may also succeed with the API's own refusal (e.g. "rate limited") in the answer.
++    if (serverApiRetCode != ServerApiRetCode::kSuccess || !isLoginToContinue(jsonData))
+         isLoginActive_ = false;
+     if (serverApiRetCode == ServerApiRetCode::kNoNetworkConnection) {
+         callback_->call(ApiResourcesManagerNotification::kAuthTokenFinished, LoginResult::kNoConnectivity, std::string());
