@@ -100,11 +100,11 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-31, build #43 approved and authorized)** (sections 11.29 to 11.31). On the reviewer's package for build #43: first login
+**Latest (2026-12-31, build #43 built, not installed)** (sections 11.29 to 11.31). On the reviewer's package for build #43: first login
 and signup, no direct lookup of a VPN server reached through a proxy, encrypted App Internal DNS, no official updater on Windows. The
 final review approved it with one correction (no old address in a route, end of 11.31), and the user authorized the push of
-`build43/first-login-dns-updates` and build #43 (dev-mode). Automated tests pass on Windows; nothing was run live. **Next: the
-build's result, then, only on the user's word, its installation and the live tests on a new disposable VPS. The Linux suite (paused by
+`build43/first-login-dns-updates` and build #43 (dev-mode). Automated tests pass on Windows; nothing was run live. The build is
+GitHub's run #44 (52996781601, `622715db`, green; run #43 failed, end of 11.31). **Next, only on the user's word: its installation and the live tests on a new disposable VPS. The Linux suite (paused by
 the user) is still required before a merge.** The second VPS no longer exists.
 
 **Earlier (2026-12-29, build #42 live)** (section 11.28). Build #42 (`f9278b37`) passed the reviewer's seven targeted tests on
@@ -3258,9 +3258,9 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-31, build #43 authorized; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
+**Current (2026-12-31, build #43 built; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
 and sections 11.21 to 11.31. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
-Build #43 was authorized by the user. Wait for the user's word before any installation, live test, PR, merge, further build or upstream sync. Signing, F2 and the missed stop
+Build #43 is run #44, green. Wait for the user's word before any installation, live test, PR, merge, further build or upstream sync. Signing, F2 and the missed stop
 command stay deferred; the Linux suite is paused and required before a merge; never cmake or ninja in the local `build/`.
 
 **Earlier (2026-12-29, build #42 tested):** read section 1, section 4's first "Latest"
