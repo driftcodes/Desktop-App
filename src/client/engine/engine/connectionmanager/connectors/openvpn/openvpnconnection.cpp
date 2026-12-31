@@ -83,7 +83,7 @@ void OpenVPNConnection::prepareImpl()
             MakeOVPNFile::appendDnsOverride(config_, env_.primaryDnsServer);
         }
         if (areNamesProtected()) {
-            config_ = customconfigs::withoutPushedNames(config_, true);
+            config_ = customconfigs::withoutPushedNames(config_);
         }
         routingPolicy_ = customconfigs::analyzeOvpnRouting(config_);
         isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(QStringList());
@@ -148,7 +148,7 @@ void OpenVPNConnection::prepareImpl()
     }
     config_ = makeOVPNFile.config();
     if (areNamesProtected()) {
-        config_ = customconfigs::withoutPushedNames(config_, false);  // Windscribe's servers push addresses
+        config_ = customconfigs::withoutPushedNames(config_);
     }
     if (refuseNamesInConfig()) {
         return;
@@ -240,6 +240,17 @@ bool OpenVPNConnection::refuseNamesInConfig()
                                  " Refused with a proxy or an encrypted App Internal DNS; use an IP address";
     emit prepareFailed(ConnectError::kHostnameNotAllowed);
     return true;
+}
+
+void OpenVPNConnection::reportPushedName(const QString &option)
+{
+    // OpenVPN looks nothing up (withoutPushedNames()) and would connect without that route.
+    if (isPushedNameReported_) {
+        return;
+    }
+    isPushedNameReported_ = true;
+    qCCritical(LOG_CONNECTION) << "The VPN server sent an option with a hostname, which is not looked up here:" << option;
+    emit error(ConnectError::kHostnameNotAllowed);
 }
 
 bool OpenVPNConnection::isLoopbackProxy() const
@@ -1396,12 +1407,12 @@ void OpenVPNConnection::handleRead(const boost::system::error_code &err, size_t 
                 isFullIpv4Tunnel_ = routingPolicy_.sendsAllIpv4ThroughTunnel(pushedOptions_);
 
                 const QString withName = areNamesProtected() ? customconfigs::pushedOptionWithName(routingPolicy_, pushedOptions_) : QString();
-                if (!withName.isEmpty() && !isPushedNameReported_) {
-                    // OpenVPN looks nothing up (withoutPushedNames()) and would connect without that route.
-                    qCCritical(LOG_CONNECTION) << "The VPN server sent an option with a hostname, which is not looked up here:" << withName;
-                    isPushedNameReported_ = true;
-                    emit error(ConnectError::kHostnameNotAllowed);
+                if (!withName.isEmpty()) {
+                    reportPushedName(withName);
                 }
+            } else if (customconfigs::isRefusedNameLine(serverReply)) {
+                // OpenVPN has the last word on what is an address, also in what a server sends later (PUSH_UPDATE).
+                reportPushedName(serverReply);
             } else if (serverReply.contains("write UDP: Unknown error (code=10065)") || serverReply.contains("write UDP: Unknown error (code=10054)")) {
                 // These errors indicate socket was closed or otherwise unavailable for writing. The run ends here,
                 // so its process, which was not asked to stop, is ended too.

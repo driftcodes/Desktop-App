@@ -223,6 +223,11 @@ void testUsesUdp()
         VERIFY(contains(filtered, "remote 5.6.7.8 443") && !contains(filtered, "ipv6") && !contains(filtered, "gateway"));
     }
 
+    // The client's guard for them in what a server pushes has to reach OpenVPN.
+    std::string guarded;
+    VERIFY(filters("client\r\nremote 5.6.7.8 443\r\nws-numeric-ipv6\r\n", guarded));
+    VERIFY(contains(guarded, "ws-numeric-ipv6"));
+
     using OvpnDirectiveWhitelist::usesUdp;
     // what the client writes for its own locations
     VERIFY(usesUdp("client\r\nremote 5.6.7.8\r\nport 443\r\nproto udp\r\n"));

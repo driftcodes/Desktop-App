@@ -3363,31 +3363,35 @@ void TestOpenVPNConnection::testPushedNames()
     using customconfigs::pushedOptionWithName;
     using customconfigs::withoutPushedNames;
     const QString config = "client\r\nallow-pull-fqdn\r\n--allow-pull-fqdn # note\r\nremote 5.6.7.8 443 tcp\r\n";
-    QCOMPARE(withoutPushedNames(config, false), QString("client\r\nremote 5.6.7.8 443 tcp\r\n"));
+    QCOMPARE(withoutPushedNames(config), QString("client\r\nremote 5.6.7.8 443 tcp\r\nws-numeric-ipv6\r\n"));
+    QCOMPARE(withoutPushedNames("client"), QString("client\r\nws-numeric-ipv6\r\n"));  // on a line of its own
 
-    const customconfigs::OvpnRoutingPolicy plain = analyzeOvpnRouting(withoutPushedNames(config, false));
-    const customconfigs::OvpnRoutingPolicy filtered = analyzeOvpnRouting(withoutPushedNames(config, true));
-    // Addresses in use still come through, IPv6 ones too; OpenVPN decides by the same filters.
+    const customconfigs::OvpnRoutingPolicy policy = analyzeOvpnRouting(withoutPushedNames(config));
+    // Addresses in every spelling are none of these; OpenVPN decides on them (tools/openvpn-tests).
     for (const char *option : {"route 10.1.0.0 255.255.0.0", "route 10.1.0.0 255.255.0.0 vpn_gateway 5", "route-gateway 10.8.0.1", "route-gateway dhcp",
-                               "ifconfig 10.8.0.2 255.255.255.0", "ifconfig-ipv6 2001:db8::2/64 2001:db8::1", "route-ipv6 2000::/3",
-                               "route-ipv6 fd00:1::/32", "route-ipv6 ::/0", "route-ipv6 FE80::/10", "redirect-gateway def1 ipv6",
-                               "dhcp-option DOMAIN corp.example.com", "topology subnet"}) {
-        QVERIFY2(filtered.isPushedOptionAccepted(option), option);
-        QVERIFY2(pushedOptionWithName(filtered, {option}).isEmpty(), option);
-        QVERIFY2(pushedOptionWithName(plain, {option}).isEmpty(), option);
+                               "ifconfig 10.8.0.2 255.255.255.0", "ifconfig-ipv6 2001:db8::2/64 2001:db8::1", "ifconfig-ipv6 Fd00::2/64 fD00::1",
+                               "route-ipv6 2000::/3", "route-ipv6 fd00:1::/32", "route-ipv6 ::/0", "route-ipv6 FE80::/10", "route-ipv6 Fd00::/8",
+                               "route-ipv6 2001:DB8:0:0:0:0:0:5/128", "route-ipv6 2001:db8::7", "route-ipv6 2001:db8:5::/48 2001:DB8::1 5",
+                               "route-ipv6-gateway 2001:Db8::1", "redirect-gateway def1 ipv6", "dhcp-option DOMAIN corp.example.com", "topology subnet"}) {
+        QVERIFY2(policy.isPushedOptionAccepted(option), option);
+        QVERIFY2(pushedOptionWithName(policy, {option}).isEmpty(), option);
     }
-    for (const char *option : {"route files.example.com 255.255.255.255", "route 10.1.0.0 255.255.0.0 gw.example.com", "route-gateway gw.example.com",
-                               "ifconfig 10.8.0.2 peer.example.com", "route-ipv6 v6.example.com/64", "ifconfig-ipv6 v6.example.com/64 2001:db8::1",
-                               "ifconfig-ipv6 2001:db8::2/64 v6.example.com"}) {
-        QCOMPARE(pushedOptionWithName(filtered, {"ping 10", option, "ping-restart 60"}), QString(option));
-        QCOMPARE(pushedOptionWithName(plain, {option}), QString(option));
+    const QStringList names = {"route files.example.com 255.255.255.255", "route 10.1.0.0 255.255.0.0 gw.example.com", "route-gateway gw.example.com",
+                               "ifconfig 10.8.0.2 peer.example.com", "route-ipv6 v6.example.com/64", "route-ipv6 2vpn.example.com/64",
+                               "route-ipv6 fdvpn.example.com", "route-ipv6 2001:db8:5::/48 gw.example.com", "route-ipv6-gateway gw.example.com",
+                               "ifconfig-ipv6 v6.example.com/64 2001:db8::1", "ifconfig-ipv6 2vpn.example.com/64 2001:db8::1",
+                               "ifconfig-ipv6 2001:db8::2/64 v6.example.com"};
+    // An accept rule of the profile does not hide them.
+    const auto accepting = analyzeOvpnRouting(withoutPushedNames("pull-filter accept \"route\"\r\npull-filter accept \"ifconfig\"\r\n"));
+    for (const QString &option : names) {
+        QCOMPARE(pushedOptionWithName(policy, {"ping 10", option, "ping-restart 60"}), option);
+        QCOMPARE(pushedOptionWithName(accepting, {option}), option);
     }
-    QVERIFY(!filtered.isPushedOptionAccepted("route-ipv6 v6.example.com/64"));
-    QVERIFY(!filtered.isPushedOptionAccepted("ifconfig-ipv6 v6.example.com/64 2001:db8::1"));
     // What the profile itself ignores stays ignored: the session does not depend on it.
-    const auto ignoring = analyzeOvpnRouting(withoutPushedNames("pull-filter ignore \"route\"\r\npull-filter ignore \"ifconfig-ipv6\"\r\n", true));
-    QVERIFY(pushedOptionWithName(ignoring, {"route files.example.com", "route-ipv6 v6.example.com/64", "ifconfig-ipv6 v6.example.com/64"}).isEmpty());
-    QVERIFY(!ignoring.isPushedOptionAccepted("route-ipv6 2000::/3"));
+    const auto ignoring = analyzeOvpnRouting(withoutPushedNames("pull-filter ignore \"route\"\r\npull-filter ignore \"ifconfig\"\r\n"));
+    QVERIFY(pushedOptionWithName(ignoring, names).isEmpty());
+    const auto nopull = analyzeOvpnRouting(withoutPushedNames("route-nopull\r\n"));
+    QVERIFY(pushedOptionWithName(nopull, {"route files.example.com", "route-ipv6 v6.example.com/64"}).isEmpty());
 }
 
 void TestOpenVPNConnection::testPrepareRefusesNames_data()
@@ -3430,7 +3434,8 @@ void TestOpenVPNConnection::testPrepareRefusesNames()
             QVERIFY(proxy.received().isEmpty());
         }
         QCOMPARE(conn.config_.contains("allow-pull-fqdn"), !isProtected);
-        QCOMPARE(conn.config_.contains("pull-filter reject \"route-ipv6 \""), isProtected);
+        QCOMPARE(conn.config_.contains("\r\nws-numeric-ipv6\r\n"), isProtected);
+        QVERIFY(!conn.config_.contains("pull-filter accept"));
     }
     dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }
@@ -3441,7 +3446,8 @@ void TestOpenVPNConnection::testPushedNameEndsAttempt_data()
     QTest::addColumn<bool>("isRefused");
     QTest::newRow("route") << QByteArray("route files.example.com 255.255.255.255") << true;
     QTest::newRow("IPv6 route") << QByteArray("route-ipv6 v6.example.com/64") << true;
-    QTest::newRow("numeric") << QByteArray("route 10.1.0.0 255.255.0.0,route-ipv6 2000::/3") << false;
+    QTest::newRow("IPv6 gateway") << QByteArray("route-ipv6-gateway gw.example.com") << true;
+    QTest::newRow("numeric") << QByteArray("route 10.1.0.0 255.255.0.0,route-ipv6 2000::/3,route-ipv6 Fd00::/8") << false;
 }
 
 void TestOpenVPNConnection::testPushedNameEndsAttempt()
@@ -3461,6 +3467,39 @@ void TestOpenVPNConnection::testPushedNameEndsAttempt()
     if (isRefused) {
         QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kHostnameNotAllowed);
     }
+}
+
+void TestOpenVPNConnection::testNameRefusedByOpenVpnEndsAttempt()
+{
+    // OpenVPN's own line (ws-numeric-ipv6.patch), whatever this side made of the options before it.
+    RestartRig rig;
+    QSignalSpy errorSpy(rig.conn.get(), &IConnection::error);
+    START_RIG(rig);
+    QTRY_COMPARE(rig.openVpn.count(kRelease), 1);
+    rig.openVpn.say(">LOG:1798231476,W,Options error: route-ipv6 parameter network/IP 'fd00::/200' must be a valid address");
+    QVERIFY(rig.openVpn.sync());
+    QCOMPARE(errorSpy.count(), 0);
+    const QByteArray line = ">LOG:1798231476,W,Windscribe: not a numeric IPv6 address, and no name is looked up: 'v6.example.com/64'";
+    rig.openVpn.say(line);
+    rig.openVpn.say(line);
+    QVERIFY(rig.openVpn.sync());
+    QTRY_COMPARE(errorSpy.count(), 1);
+    QCOMPARE(errorSpy.first().first().value<ConnectError>(), ConnectError::kHostnameNotAllowed);
+}
+
+void TestOpenVPNConnection::testGeneratedConfigTakesNoPushedNames()
+{
+    // For Windscribe's own servers as for an imported profile, and not where nothing is protected.
+    auto &dns = DnsServersConfiguration::instance();
+    for (const DNS_POLICY_TYPE policy : {DNS_TYPE_CLOUDFLARE_ENCRYPTED, DNS_TYPE_CLOUDFLARE, DNS_TYPE_OS_DEFAULT}) {
+        dns.setDnsServersPolicy(policy);
+        OpenVPNConnection conn(nullptr, helper_, types::Protocol::OPENVPN_UDP, makeSessionParams());
+        QSignalSpy preparedSpy(&conn, &IConnection::prepared);
+        conn.prepare(makeUdpDescr(), makeEnv());
+        QTRY_COMPARE(preparedSpy.count(), 1);
+        QCOMPARE(conn.config_.count("\r\nws-numeric-ipv6\r\n"), policy == DNS_TYPE_CLOUDFLARE_ENCRYPTED ? 1 : 0);
+    }
+    dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }
 
 QTEST_MAIN(TestOpenVPNConnection)

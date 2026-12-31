@@ -135,6 +135,8 @@ private:
     bool areNamesProtected() const;
     // Reports prepareFailed if the config still has a name OpenVPN would look up.
     bool refuseNamesInConfig();
+    // Ends the attempt with kHostnameNotAllowed, once.
+    void reportPushedName(const QString &option);
     // The OpenVPN log line that means "no answer from the server" (TLS negotiation timeout).
     static bool isSocksUdpNoResponseLine(const QString &logLine);
     // OpenVPN's own report of the relay the SOCKS5 proxy gave it; false for any other line.

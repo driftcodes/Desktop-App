@@ -24,7 +24,7 @@ QString directiveName(const QStringList &tokens)
 
 bool isRouteOption(const QString &name)
 {
-    return name == "redirect-gateway" || name == "redirect-private" || name == "route";
+    return name == "redirect-gateway" || name == "redirect-private" || name == "route" || name == "route-ipv6";
 }
 
 // Applies one redirect-gateway / redirect-private option the way OpenVPN's add_option() does: flags
@@ -273,26 +273,19 @@ QString withRouteAddresses(const QString &config, const QMap<QString, QStringLis
     return out.join('\n');
 }
 
-QString withoutPushedNames(const QString &config, bool rejectIpv6Names)
+QString withoutPushedNames(const QString &config)
 {
     QStringList lines = config.split('\n');
     lines.erase(std::remove_if(lines.begin(), lines.end(), [](const QString &line) {
         return directiveName(tokenizeOvpnLine(line)).compare("allow-pull-fqdn", Qt::CaseInsensitive) == 0;
     }), lines.end());
-    QString out = lines.join('\n');
-    if (!rejectIpv6Names) {
-        return out;
-    }
-    // After the config's own filters: the first that fits decides, and what they ignore stays ignored. Accepted:
-    // ::, global (2000::/3), private (fc00::/7), link-local (fe80::/10), multicast (ff00::/8).
-    out += "\r\n";
-    for (const char *option : {"route-ipv6", "ifconfig-ipv6"}) {
-        for (const char *start : {"::", "2", "3", "fc", "fd", "fe8", "fe9", "fea", "feb", "ff", "FC", "FD", "FE8", "FE9", "FEA", "FEB", "FF"}) {
-            out += QString("pull-filter accept \"%1 %2\"\r\n").arg(option, start);
-        }
-        out += QString("pull-filter reject \"%1 \"\r\n").arg(option);
-    }
-    return out;
+    const QString out = lines.join('\n');
+    return out + (out.endsWith('\n') ? "" : "\r\n") + "ws-numeric-ipv6\r\n";
+}
+
+bool isRefusedNameLine(const QString &managementLine)
+{
+    return managementLine.contains("Windscribe: not a numeric IPv6 address");  // ws-numeric-ipv6.patch
 }
 
 QString pushedOptionWithName(const OvpnRoutingPolicy &policy, const QStringList &pushedOptions)
@@ -304,20 +297,12 @@ QString pushedOptionWithName(const OvpnRoutingPolicy &policy, const QStringList 
         QStringList addresses;
         if (name == "route") {
             addresses << tokens.value(1) << tokens.value(3);
-        } else if (name == "route-gateway" && tokens.value(1) != "dhcp") {
+        } else if (name == "route-ipv6-gateway" || (name == "route-gateway" && tokens.value(1) != "dhcp")) {
             addresses << tokens.value(1);
         } else if (name == "ifconfig" || name == "route-ipv6" || name == "ifconfig-ipv6") {
             addresses << tokens.value(1).section('/', 0, 0) << tokens.value(2);
         }
-        if (std::none_of(addresses.cbegin(), addresses.cend(), isHostname)) {
-            continue;
-        }
-        // withoutPushedNames()'s own filter rejects these: not a decision of the config, and not to be passed over.
-        const auto filter = std::find_if(policy.pullFilters.cbegin(), policy.pullFilters.cend(), [&option](const OvpnPullFilter &f) {
-            return option.startsWith(f.text, Qt::CaseSensitive);
-        });
-        const bool isRejected = filter != policy.pullFilters.cend() && filter->action == "reject";
-        if (isRejected || policy.isPushedOptionAccepted(option)) {
+        if (std::any_of(addresses.cbegin(), addresses.cend(), isHostname) && policy.isPushedOptionAccepted(option)) {
             return option;
         }
     }

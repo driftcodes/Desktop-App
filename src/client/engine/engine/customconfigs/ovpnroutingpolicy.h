@@ -92,9 +92,13 @@ OvpnRoutingNames routingNames(const QString &config);
 QString withRouteAddresses(const QString &config, const QMap<QString, QStringList> &addresses);
 
 // The config with which OpenVPN looks no pushed name up. Without "allow-pull-fqdn" it accepts only addresses in
-// pushed IPv4 lines. It never checks "route-ipv6" and "ifconfig-ipv6" (measured, OpenVPN 2.7): with rejectIpv6Names
-// a pull-filter lets the ones through that start like an address in use, and ends the session for any other.
-QString withoutPushedNames(const QString &config, bool rejectIpv6Names);
+// pushed IPv4 lines. In "route-ipv6" and "ifconfig-ipv6" it would look a name up in any case: "ws-numeric-ipv6", an
+// option of this fork's OpenVPN (tools/vcpkg/ports), makes it read them as numeric addresses only. No pull-filter of
+// the profile changes that. An OpenVPN without the option does not start with it.
+QString withoutPushedNames(const QString &config);
+
+// Whether this management line is the one that OpenVPN writes for a name it refused by "ws-numeric-ipv6".
+bool isRefusedNameLine(const QString &managementLine);
 
 // The first pushed option with a hostname that this policy lets through; empty: none. OpenVPN leaves such an option
 // out, and the session would go on without that route.

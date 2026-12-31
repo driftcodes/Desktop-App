@@ -97,6 +97,7 @@ inline const std::unordered_set<std::string>& allowedDirectives()
         "dhcp-option",
         "dns",
         "allow-pull-fqdn",
+        "ws-numeric-ipv6",    // the client's, not a profile's: see withoutPushedNames()
         "topology",
         "ifconfig",
         "allow-recursive-routing",

@@ -144,6 +144,8 @@ private slots:
     void testPrepareRefusesNames();
     void testPushedNameEndsAttempt_data();
     void testPushedNameEndsAttempt();
+    void testNameRefusedByOpenVpnEndsAttempt();
+    void testGeneratedConfigTakesNoPushedNames();
 public:
 #ifndef Q_OS_WIN
     static void useManagementSocket(OpenVPNConnection &conn, const QString &path);
