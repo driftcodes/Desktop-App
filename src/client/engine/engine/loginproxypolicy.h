@@ -175,6 +175,33 @@ inline bool shouldResetFailoverBeforeSend(const LoginAttempt &attempt)
 {
     return attempt.kind == LoginKind::kSession && attempt.isRetry && !attempt.isProxyBlocked;
 }
+// Build #43: a login or signup the user starts themselves is a new attempt: a search that failed before
+// (that state would answer it at once without sending anything, until a restart) starts again just before
+// it is sent; a server that works is kept (wsnet: ServerAPI::retryFailedDiscovery). Not for the saved
+// session, whose retries stay limited as they were, nor when the invalid proxy lets nothing out.
+inline bool shouldRetryFailedDiscoveryBeforeSend(const LoginAttempt &attempt)
+{
+    return attempt.kind == LoginKind::kCredentials && !attempt.isProxyBlocked;
+}
+
+// Build #43: the proxy settings are about to change while a login or signup with credentials is pending.
+// It ends there: nothing of it (password, captcha answer, 2FA code) goes out under other settings than the
+// ones it was started with, and it is never sent again by itself. isDroppedByWsnet: wsnet still had
+// something of it (cancelLogin). Otherwise a token request in flight or a login already sent has its
+// result on the way, which stands; work that only waits here (for the network, for its turn, for a
+// captcha) ends.
+inline bool isLoginEndedByProxyChange(bool isDroppedByWsnet, bool isHeld, bool isTokenRequestInFlight)
+{
+    return isDroppedByWsnet || (isHeld && !isTokenRequestInFlight);
+}
+
+// What is said about a login that did not go through because of the proxy. Two lines of the login window
+// at most (about 90 characters). Only what is known: the invalid setting, a proxy that did not accept a
+// connection, or one that did although no request through it reached the servers.
+inline constexpr char kProxyInvalidMessage[] = "The proxy settings are invalid. Correct them in Proxy Settings.";
+inline constexpr char kProxyUnreachableMessage[] = "The proxy does not answer. Check that it is running, and its address and port.";
+inline constexpr char kProxyNoApiMessage[] = "The proxy answers, but Windscribe cannot be reached through it.";
+inline constexpr char kProxyChangedMessage[] = "The proxy settings changed, so the login was stopped. Try again.";
 
 // What follows when no API request succeeded although the proxy answers.
 struct AnswerDecision

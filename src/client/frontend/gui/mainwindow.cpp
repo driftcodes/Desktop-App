@@ -230,6 +230,7 @@ MainWindow::MainWindow() :
     connect(mainWindowController_->getLoginWindow(), &LoginWindow::LoginWindowItem::twoFactorAuthClick, this, &MainWindow::onLoginTwoFactorAuthWindowClick);
     connect(mainWindowController_->getLoginWindow(), &LoginWindow::LoginWindowItem::firewallTurnOffClick, this, &MainWindow::onLoginFirewallTurnOffClick);
     connect(mainWindowController_->getLoginWindow(), &LoginWindow::LoginWindowItem::loginClick, this, &MainWindow::onLoginClick);
+    connect(mainWindowController_->getLoginWindow(), &LoginWindow::LoginWindowItem::proxySettingsClick, this, &MainWindow::onLoginProxySettingsClick);
 
 
     // singup window signals
@@ -239,6 +240,7 @@ MainWindow::MainWindow() :
         mainWindowController_->changeWindow(MainWindowController::WINDOW_ID_WELCOME);
     });
     connect(mainWindowController_->getSignupWindow(), &LoginWindow::SignupWindowItem::signupClick, this, &MainWindow::onSignupClick);
+    connect(mainWindowController_->getSignupWindow(), &LoginWindow::SignupWindowItem::proxySettingsClick, this, &MainWindow::onLoginProxySettingsClick);
 
     // captcha window signals
     connect(mainWindowController_->getLoggingInWindow(), &LoginWindow::LoggingInWindowItem::captchaResolved, this, &MainWindow::onCaptchaResolved);
@@ -937,6 +939,14 @@ void MainWindow::onWelcomePreferencesClick()
     onConnectWindowPreferencesClick();
 }
 
+void MainWindow::onLoginProxySettingsClick()
+{
+    // The preferences open over the welcome (or connect) window only: go there first.
+    gotoWelcomeWindow();
+    mainWindowController_->getPreferencesWindow()->setCurrentTab(TAB_CONNECTION, CONNECTION_SCREEN_PROXY_SETTINGS);
+    mainWindowController_->changeWindow(MainWindowController::WINDOW_CMD_EXPAND_PREFERENCES);
+}
+
 void MainWindow::onWelcomeHaveAccountYesClick()
 {
     loginAttemptsController_.reset();
@@ -1014,6 +1024,9 @@ void MainWindow::onCaptchaBackClicked()
         backend_->logout(false);
         gotoLoginWindow();
     } else {
+        // The signup ends here as well: a later change (of the proxy, say) has nothing left to stop.
+        logoutReason_ = LOGOUT_GO_TO_SIGNUP;
+        backend_->logout(false);
         mainWindowController_->changeWindow(MainWindowController::WINDOW_ID_SIGNUP);
     }
 }
@@ -2325,6 +2338,8 @@ void MainWindow::onBackendLogoutFinished()
     } else if (logoutReason_ == LOGOUT_GO_TO_LOGIN) {
         isGotoLogin = true;
         mainWindowController_->getLoginWindow()->setErrorMessage(LoginWindow::ERR_MSG_EMPTY, QString());
+    } else if (logoutReason_ == LOGOUT_GO_TO_SIGNUP) {
+        mainWindowController_->getSignupWindow()->setErrorMessage(LoginWindow::ERR_MSG_EMPTY, QString());
     } else {
         WS_ASSERT(false);
         mainWindowController_->getLoginWindow()->resetState();
@@ -2339,6 +2354,8 @@ void MainWindow::onBackendLogoutFinished()
         GeneralMessageController::instance().setSource(isGotoLogin ? MainWindowController::WINDOW_ID_LOGIN : MainWindowController::WINDOW_ID_WELCOME);
     } else if (isGotoLogin) {
         gotoLoginWindow();
+    } else if (logoutReason_ == LOGOUT_GO_TO_SIGNUP) {
+        mainWindowController_->changeWindow(MainWindowController::WINDOW_ID_SIGNUP);
     } else {
         gotoWelcomeWindow();
     }

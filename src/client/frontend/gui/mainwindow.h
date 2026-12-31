@@ -77,6 +77,7 @@ private slots:
     // welcome window signals
     void onWelcomeEmergencyWindowClick();
     void onWelcomePreferencesClick();
+    void onLoginProxySettingsClick();
     void onWelcomeExternalConfigWindowClick();
     void onWelcomeHaveAccountYesClick();
     void onWelcomeCreateAccountClick();
@@ -344,7 +345,7 @@ private:
     quint64 bytesTransferred_;
     bool bMovingWindow_;
 
-    enum LOGOUT_REASON { LOGOUT_UNDEFINED, LOGOUT_FROM_MENU, LOGOUT_SESSION_EXPIRED, LOGOUT_WITH_MESSAGE, LOGOUT_GO_TO_LOGIN };
+    enum LOGOUT_REASON { LOGOUT_UNDEFINED, LOGOUT_FROM_MENU, LOGOUT_SESSION_EXPIRED, LOGOUT_WITH_MESSAGE, LOGOUT_GO_TO_LOGIN, LOGOUT_GO_TO_SIGNUP };
     LOGOUT_REASON logoutReason_;
     LoginWindow::ERROR_MESSAGE_TYPE logoutMessageType_;
     QString logoutErrorMessage_;

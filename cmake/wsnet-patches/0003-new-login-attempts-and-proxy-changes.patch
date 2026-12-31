@@ -1,0 +1,481 @@
+diff --git a/include/wsnet/WSNetApiResourcesManager.h b/include/wsnet/WSNetApiResourcesManager.h
+index 5f68892..75abe7e 100644
+--- a/include/wsnet/WSNetApiResourcesManager.h
++++ b/include/wsnet/WSNetApiResourcesManager.h
+@@ -84,6 +84,14 @@ public:
+                        const std::vector<float> &captchaTrailX = std::vector<float>(),
+                        const std::vector<float> &captchaTrailY = std::vector<float>()) = 0;
+ 
++    // Ends the login or signup with credentials that is under way (its token request, the login or signup
++    // itself, the automatic retries of both, or the first download of the account's data). Once this has
++    // returned, none of its requests is started any more, under whatever proxy is set next, and no
++    // notification of it is made. A request already handed to a connection cannot be recalled; its answer is
++    // dropped. Nothing is sent. An earlier saved session is kept, unless the server had already answered
++    // the new login. false: none was under way, or its result has already been notified.
++    virtual bool cancelLogin() = 0;
++
+     // does session deletion and deletes all saved data from persistent storage
+     virtual void logout() = 0;
+ 
+diff --git a/include/wsnet/WSNetHttpRequest.h b/include/wsnet/WSNetHttpRequest.h
+index 2dceb29..4d5601b 100644
+--- a/include/wsnet/WSNetHttpRequest.h
++++ b/include/wsnet/WSNetHttpRequest.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <functional>
+ #include <string>
+ #include <vector>
+ #include "scapix_object.h"
+@@ -83,6 +84,13 @@ public:
+     // kIpv6 fails when the host has no AAAA record or the network has no IPv6 route.
+     virtual void setIpFamily(IpFamily ipFamily) = 0;
+     virtual IpFamily ipFamily() const = 0;
++
++    // none by default
++    // Whether the request was given up by its caller. Asked for the last time where the request's proxy is
++    // decided and where it is handed to curl, so one given up before a proxy change is never sent under the
++    // new setting. Called from the network thread; must not wait for it.
++    virtual void setObsoleteCheck(std::function<bool()> /*check*/) {}
++    virtual bool isObsolete() const { return false; }
+ };
+ 
+ } // namespace wsnet
+diff --git a/include/wsnet/WSNetServerAPI.h b/include/wsnet/WSNetServerAPI.h
+index ae2ec2f..fe20b02 100644
+--- a/include/wsnet/WSNetServerAPI.h
++++ b/include/wsnet/WSNetServerAPI.h
+@@ -37,6 +37,12 @@ public:
+     // useful when you need to force reset from a client
+     virtual void resetFailover() = 0;
+ 
++    // The user tries again (a login or signup they start themselves): call it just before that request.
++    // After a search that found no working server, the servers are searched again; without it every later
++    // request fails at once and sends nothing. Such a new search starts afresh, so an earlier certificate
++    // error does not describe it. A server that works is kept, and a search under way goes on.
++    virtual void retryFailedDiscovery() = 0;
++
+     // Registers a callback fired once when the parallel backup-domain search starts (the
+     // fast path with the primary/persisted domain failed and the library begins probing
+     // the backup domains). It is a plain status signal so the client can show e.g.
+diff --git a/src/api/baserequest.cpp b/src/api/baserequest.cpp
+index e0d7b0c..562577f 100644
+--- a/src/api/baserequest.cpp
++++ b/src/api/baserequest.cpp
+@@ -103,6 +103,11 @@ bool BaseRequest::isCanceled()
+     }
+ }
+ 
++std::function<bool()> BaseRequest::cancelCheck() const
++{
++    return [callback = callback_]() { return callback && callback->isCanceled(); };
++}
++
+ void BaseRequest::callCallback()
+ {
+     if (callback_) {
+diff --git a/src/api/baserequest.h b/src/api/baserequest.h
+index 80a48b8..84aa5ee 100644
+--- a/src/api/baserequest.h
++++ b/src/api/baserequest.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <functional>
+ #include <map>
+ #include "WSNetHttpRequest.h"
+ #include "WSNetServerAPI.h"
+@@ -53,6 +54,8 @@ public:
+     virtual void handle(const std::string &arr);
+ 
+     bool isCanceled();
++    // The same check for the HTTP layer; valid after this object is gone, callable from any thread.
++    std::function<bool()> cancelCheck() const;
+     void callCallback();
+ 
+     HttpMethod requestType() const { return requestType_; }
+diff --git a/src/api/serverapi/serverapi.cpp b/src/api/serverapi/serverapi.cpp
+index 99e168f..364c35f 100644
+--- a/src/api/serverapi/serverapi.cpp
++++ b/src/api/serverapi/serverapi.cpp
+@@ -43,6 +43,13 @@ void ServerAPI::resetFailover()
+     });
+ }
+ 
++void ServerAPI::retryFailedDiscovery()
++{
++    boost::asio::post(io_context_, [this] {
++        impl_->retryFailedDiscovery();
++    });
++}
++
+ std::shared_ptr<WSNetCancelableCallback> ServerAPI::setTryingBackupEndpointCallback(WSNetTryingBackupEndpointCallback tryingBackupEndpointCallback)
+ {
+     auto cancelableCallback = std::make_shared<CancelableCallback<WSNetTryingBackupEndpointCallback>>(tryingBackupEndpointCallback);
+diff --git a/src/api/serverapi/serverapi.h b/src/api/serverapi/serverapi.h
+index 6f9e246..6851724 100644
+--- a/src/api/serverapi/serverapi.h
++++ b/src/api/serverapi/serverapi.h
+@@ -22,6 +22,7 @@ public:
+     void setApiResolutionsSettings(const std::string &apiRoot, const std::string &assetsRoot) override;
+     void setIgnoreSslErrors(bool bIgnore) override;
+     void resetFailover() override;
++    void retryFailedDiscovery() override;
+ 
+     std::shared_ptr<WSNetCancelableCallback> setTryingBackupEndpointCallback(WSNetTryingBackupEndpointCallback tryingBackupEndpointCallback) override;
+ 
+diff --git a/src/api/serverapi/serverapi_impl.cpp b/src/api/serverapi/serverapi_impl.cpp
+index 905505b..33c9b71 100644
+--- a/src/api/serverapi/serverapi_impl.cpp
++++ b/src/api/serverapi/serverapi_impl.cpp
+@@ -80,6 +80,16 @@ void ServerAPI_impl::resetFailover()
+     executeWaitingInQueueRequests();
+ }
+ 
++void ServerAPI_impl::retryFailedDiscovery()
++{
++    if (failoverState_ == FailoverState::kFailed) {
++        // Nothing waits in the queue in this state, so the next request starts the search.
++        g_logger->info("ServerAPI_impl::retryFailedDiscovery, the servers are searched again");
++        resetFailoverImpl(true);
++    }
++    // Otherwise a server is in use, or a search is under way: both go on.
++}
++
+ void ServerAPI_impl::setIsConnectedToVpnState(bool isConnected)
+ {
+     isConnectedToVpn_ = isConnected;
+@@ -184,6 +194,9 @@ void ServerAPI_impl::executeRequestImpl(std::unique_ptr<BaseRequest> request, co
+     using namespace std::placeholders;
+     auto httpRequest = serverapi_utils::createHttpRequestWithFailoverParameters(httpNetworkManager_, failoverData, request.get(), bIgnoreSslErrors_, advancedParameters_->isAPIExtraTLSPadding());
+     httpRequest->setIsDebugLogCurlError(true);
++    // Checked again where the proxy decision is taken: a request cancelled before a proxy change is not
++    // sent under the new setting (ApiResourcesManager::cancelLogin).
++    httpRequest->setObsoleteCheck(request->cancelCheck());
+     std::uint64_t requestId = curUniqueId_++;
+     auto asyncCallback_ = httpNetworkManager_->executeRequestEx(httpRequest, requestId, std::bind(&ServerAPI_impl::onHttpNetworkRequestFinished, this, _1, _2, _3, _4),
+                                                            std::bind(&ServerAPI_impl::onHttpNetworkRequestProgressCallback, this, _1, _2, _3));
+diff --git a/src/api/serverapi/serverapi_impl.h b/src/api/serverapi/serverapi_impl.h
+index 561a839..84a03ef 100644
+--- a/src/api/serverapi/serverapi_impl.h
++++ b/src/api/serverapi/serverapi_impl.h
+@@ -35,6 +35,7 @@ public:
+     void setApiResolutionsSettings(const std::string &apiRoot, const std::string &assetsRoot);
+     void setIgnoreSslErrors(bool bIgnore);
+     void resetFailover();
++    void retryFailedDiscovery();
+     void setIsConnectedToVpnState(bool isConnected);
+ 
+     // Registers a callback fired once when the parallel backup-domain search starts
+diff --git a/src/apiresourcesmanager/apiresourcesmanager.cpp b/src/apiresourcesmanager/apiresourcesmanager.cpp
+index 1b230c2..461fe42 100644
+--- a/src/apiresourcesmanager/apiresourcesmanager.cpp
++++ b/src/apiresourcesmanager/apiresourcesmanager.cpp
+@@ -120,6 +120,8 @@ void ApiResourcesManager::authTokenLogin(const std::string &username, bool useAs
+     std::lock_guard locker(mutex_);
+     authTokenRetryFailures_ = 0;
+     cancelPendingAuthTokenRetry();
++    isLoginActive_ = true;
++    isLoginAnswered_ = false;
+     authTokenLoginImpl(username, useAsciiCaptcha);
+ }
+ 
+@@ -140,6 +142,8 @@ void ApiResourcesManager::authTokenSignup(const std::string &username, bool useA
+     std::lock_guard locker(mutex_);
+     authTokenRetryFailures_ = 0;
+     cancelPendingAuthTokenRetry();
++    isLoginActive_ = true;
++    isLoginAnswered_ = false;
+     authTokenSignupImpl(username, useAsciiCaptcha);
+ }
+ 
+@@ -164,6 +168,8 @@ void ApiResourcesManager::login(const std::string &username, const std::string &
+     std::lock_guard locker(mutex_);
+     loginRetryFailures_ = 0;
+     cancelPendingLoginRetry();
++    isLoginActive_ = true;
++    isLoginAnswered_ = false;
+     loginImpl(username, password, code2fa, secureToken, captchaSolution, captchaTrailX, captchaTrailY);
+ }
+ 
+@@ -196,6 +202,8 @@ void ApiResourcesManager::signup(const std::string &username, const std::string
+     std::lock_guard locker(mutex_);
+     loginRetryFailures_ = 0;
+     cancelPendingLoginRetry();
++    isLoginActive_ = true;
++    isLoginAnswered_ = false;
+     signupImpl(username, password, referringUsername, email, voucherCode, secureToken,
+                captchaSolution, captchaTrailX, captchaTrailY);
+ }
+@@ -221,6 +229,38 @@ void ApiResourcesManager::signupImpl(const std::string &username, const std::str
+                           captchaSolution, captchaTrailX, captchaTrailY)));
+ }
+ 
++bool ApiResourcesManager::cancelLogin()
++{
++    std::vector<std::shared_ptr<WSNetCancelableCallback>> abandoned;
++    {
++        std::lock_guard locker(mutex_);
++        if (!isLoginActive_)
++            return false;
++        g_logger->info("ApiResourcesManager::cancelLogin");
++
++        // An answer or a retry timer already on its way is stale from here on.
++        ++sessionEpoch_;
++        loginRetryFailures_ = 0;
++        authTokenRetryFailures_ = 0;
++        cancelPendingLoginRetry();
++        cancelPendingAuthTokenRetry();
++        for (const auto &it : requestsInProgress_)
++            abandoned.push_back(it.second);
++        requestsInProgress_.clear();
++        if (isLoginAnswered_) {
++            fetchTimer_.cancel();
++            clearValues();
++        }
++        isLoginActive_ = false;
++        isLoginAnswered_ = false;
++    }
++    // Here, not posted (as clearValues() does it): the caller changes the proxy next. Without mutex_: cancel()
++    // waits for a call of that callback in progress, which may be waiting for mutex_.
++    for (const auto &callback : abandoned)
++        callback->cancel();
++    return true;
++}
++
+ void ApiResourcesManager::logout()
+ {
+     std::lock_guard locker(mutex_);
+@@ -417,10 +457,17 @@ bool ApiResourcesManager::applyInventoryDelta(const std::string &sessionJson)
+ void ApiResourcesManager::handleLoginOrSessionAnswer(ServerApiRetCode serverApiRetCode,
+                                                       const std::string &jsonData)
+ {
++    // Every outcome but one is this login's result; an accepted login goes on until its data is here.
++    const bool isLogin = isLoginActive_;
++    isLoginActive_ = false;
++    if (serverApiRetCode == ServerApiRetCode::kNetworkError)
++        serverApiRetCode = ServerApiRetCode::kFailoverFailed;  // the retries are used up
+     if (serverApiRetCode == ServerApiRetCode::kSuccess) {
+         std::unique_ptr<SessionStatus> ss(SessionStatus::createFromJson(jsonData));
+         if (ss) {
+             if (ss->errorCode() == SessionErrorCode::kSuccess) {
++                isLoginActive_ = isLogin;
++                isLoginAnswered_ = isLogin;
+                 sessionStatus_ = std::move(ss);
+                 persistentSettings_.setSessionStatus(jsonData);
+                 if (!sessionStatus_->authHash().empty())
+@@ -490,6 +537,8 @@ void ApiResourcesManager::checkForReadyLogin()
+     {
+         if (!isLoginOkEmitted_) {
+             isLoginOkEmitted_ = true;
++            isLoginActive_ = false;
++            isLoginAnswered_ = false;
+             callback_->call(ApiResourcesManagerNotification::kLoginOk, LoginResult::kSuccess, std::string());
+         }
+     }
+@@ -798,7 +847,7 @@ void ApiResourcesManager::onAuthTokenAnswer(const std::string &username, bool us
+ {
+     requestsInProgress_.erase(RequestType::kAuthToken);
+ 
+-    if (serverApiRetCode == ServerApiRetCode::kNetworkError) {
++    if (serverApiRetCode == ServerApiRetCode::kNetworkError && !isLoginRetriesUsedUp(authTokenRetryFailures_)) {
+         scheduleInteractiveRetry(authTokenRetryTimer_, authTokenRetryFailures_, "onAuthTokenAnswer",
+                                  [this, username, useAsciiCaptcha, isLoginCall] {
+             if (isLoginCall) authTokenLoginImpl(username, useAsciiCaptcha);
+@@ -808,6 +857,12 @@ void ApiResourcesManager::onAuthTokenAnswer(const std::string &username, bool us
+     }
+ 
+     authTokenRetryFailures_ = 0;
++    // Without a token no login follows: that is its result.
++    if (serverApiRetCode == ServerApiRetCode::kNetworkError)
++        serverApiRetCode = ServerApiRetCode::kFailoverFailed;
++    if (serverApiRetCode == ServerApiRetCode::kNoNetworkConnection || serverApiRetCode == ServerApiRetCode::kIncorrectJson ||
++        serverApiRetCode == ServerApiRetCode::kFailoverFailed || serverApiRetCode == ServerApiRetCode::kCertificateError)
++        isLoginActive_ = false;
+     if (serverApiRetCode == ServerApiRetCode::kNoNetworkConnection) {
+         callback_->call(ApiResourcesManagerNotification::kAuthTokenFinished, LoginResult::kNoConnectivity, std::string());
+     } else if (serverApiRetCode == ServerApiRetCode::kIncorrectJson) {
+@@ -845,7 +900,7 @@ void ApiResourcesManager::onLoginAnswer(ServerApiRetCode serverApiRetCode, const
+ {
+     requestsInProgress_.erase(RequestType::kSessionStatus);
+ 
+-    if (serverApiRetCode == ServerApiRetCode::kNetworkError) {
++    if (serverApiRetCode == ServerApiRetCode::kNetworkError && !isLoginRetriesUsedUp(loginRetryFailures_)) {
+         scheduleInteractiveRetry(loginRetryTimer_, loginRetryFailures_, "onLoginAnswer",
+                                  [this, username, password, code2fa, secureToken,
+                                   captchaSolution, captchaTrailX, captchaTrailY] {
+@@ -867,7 +922,7 @@ void ApiResourcesManager::onSignupAnswer(ServerApiRetCode serverApiRetCode, cons
+ {
+     requestsInProgress_.erase(RequestType::kSessionStatus);
+ 
+-    if (serverApiRetCode == ServerApiRetCode::kNetworkError) {
++    if (serverApiRetCode == ServerApiRetCode::kNetworkError && !isLoginRetriesUsedUp(loginRetryFailures_)) {
+         scheduleInteractiveRetry(loginRetryTimer_, loginRetryFailures_, "onSignupAnswer",
+                                  [this, username, password, referringUsername, email, voucherCode,
+                                   secureToken, captchaSolution, captchaTrailX, captchaTrailY] {
+@@ -1153,6 +1208,11 @@ void ApiResourcesManager::scheduleInteractiveRetry(std::shared_ptr<boost::asio::
+     }));
+ }
+ 
++bool ApiResourcesManager::isLoginRetriesUsedUp(int retryFailures) const
++{
++    return isLoginActive_ && retryFailures >= kMaxLoginRetries;
++}
++
+ void ApiResourcesManager::cancelPendingLoginRetry()
+ {
+     // Resetting the member is what actually supersedes the retry: a handler already dequeued when
+@@ -1203,6 +1263,8 @@ void ApiResourcesManager::clearValues()
+     }
+     isFetchingServerCredentials_ = false;
+     isLoginOkEmitted_            = false;
++    isLoginActive_               = false;
++    isLoginAnswered_             = false;
+     loginRetryFailures_          = 0;
+     authTokenRetryFailures_      = 0;
+     cancelPendingLoginRetry();
+diff --git a/src/apiresourcesmanager/apiresourcesmanager.h b/src/apiresourcesmanager/apiresourcesmanager.h
+index 8a85227..49626d9 100644
+--- a/src/apiresourcesmanager/apiresourcesmanager.h
++++ b/src/apiresourcesmanager/apiresourcesmanager.h
+@@ -55,6 +55,7 @@ public:
+                 const std::string &captchaSolution = std::string(),
+                 const std::vector<float> &captchaTrailX = std::vector<float>(),
+                 const std::vector<float> &captchaTrailY = std::vector<float>()) override;
++    bool cancelLogin() override;
+     void logout() override;
+ 
+     void fetchSession() override;
+@@ -98,6 +99,11 @@ private:
+     // otherwise a login answer outliving a logout restores the auth hash and the client logs back in.
+     std::uint64_t sessionEpoch_ = 0;
+ 
++    // A login or signup with credentials is under way: from its token request until its result is notified.
++    bool isLoginActive_ = false;
++    // ... and the server has accepted it (its session data is saved, the rest is being downloaded).
++    bool isLoginAnswered_ = false;
++
+     // Takes mutex_ (so completion bodies no longer do) and drops the answer if its session has ended; tag
+     // and test are both under the lock. Every completion must go through here or it opts out of the rule.
+     // Public API methods keep locking themselves -- they are inbound calls, not completions.
+@@ -170,6 +176,10 @@ private:
+     static constexpr int kFailedRequestInitialDelayMs  = 1000;
+     static constexpr int kFailedRequestMaxDelayMs      = 5 * kMinute;
+     static constexpr int kInteractiveRetryMaxDelayMs   = kMinute;
++    // A login or signup with credentials is sent again this many times after a network error (about 7
++    // seconds of waiting in all); then it fails with kNoApiConnectivity and the user decides. The saved
++    // session's login has no such limit.
++    static constexpr int kMaxLoginRetries = 3;
+ 
+     // Update intervals (milliseconds)
+     int sessionInDisconnectedStateMs_  = kHour;
+@@ -310,6 +320,9 @@ private:
+     void scheduleInteractiveRetry(std::shared_ptr<boost::asio::steady_timer> &retryTimer, int &retryFailures,
+                                   const char *logTag, std::function<void()> reissue);
+ 
++    // Assume mutex_ is held.
++    bool isLoginRetriesUsedUp(int retryFailures) const;
++
+     // Cancel a scheduled network-error retry because a newer attempt supersedes it. Assume mutex_ is held.
+     void cancelPendingLoginRetry();
+     void cancelPendingAuthTokenRetry();
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+index 4436c3a..9149128 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+@@ -41,6 +41,12 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+     // thread (setProxySettingsFromCaller) then finds the lookup there and cancels it.
+     std::unique_lock<std::mutex> proxyLock(proxyMutex_);
+     const proxy_policy::ProxySnapshot proxy = proxy_;
++    if (request->isObsolete()) {
++        // Given up by its caller (e.g. a login whose proxy settings changed): not sent under this proxy.
++        proxyLock.unlock();
++        callbacks->callFinished(id, 0, RequestError::createProxyChanged(), std::string());
++        return;
++    }
+     if (proxy.isRefused()) {
+         proxyLock.unlock();
+         g_logger->error("HttpNetworkManager: the proxy settings are not usable; refusing the request instead of connecting directly");
+@@ -169,13 +175,15 @@ void HttpNetworkManager_impl::moveUnproxiedRequestsToProxy(const ProxyTransition
+             callbacks->callFinished(userDataId, elapsedMs, RequestError::createProxyChanged(), std::string());
+             continue;
+         }
+-        if (proxy.isRefused() || rd.request->timeoutMs() <= elapsedMs) {
+-            // still waiting for its DNS answer, nothing sent: refused (or out of time)
++        const bool isObsolete = rd.request->isObsolete();
++        if (isObsolete || proxy.isRefused() || rd.request->timeoutMs() <= elapsedMs) {
++            // still waiting for its DNS answer, nothing sent: given up, refused (or out of time)
+             std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = rd.callbacks;
+             const std::uint64_t userDataId = rd.userDataId;
+             requestsMap_.erase(request);
+-            callbacks->callFinished(userDataId, elapsedMs, proxy.isRefused() ? RequestError::createProxyRefused()
+-                                                                              : RequestError::createCaresTimeout(), std::string());
++            callbacks->callFinished(userDataId, elapsedMs, isObsolete          ? RequestError::createProxyChanged()
++                                                           : proxy.isRefused() ? RequestError::createProxyRefused()
++                                                                               : RequestError::createCaresTimeout(), std::string());
+             continue;
+         }
+         // Still waiting for its DNS answer: nothing has been sent to the server yet. Send it through
+@@ -256,6 +264,17 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+         // and the hand-off. A direct request handed over here was still allowed to go direct; one whose
+         // decision is obsolete stays for its transition (already posted) to send through the proxy or refuse.
+         std::unique_lock<std::mutex> lock(proxyMutex_);
++        if (request->second.request->isObsolete()) {
++            lock.unlock();
++            std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = request->second.callbacks;
++            const std::uint64_t userDataId = request->second.userDataId;
++            const auto elapsedMs = static_cast<std::uint32_t>(utils::since(request->second.startTime).count());
++            requestsMap_.erase(request);
++            if (!addedToWhitelist.empty())
++                removeWhitelistIps(addedToWhitelist);
++            callbacks->callFinished(userDataId, elapsedMs, RequestError::createProxyChanged(), std::string());
++            return;
++        }
+         if (!proxy_policy::isDirectDecisionObsolete(request->second.proxy, request->second.decidedAt, restrictions_)) {
+             request->second.isDispatched = true;
+             curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - result.elapsedMs, request->second.proxy);
+diff --git a/src/httpnetworkmanager/httprequest.cpp b/src/httpnetworkmanager/httprequest.cpp
+index c117d23..18d6c4a 100644
+--- a/src/httpnetworkmanager/httprequest.cpp
++++ b/src/httpnetworkmanager/httprequest.cpp
+@@ -24,6 +24,7 @@ struct HttpRequest::Impl
+     skyr::url skyrUrl;
+     std::string sessionToken;
+     IpFamily ipFamily = IpFamily::kIpv4;
++    std::function<bool()> obsoleteCheck;
+ };
+ 
+ HttpRequest::HttpRequest(const std::string &url, std::uint32_t timeoutMs, HttpMethod httpMethod, bool isIgnoreSslErrors, const std::string &postData)
+@@ -221,5 +222,15 @@ IpFamily HttpRequest::ipFamily() const
+     return pImpl_->ipFamily;
+ }
+ 
++void HttpRequest::setObsoleteCheck(std::function<bool()> check)
++{
++    pImpl_->obsoleteCheck = std::move(check);
++}
++
++bool HttpRequest::isObsolete() const
++{
++    return pImpl_->obsoleteCheck && pImpl_->obsoleteCheck();
++}
++
+ } // namespace wsnet
+ 
+diff --git a/src/httpnetworkmanager/httprequest.h b/src/httpnetworkmanager/httprequest.h
+index 4f75dd2..3d67acb 100644
+--- a/src/httpnetworkmanager/httprequest.h
++++ b/src/httpnetworkmanager/httprequest.h
+@@ -76,6 +76,10 @@ public:
+     void setIpFamily(IpFamily ipFamily) override;
+     IpFamily ipFamily() const override;
+ 
++    // none by default
++    void setObsoleteCheck(std::function<bool()> check) override;
++    bool isObsolete() const override;
++
+ private:
+     // internal implementation class (to hide include skyr/url.hpp from this header, there were compilation errors in Windows)
+     struct Impl;

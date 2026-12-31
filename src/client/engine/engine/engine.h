@@ -605,6 +605,9 @@ private:
     // Generation of the credentials work; cancelLoginWork() ends it (logout).
     login_proxy::LoginWork loginWork_{sessionLoginRecovery_};
     void cancelLoginWork();
+    // Before the requests' proxy changes: ends a login or signup with credentials that is under way, so
+    // that it neither goes out with the new settings (e.g. directly) nor is sent again. true: one ended.
+    bool endLoginBeforeProxyChange();
     void continueWithCaptchaImpl(quint64 challengeId, const QString &captchaSolution, const std::vector<float> &captchaTrailX,
                                  const std::vector<float> &captchaTrailY);
     void sendDeferredTokenRequest();

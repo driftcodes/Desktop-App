@@ -1175,6 +1175,101 @@ void TestProxySettings::testTimedLoginRetryFindsProxyClosed()
     QVERIFY(failSessionLogin(recovery).action == AnswerAction::kReportNoApiConnectivity);
 }
 
+// Build #43: Engine::endLoginBeforeProxyChange. Whatever a login or signup is doing when the proxy settings
+// change, it ends, and nothing of it is sent afterwards; the user's next attempt is a new one.
+void TestProxySettings::testLoginEndsWhenTheProxyChanges()
+{
+    // dropsRequests: wsnet's cancelLogin found something of the login (it knows it from the token request on).
+    const auto change = [](FakeLoginEngine &e, bool dropsRequests) {
+        if (!login_proxy::isLoginEndedByProxyChange(dropsRequests, e.work.isHeld(), e.work.isTokenRequestInFlight())) {
+            return false;
+        }
+        if (dropsRequests) {
+            e.work.onTokenRequestsDropped();
+        }
+        e.work.cancel();
+        e.hasLoginCredentials = e.hasSignupCredentials = false;
+        return true;
+    };
+    for (bool isSignup : {false, true}) {
+        const auto start = [isSignup](FakeLoginEngine &e) { isSignup ? e.startSignup() : e.startCredentials(); };
+        const auto sends = [](const FakeLoginEngine &e) { return e.credentialSends + e.signupSends; };
+        {
+            FakeLoginEngine e;  // the token request is under way; its result was on the way already
+            e.isProxyUsable = true;
+            start(e);
+            QVERIFY(change(e, true));
+            e.onTokenResult();
+            QCOMPARE(sends(e), 0);
+            QCOMPARE(e.tokenRequestsSent, 1);
+            QCOMPARE(e.recovery.inFlight(), size_t(0));
+            start(e);  // the user's next attempt is sent at once and continues
+            QCOMPARE(e.tokenRequestsSent, 2);
+            e.onTokenResult();
+            QCOMPARE(sends(e), 1);
+        }
+        {
+            FakeLoginEngine e;  // a captcha is shown: its answer sends nothing any more
+            e.isProxyUsable = true;
+            start(e);
+            const uint64_t challenge = e.onTokenResult(true);
+            QVERIFY(challenge != 0);
+            QVERIFY(change(e, true));
+            QVERIFY(!e.work.takeChallenge(challenge));
+            QCOMPARE(sends(e), 0);
+        }
+        {
+            FakeLoginEngine e;  // the login itself is sent, wsnet has it
+            e.isProxyUsable = true;
+            start(e);
+            e.onTokenResult();
+            QVERIFY(change(e, true));
+            QCOMPARE(e.recovery.inFlight(), size_t(0));
+            QCOMPARE(e.recovery.isPending(), false);
+        }
+        {
+            FakeLoginEngine e;  // its result is already on the way: that stands
+            e.isProxyUsable = true;
+            start(e);
+            e.onTokenResult();
+            QVERIFY(!change(e, false));
+            QCOMPARE(e.recovery.inFlight(), size_t(1));
+        }
+        {
+            FakeLoginEngine e;  // the token's final result is on the way
+            e.isProxyUsable = true;
+            start(e);
+            QVERIFY(!change(e, false));
+        }
+    }
+    {
+        FakeLoginEngine e;  // waiting for the network, nothing sent yet: it would go out with the new settings
+        e.isProxyUsable = true;
+        e.hasLoginCredentials = true;
+        const uint64_t generation = e.work.begin(login_proxy::TokenKind::kLogin);
+        QVERIFY(change(e, false));
+        QVERIFY(!e.work.isCurrent(generation));
+        QCOMPARE(e.tokenRequestsSent, 0);
+    }
+    {
+        FakeLoginEngine e;  // no login: a saved session's request is not one, and keeps its own rules
+        e.isProxyUsable = true;
+        e.startSession();
+        QVERIFY(!change(e, false));
+        QCOMPARE(e.recovery.inFlight(), size_t(1));
+    }
+}
+
+void TestProxySettings::testLoginErrorsFitTheWindow()
+{
+    for (const char *text : {login_proxy::kProxyInvalidMessage, login_proxy::kProxyUnreachableMessage,
+                             login_proxy::kProxyNoApiMessage, login_proxy::kProxyChangedMessage}) {
+        QVERIFY(QString(text).size() <= 90);
+        QVERIFY(QString(text).contains("proxy", Qt::CaseInsensitive));
+        QVERIFY(!QString(text).contains("password", Qt::CaseInsensitive));  // never taken for wrong credentials
+    }
+}
+
 void TestProxySettings::testCredentialsNeverRetriedWhileProxyAnswers()
 {
     login_proxy::LoginAttempt attempt;

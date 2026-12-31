@@ -4,7 +4,9 @@
 # source at the pinned commit (cmake/fetch_wsnet.cmake) with the patches in cmake/wsnet-patches applied:
 #   serverapi_tests    with a fake HTTP layer; no network is used;
 #   certificate_tests  with ApiResourcesManager and the real curl layer, against a TLS server of its own
-#                      on 127.0.0.1.
+#                      on 127.0.0.1;
+#   login_tests        the whole of it with the real HTTP layer, through a proxy of its own on 127.0.0.1
+#                      (HTTP CONNECT and SOCKS5): the first login and signup of a new installation.
 # Needs: Visual Studio 2022 (vcvars64.bat), the vcpkg tree the app is built with (boost, spdlog, fmt,
 # rapidjson, skyr-url, OpenSSL, libcurl, ADVobfuscator).
 #
@@ -15,7 +17,7 @@ param(
     [Parameter(Mandatory = $true)][string]$WsnetSrc,
     [string]$Vcpkg = 'C:\vcpkg\installed-ws-x64-windows-static-release\ws-x64-windows-static-release',
     [string]$Work = (Join-Path $env:TEMP 'wsnet-serverapi-tests'),
-    [string]$Only = ''    # one of the two, by name
+    [string]$Only = ''    # one of the three, by name
 )
 $ErrorActionPreference = 'Stop'
 $WsnetSrc = (Resolve-Path $WsnetSrc).Path
@@ -49,6 +51,14 @@ $certificate = @(
     "$w\httpnetworkmanager\curlnetworkmanager.cpp",
     "$w\utils\requesterror.cpp"
 )
+$http = @(
+    "$w\httpnetworkmanager\httpnetworkmanager.cpp",
+    "$w\httpnetworkmanager\httpnetworkmanager_impl.cpp",
+    "$w\httpnetworkmanager\dnscache.cpp",
+    "$w\dnsresolver\dnsresolver_cares.cpp",
+    "$w\dnsresolver\dnsservers.cpp",
+    "$w\dnsresolver\areslibraryinit.cpp"
+)
 $includes = @("$here\stub", $w, "$w\failover", "$w\api", "$WsnetSrc\include\wsnet", "$WsnetSrc\include", "$Vcpkg\include", "$repo\src\client\engine",
               "$repo\src\client\client-common", "$repo\src\client\frontend\frontend-common\backend",
               "$Vcpkg\include\Qt6", "$Vcpkg\include\Qt6\QtCore") |
@@ -59,6 +69,8 @@ $failed = 0
 foreach ($test in @(
         @{ Name = 'serverapi_tests'; Sources = @("$here\session_retry_failover.test.cpp") + $common; Libs = @() },
         @{ Name = 'certificate_tests'; Sources = @("$here\certificate_failure.test.cpp") + $common + $certificate
+           Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
+        @{ Name = 'login_tests'; Sources = @("$here\proxied_login.test.cpp") + $common + $certificate + $http
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') })) {
     if ($Only -and $Only -ne $test.Name) { continue }
     $dir = Join-Path $Work $test.Name
@@ -75,7 +87,18 @@ foreach ($test in @(
         Get-Content (Join-Path $dir 'build.log') | Select-String ' error |fatal' | Select-Object -First 40 | ForEach-Object { $_.Line }
         throw "build of $($test.Name) failed ($LASTEXITCODE)"
     }
-    & (Join-Path $dir "$($test.Name).exe")
-    if ($LASTEXITCODE -ne 0) { $failed = 1 }
+    $exe = Join-Path $dir "$($test.Name).exe"
+    if ($test.Name -ne 'login_tests') {
+        & $exe
+        if ($LASTEXITCODE -ne 0) { $failed = 1 }
+        continue
+    }
+    # Mostly waiting: its tests are divided among four processes.
+    $parts = 0..3 | ForEach-Object {
+        Start-Process $exe -ArgumentList $_, 4 -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dir "part$_.txt")
+    }
+    $parts | ForEach-Object { $null = $_.Handle; $_.WaitForExit() }
+    Get-Content (0..3 | ForEach-Object { Join-Path $dir "part$_.txt" })
+    if ($parts | Where-Object { $_.ExitCode -ne 0 }) { $failed = 1 }
 }
 exit $failed

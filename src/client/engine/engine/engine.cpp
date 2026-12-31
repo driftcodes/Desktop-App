@@ -1747,6 +1747,10 @@ void Engine::cancelLoginWork()
 {
     // The work of every login and signup started before: its credentials, its connectivity wait, the
     // session retry and the attempts in flight. Completions that arrive for it later are ignored.
+    // wsnet's part of it as well: its own retries of a login would otherwise go on.
+    if (WSNet::instance()->apiResourcersManager()->cancelLogin()) {
+        loginWork_.onTokenRequestsDropped();
+    }
     loginWork_.cancel();
     loginCredentials_.reset();
     signupCredentials_.reset();
@@ -1755,6 +1759,20 @@ void Engine::cancelLoginWork()
         SAFE_DELETE_LATER(loginWaitForNetworkConnectivity_);
     }
     tryLoginNextConnectOrDisconnect_ = false;  // a session login deferred until online, even before login
+}
+
+bool Engine::endLoginBeforeProxyChange()
+{
+    const bool isDropped = WSNet::instance()->apiResourcersManager()->cancelLogin();
+    if (!login_proxy::isLoginEndedByProxyChange(isDropped, loginWork_.isHeld(), loginWork_.isTokenRequestInFlight())) {
+        return false;
+    }
+    qCInfo(LOG_BASIC) << "The proxy settings changed during a login; it was stopped and is not sent again";
+    if (isDropped) {
+        loginWork_.onTokenRequestsDropped();
+    }
+    cancelLoginWork();
+    return true;
 }
 
 void Engine::logoutImplAfterDisconnect(bool keepFirewallOn)
@@ -3509,6 +3527,9 @@ login_proxy::LoginAttempt Engine::onLoginRequestSent(login_proxy::LoginKind kind
         qCInfo(LOG_BASIC) << "The session login retry resets the API failover state first (attempt" << attempt.id << ")";
         WSNet::instance()->serverAPI()->resetFailover();
     }
+    if (!isCleanup_ && login_proxy::shouldRetryFailedDiscoveryBeforeSend(attempt)) {
+        WSNet::instance()->serverAPI()->retryFailedDiscovery();
+    }
     return attempt;
 }
 
@@ -3556,8 +3577,7 @@ bool Engine::handleLoginBlockedByProxy(bool isResultTaken, const login_proxy::Lo
         loginWork_.onCredentialsUsed();
     }
     emit loginError(LoginResult::kSomeError,
-                    "The proxy settings are invalid, so Windscribe cannot reach its servers. Fix them in "
-                    "Preferences > Connection > Proxy Settings, or turn the proxy off.");
+                    login_proxy::kProxyInvalidMessage);
     // Fixed already (before this result arrived): the one retry goes now, from the event loop (dropped
     // once cleanup has started).
     scheduleSessionRetry();
@@ -4267,7 +4287,7 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
             }
             if (!retryBlockedSessionLogin()) {
                 emit loginError(LoginResult::kSomeError,
-                                "The proxy settings changed while Windscribe was checking the proxy. Try again.");
+                                login_proxy::kProxyChangedMessage);
             }
             return;
         case login_proxy::InitialCheckOutcome::kProxyAnswers: {
@@ -4287,7 +4307,11 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
                 return;
             }
             qCWarning(LOG_BASIC) << "The servers could not be reached through the proxy";
-            report();
+            if (isResultTaken && attempt.kind == login_proxy::LoginKind::kCredentials) {
+                emit loginError(LoginResult::kSomeError, login_proxy::kProxyNoApiMessage);
+            } else {
+                report();  // a saved account stays usable after this result
+            }
             return;
         }
         case login_proxy::InitialCheckOutcome::kReportNoApiConnectivity:
@@ -4302,9 +4326,7 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
             sessionLoginRecovery_.onProxyUnreachable(attempt, isUnambiguous);
         }
         emit loginError(LoginResult::kSomeError,
-                        "Windscribe cannot reach the proxy server set in Preferences > Connection > Proxy "
-                        "Settings. Check that the proxy is running and its address and port are correct, or "
-                        "turn the proxy off.");
+                        login_proxy::kProxyUnreachableMessage);
         if (sessionLoginRecovery_.isWaitingForReachable()) {
             if (!proxyReachabilityTimer_) {
                 proxyReachabilityTimer_ = new QTimer(this);
@@ -4391,8 +4413,13 @@ void Engine::applyEngineTrafficProxy()
     const auto update = login_proxy::applyEffectiveProxy(requestProxySettings_, sessionLoginRecovery_,
                                                          ProxyServerController::instance().getCurrentProxySettings());
     if (update) {
+        // First: nothing of a login started under the old settings goes out under the new ones.
+        const bool isLoginEnded = endLoginBeforeProxyChange();
         WSNet::instance()->httpNetworkManager()->setProxySettings(update->curlAddress().toStdString(), update->getUsername().toStdString(), update->getPassword().toStdString());
         ++proxyRevision_;  // any change of the requests' proxy, credentials included (proxy checks are bound to it)
+        if (isLoginEnded) {
+            emit loginError(LoginResult::kSomeError, login_proxy::kProxyChangedMessage);
+        }
     }
     // The new proxy and the advanced-parameters remote's exception that follows it (none for a hostname
     // while a proxy is selected; no lookup here) go into the exceptions together, then the firewall is

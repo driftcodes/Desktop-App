@@ -193,12 +193,43 @@ Which servers are tried, in which order and how often is unchanged, and so is ce
 One server refused for its certificate is enough even if the others could not be reached: the result
 then says that not everything was merely out of reach.
 
+## 0003-new-login-attempts-and-proxy-changes.patch
+
+Found on a new installation behind a proxy (build #43): after one failed login every later one failed at
+once, without sending anything, until Windscribe was restarted, also with the proxy running again or
+corrected. And a login under way when the proxy settings changed went on under the new settings.
+
+- `WSNetServerAPI::retryFailedDiscovery()`: the user tries again. After a search in which no server was
+  reached (the retained failed state) the servers are searched again, starting afresh (an earlier
+  certificate error included). In every other state nothing changes: a server in use is kept, a search
+  under way goes on. The engine calls it just before a login or signup of the user's own; the saved
+  session's retries, their number and their waits are as they were.
+- `WSNetApiResourcesManager::cancelLogin()`: ends a login or signup with credentials wherever it is
+  (token request, between token and login, the request itself, wsnet's own retry of either, the first
+  download of the account's data). When it returns, its requests are cancelled, not merely about to be, so
+  the caller can change the proxy next. No notification follows. An accepted login whose data was still
+  being downloaded is forgotten locally; no request is made to end it on the server.
+- **A cancelled request is not sent under a proxy set later.** `WSNetHttpRequest::setObsoleteCheck`:
+  `ServerAPI_impl` checks for a cancelled request before it hands it to the HTTP layer, but the hand-over
+  is posted. The HTTP layer now checks again where it takes the proxy decision, when a request waiting for
+  its DNS answer moves to a proxy, and just before the hand-over to curl.
+- **A login is sent again three times at most.** Once any request had succeeded, upstream repeated a login
+  or signup after each network error for as long as the network failed (password, captcha and 2FA code
+  included, up to a minute apart), with "Logging you in..." on the screen and no way out. After three
+  repeats (about seven seconds of waiting) it now ends with `LoginResult::kNoApiConnectivity`. The saved
+  session's login still has no limit.
+
+A request already handed to a connection cannot be recalled: it finishes, or not, over the proxy it was
+sent through, and its answer is dropped.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
 `ServerAPI`, its search and request classes: against a fake HTTP layer (`session_retry_failover.test.cpp`),
 and with `ApiResourcesManager` and a real libcurl against a TLS server of its own on 127.0.0.1
-(`certificate_failure.test.cpp`: trusted, untrusted, wrong host name, cut-off handshake, closed port).
+(`certificate_failure.test.cpp`: trusted, untrusted, wrong host name, cut-off handshake, closed port), and
+with the whole HTTP layer through a proxy of its own on 127.0.0.1, HTTP CONNECT and SOCKS5
+(`proxied_login.test.cpp`: the first login and signup of a new installation, 0003).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)

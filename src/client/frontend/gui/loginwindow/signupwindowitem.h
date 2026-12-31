@@ -37,6 +37,7 @@ signals:
     void signupClick(const QString &username, const QString &password, const QString &email,
                      const QString &voucherCode,  const QString &referringUsername);
     void heightChanged();
+    void proxySettingsClick();
 
 private slots:
     void onContinueClick();
@@ -80,6 +81,7 @@ private:
     QString curErrorText_;
 
     CommonGraphics::BubbleButton *continueButton_;
+    CommonGraphics::TextButton *proxySettingsButton_;
 
     int curHeight_;
 

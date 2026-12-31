@@ -483,6 +483,12 @@ void MainWindowController::changeWindow(MainWindowController::WINDOW_ID windowId
     } else if (windowId == WINDOW_CMD_CLOSE_EXIT) {
         closeExitWindow(false);
         return;
+    } else if (windowId == WINDOW_CMD_EXPAND_PREFERENCES) {
+        expandPreferences();
+        if (!isAtomicAnimationActive_ && !queueWindowChanges_.isEmpty()) {
+            handleNextWindowChange();  // nothing was expanded (another window took its place)
+        }
+        return;
     }
 
     if (windowId == curWindow_) {

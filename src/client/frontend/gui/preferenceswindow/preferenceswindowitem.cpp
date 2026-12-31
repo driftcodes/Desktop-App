@@ -204,6 +204,11 @@ void PreferencesWindowItem::setCurrentTab(PREFERENCES_TAB_TYPE tab, CONNECTION_S
             connectionWindowItem_->setScreen(CONNECTION_SCREEN_SPLIT_TUNNELING);
             setPreferencesWindowToSplitTunnelingHome();
         }
+        else if (subpage == CONNECTION_SCREEN_PROXY_SETTINGS)
+        {
+            tabControlItem_->setCurrentTab(TAB_CONNECTION);
+            onProxySettingsPageClick();
+        }
     }
 }
 

@@ -46,6 +46,7 @@ signals:
     void loginClick(const QString &username, const QString &password,
                     const QString &code2fa);
     void firewallTurnOffClick();
+    void proxySettingsClick();
     void backClick();
 
 private slots:
@@ -103,6 +104,7 @@ private:
     int curForgotAnd2FAPosY_;
     CommonGraphics::TextButton *twoFactorAuthButton_;
     CommonGraphics::TextButton *forgotPassButton_;
+    CommonGraphics::TextButton *proxySettingsButton_;
     QVariantAnimation forgotAnd2FAPosYAnimation_;
 
     LoginWindow::ERROR_MESSAGE_TYPE curError_;
@@ -134,6 +136,7 @@ private:
     static constexpr int LOGIN_TEXT_HEIGHT    = 32;
 
     static constexpr int FORGOT_POS_X_SPACING = 24;
+    static constexpr int PROXY_SETTINGS_POS_Y = 326;  // below the 2FA row, also when that row makes room for an error
 
     static constexpr int LINE_EDIT_POS_Y_INVISIBLE = -50;
     static constexpr int USERNAME_POS_Y_VISIBLE = 92;

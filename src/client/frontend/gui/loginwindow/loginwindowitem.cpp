@@ -101,6 +101,10 @@ LoginWindowItem::LoginWindowItem(QGraphicsObject *parent, PreferencesHelper *pre
     connect(forgotPassButton_, &CommonGraphics::TextButton::clicked, this, &LoginWindowItem::onForgotPassClick);
     forgotPassButton_->quickHide();
 
+    proxySettingsButton_ = new CommonGraphics::TextButton("", FontDescr(12, QFont::Normal), Qt::white, true, this);
+    connect(proxySettingsButton_, &CommonGraphics::TextButton::clicked, this, &LoginWindowItem::proxySettingsClick);
+    proxySettingsButton_->quickHide();
+
     loginButton_ = new LoginButton(this);
     connect(loginButton_, &LoginButton::clicked, this, &LoginWindowItem::onLoginClick);
 
@@ -123,6 +127,7 @@ LoginWindowItem::LoginWindowItem(QGraphicsObject *parent, PreferencesHelper *pre
 
     twoFactorAuthButton_->quickShow();
     forgotPassButton_->quickShow();
+    proxySettingsButton_->quickShow();
     standardLoginButton_->quickShow();
     hashedLoginButton_->quickShow();
 
@@ -399,6 +404,8 @@ void LoginWindowItem::onLanguageChanged()
     twoFactorAuthButton_->recalcBoundingRect();
     forgotPassButton_->setText(tr("Forgot password?"));
     forgotPassButton_->recalcBoundingRect();
+    proxySettingsButton_->setText(tr("Proxy Settings"));
+    proxySettingsButton_->recalcBoundingRect();
     standardLoginButton_->setText(tr("Standard"));
     standardLoginButton_->recalcBoundingRect();
     hashedLoginButton_->setText(tr("Hashed"));
@@ -457,6 +464,8 @@ void LoginWindowItem::updatePositions()
     forgotPassButton_->setPos(twoFactorAuthButton_->boundingRect().width()
         + (WINDOW_MARGIN + FORGOT_POS_X_SPACING)*G_SCALE, curForgotAnd2FAPosY_ * G_SCALE);
     forgotPassButton_->recalcBoundingRect();
+    proxySettingsButton_->setPos(WINDOW_MARGIN * G_SCALE, PROXY_SETTINGS_POS_Y * G_SCALE);
+    proxySettingsButton_->recalcBoundingRect();
 }
 
 void LoginWindowItem::keyPressEvent(QKeyEvent *event)

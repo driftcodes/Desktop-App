@@ -363,6 +363,88 @@ void testQueuedRequestSurvivesReset()
     std::printf("%s a request waiting for the search is answered after the reset\n", g_failures == start ? "ok  " : "FAIL");
 }
 
+// Build #43: a login or signup the user starts after a failed search, as Engine::onLoginRequestSent does it.
+void testUsersOwnLoginSearchesAgain()
+{
+    const int start = g_failures;
+    Rig rig;
+    rig.reachFailedState();
+    login_proxy::SessionLoginRecovery recovery;
+    const auto attempt = [&](bool expected) {
+        const size_t before = rig.http.count();
+        const login_proxy::LoginAttempt a = recovery.onLoginStarted(login_proxy::LoginKind::kCredentials, false);
+        VERIFY(login_proxy::shouldRetryFailedDiscoveryBeforeSend(a));
+        rig.api->retryFailedDiscovery();
+        std::shared_ptr<WSNetCancelableCallback> keep;
+        auto r = std::make_shared<std::promise<ServerApiRetCode>>();
+        auto f = r->get_future();
+        keep = rig.api->authTokenLogin("user", false, [r](ServerApiRetCode code, const std::string &) { r->set_value(code); });
+        ServerApiRetCode code{};
+        VERIFY(waitFor(f, code));
+        VERIFY((code == ServerApiRetCode::kSuccess) == expected);
+        VERIFY(rig.http.count() > before);  // it was really sent
+    };
+    attempt(false);  // still down: a real attempt all the same
+    rig.http.setServerUp(true);
+    attempt(true);
+    attempt(true);
+    std::printf("%s the user's own login after a failed search starts a new one\n", g_failures == start ? "ok  " : "FAIL");
+}
+
+void testWorkingServerIsKept()
+{
+    const int start = g_failures;
+    Rig rig;
+    rig.http.setServerUp(true);
+    std::shared_ptr<WSNetCancelableCallback> keep;
+    auto f = sendSession(*rig.api, &keep);
+    ServerApiRetCode code{};
+    VERIFY(waitFor(f, code) && code == ServerApiRetCode::kSuccess);
+    const size_t before = rig.http.count();
+    rig.api->retryFailedDiscovery();
+    auto g = sendSession(*rig.api, &keep);
+    VERIFY(waitFor(g, code) && code == ServerApiRetCode::kSuccess);
+    VERIFY(rig.http.count() == before + 1);  // the request alone, no search
+    std::printf("%s a server that works is kept\n", g_failures == start ? "ok  " : "FAIL");
+}
+
+void testSearchUnderWayGoesOn()
+{
+    const int start = g_failures;
+    size_t requests[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        Rig rig;
+        rig.http.setAnswers(Answer::kRefused, Answer::kOk);
+        rig.http.setDelayMs(150);
+        std::shared_ptr<WSNetCancelableCallback> keepA, keepB;
+        auto a = sendSession(*rig.api, &keepA);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (i) rig.api->retryFailedDiscovery();
+        auto b = sendSession(*rig.api, &keepB);
+        ServerApiRetCode codeA{}, codeB{};
+        VERIFY(waitFor(a, codeA) && codeA == ServerApiRetCode::kSuccess);
+        VERIFY(waitFor(b, codeB) && codeB == ServerApiRetCode::kSuccess);
+        requests[i] = rig.http.count();
+    }
+    VERIFY(requests[0] == requests[1]);
+    std::printf("%s a search under way goes on\n", g_failures == start ? "ok  " : "FAIL");
+}
+
+void testWhatStartsANewSearch()
+{
+    const int start = g_failures;
+    login_proxy::LoginAttempt a;
+    VERIFY(!login_proxy::shouldRetryFailedDiscoveryBeforeSend(a));  // the saved session's
+    a.isRetry = true;
+    VERIFY(!login_proxy::shouldRetryFailedDiscoveryBeforeSend(a));  // it has the reset of its own
+    a = login_proxy::LoginAttempt();
+    a.kind = login_proxy::LoginKind::kCredentials;
+    VERIFY(login_proxy::shouldRetryFailedDiscoveryBeforeSend(a));
+    a.isProxyBlocked = true;
+    VERIFY(!login_proxy::shouldRetryFailedDiscoveryBeforeSend(a));
+    std::printf("%s only the user's own logins start a new search\n", g_failures == start ? "ok  " : "FAIL");
+}
+
 void testWhatDoesNotReset()
 {
     const int start = g_failures;
@@ -406,7 +488,7 @@ void testWhatDoesNotReset()
     VERIFY(r4.takeRetry(true, true, false, true));
     r4.onLogout();
     VERIFY(!login_proxy::shouldResetFailoverBeforeSend(r4.onLoginStarted(login_proxy::LoginKind::kSession, false)));
-    std::printf("%s no reset for the user's own logins, a second retry, a blocked proxy or after a logout\n", g_failures == start ? "ok  " : "FAIL");
+    std::printf("%s no full reset for the user's own logins, a second retry, a blocked proxy or after a logout\n", g_failures == start ? "ok  " : "FAIL");
 }
 
 ServerApiRetCode sessionResult(Rig &rig)
@@ -467,6 +549,13 @@ void testCertificateErrorLastsAsLongAsTheSearchRemembersIt()
     rig.api->resetFailover();
     VERIFY(sessionResult(rig) == ServerApiRetCode::kFailoverFailed);
     VERIFY(rig.http.count() > before);
+    // So does the user's next login.
+    rig.http.setAnswers(Answer::kCertificate, Answer::kRefused);
+    rig.api->retryFailedDiscovery();
+    VERIFY(sessionResult(rig) == ServerApiRetCode::kCertificateError);
+    rig.http.setAnswers(Answer::kRefused, Answer::kRefused);
+    rig.api->retryFailedDiscovery();
+    VERIFY(sessionResult(rig) == ServerApiRetCode::kFailoverFailed);
     std::printf("%s a certificate error lasts until the search starts afresh\n", g_failures == start ? "ok  " : "FAIL");
 }
 
@@ -480,6 +569,10 @@ int main()
     testFailedStateIsRetained();
     testRetryResetsAndReallySends();
     testQueuedRequestSurvivesReset();
+    testUsersOwnLoginSearchesAgain();
+    testWorkingServerIsKept();
+    testSearchUnderWayGoesOn();
+    testWhatStartsANewSearch();
     testWhatDoesNotReset();
     testRefusedCertificateIsReported();
     testOnlyACertificateIsReportedAsOne();

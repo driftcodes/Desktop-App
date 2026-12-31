@@ -64,4 +64,6 @@ private slots:
     void testTimedLoginRetriesEnd();
     void testTimedLoginRetryFindsProxyClosed();
     void testCredentialsNeverRetriedWhileProxyAnswers();
+    void testLoginEndsWhenTheProxyChanges();
+    void testLoginErrorsFitTheWindow();
 };

@@ -16,6 +16,17 @@ if(NOT WSNET_PATCHES)
     message(FATAL_ERROR "apply_wsnet_patches: no patches in ${PATCH_DIR}")
 endif()
 
+# A later patch may change lines of an earlier one, which then no longer reverses by itself. They are applied
+# in order, so with the last one in place all are.
+list(GET WSNET_PATCHES -1 last_patch)
+execute_process(
+    COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${last_patch}"
+    RESULT_VARIABLE last_result OUTPUT_QUIET ERROR_QUIET)
+if(last_result EQUAL 0)
+    message(STATUS "wsnet patches already applied")
+    return()
+endif()
+
 foreach(patch IN LISTS WSNET_PATCHES)
     get_filename_component(name "${patch}" NAME)
     execute_process(

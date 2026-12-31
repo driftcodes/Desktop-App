@@ -55,6 +55,7 @@ public:
         WINDOW_ID_LOGOUT,
         WINDOW_CMD_CLOSE_EXIT,
         WINDOW_CMD_CLOSE_EXIT_FROM_PREFS,
+        WINDOW_CMD_EXPAND_PREFERENCES,  // like expandPreferences(), after the window changes requested before it
         // internal states
         WINDOW_CMD_UPDATE_BOTTOM_INFO
     };

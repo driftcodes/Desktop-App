@@ -135,11 +135,16 @@ SignupWindowItem::SignupWindowItem(QGraphicsObject *parent, PreferencesHelper *p
     continueButton_->setClickable(true);
     continueButton_->show();
 
+    proxySettingsButton_ = new CommonGraphics::TextButton("", FontDescr(12, QFont::Normal), Qt::white, true, this);
+    connect(proxySettingsButton_, &CommonGraphics::TextButton::clicked, this, &SignupWindowItem::proxySettingsClick);
+    proxySettingsButton_->quickHide();
+
     connect(&LanguageController::instance(), &LanguageController::languageChanged, this, &SignupWindowItem::onLanguageChanged);
     onLanguageChanged();
 
     standardLoginButton_->quickShow();
     hashedLoginButton_->quickShow();
+    proxySettingsButton_->quickShow();
     showEditBoxes();
     updatePositions();
 }
@@ -296,6 +301,8 @@ void SignupWindowItem::onLanguageChanged()
     referredEntry_->setPlaceholderText(tr("Referring username (optional)"));
     errorHint_->setText(curErrorText_);
     continueButton_->setText(tr("Continue"));
+    proxySettingsButton_->setText(tr("Proxy Settings"));
+    proxySettingsButton_->recalcBoundingRect();
 
     hashEntry_->setDescription(tr("Hash"));
     hashEntry_->setPlaceholderText(tr("Generate or browse file"));
@@ -447,11 +454,13 @@ void SignupWindowItem::updatePositions()
 
     y_offs += 6 * G_SCALE;
     continueButton_->setPos((LOGIN_WIDTH*G_SCALE - continueButton_->boundingRect().width()) / 2, y_offs);
-    y_offs += 20 * G_SCALE;
+    y_offs += continueButton_->boundingRect().height() + 8 * G_SCALE;
+    proxySettingsButton_->setPos((LOGIN_WIDTH*G_SCALE - proxySettingsButton_->boundingRect().width()) / 2, y_offs);
+    y_offs += 12 * G_SCALE;
 
     prepareGeometryChange();
 
-    curHeight_ = y_offs + continueButton_->boundingRect().height();
+    curHeight_ = y_offs + proxySettingsButton_->boundingRect().height();
     emit heightChanged();
 }
 
