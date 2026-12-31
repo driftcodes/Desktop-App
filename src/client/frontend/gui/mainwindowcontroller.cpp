@@ -26,6 +26,7 @@
 #include "preferenceswindow/preferenceswindowitem.h"
 #include "protocolwindow/protocolwindowitem.h"
 #include "twofactorauth/twofactorauthwindowitem.h"
+#include "utils/forkupdates.h"
 #include "utils/log/categories.h"
 #include "utils/utils.h"
 #include "utils/ws_assert.h"
@@ -678,6 +679,9 @@ void MainWindowController::collapseProtocols()
 
 void MainWindowController::showUpdateWidget()
 {
+    if (!fork_updates::kIsOfficialUpdaterEnabled) {
+        return;
+    }
     // Do not show update widget if in login screen or other window, since the
     // widget will overlay incorrectly.
     if (curWindow_ != WINDOW_ID_CONNECT) {

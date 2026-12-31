@@ -22,6 +22,9 @@ public:
     bool isSupported() const { return isSupported_; }
     bool isAvailable() const { return isAvailable_; }
 
+    // The same answer without where to get the installer.
+    CheckUpdate withoutInstaller() const;
+
 private:
     bool isAvailable_ = false;
     QString version_;

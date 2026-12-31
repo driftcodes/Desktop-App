@@ -7,6 +7,7 @@
 #include "locations/locationsmodel_roles.h"
 #include "locations/model/locationsmodel.h"
 #include "types/firewallrequest.h"
+#include "utils/forkupdates.h"
 #include "utils/log/categories.h"
 #include "utils/loginresultpolicy.h"
 #include "utils/networkingvalidation.h"
@@ -249,6 +250,12 @@ void LocalIPCServer::onConnectionCommandCallback(IPC::Command *command, IPC::Con
         awaitingDebugLogResult_ = true;
         backend_->sendDebugLog();
         return;
+    } else if (command->getStringId() == IPC::CliCommands::Update::getCommandStringId() && !fork_updates::kIsOfficialUpdaterEnabled) {
+        // Answered with the state that follows; nothing is asked of the engine.
+        qCInfo(LOG_BASIC) << "An update was asked for on the command line, refused: this build is upgraded by hand";
+        updateState_ = UPDATE_VERSION_STATE_DONE;
+        updateError_ = UPDATE_VERSION_ERROR_MANUAL_ONLY;
+        updateProgress_ = 0;
     } else if (command->getStringId() == IPC::CliCommands::Update::getCommandStringId()) {
 #ifdef CLI_ONLY
         const bool isInstallerStarted = false;
@@ -450,7 +457,7 @@ void LocalIPCServer::sendState(IPC::Connection *connection)
 
 void LocalIPCServer::onBackendCheckUpdateChanged(const api_responses::CheckUpdate &info)
 {
-    if (info.isAvailable()) {
+    if (info.isAvailable() && fork_updates::kIsOfficialUpdaterEnabled) {
         updateAvailable_ = info.version() + "." + QString::number(info.latestBuild());
     } else {
         updateAvailable_ = "";

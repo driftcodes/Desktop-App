@@ -19,6 +19,7 @@ public:
 
     QString fullVersionString() const;     // v2.x.y (Beta) (staging)
     QString semanticVersionString() const; // 2.x.y
+    QString forkCommit() const;            // the commit of this fork the app was built from
 
     // can be switched to staging only for guinea pig builds
     void switchToStaging() { isStaging_ = true; }

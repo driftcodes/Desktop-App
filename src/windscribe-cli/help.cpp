@@ -85,7 +85,9 @@ const QList<CommandHelp> &commands()
             "  Firewall     On, Off, or Always On\n"
             "  Data usage   <used> / <limit or Unlimited>, when logged in\n"
             "  Internet     Available or Unavailable\n"
+#ifndef Q_OS_WIN
             "  Update       <version> available, only when there is one\n"
+#endif
         },
         {
             "firewall", "Connection",
@@ -184,9 +186,15 @@ const QList<CommandHelp> &commands()
         },
         {
             "update", "Application",
+#ifdef Q_OS_WIN
+            "Say how to upgrade this unofficial build (it does not update itself)",
+            { "update" },
+            ""
+#else
             "Download and install the available update",
             { "update" },
             "\"windscribe-cli status\" shows whether an update is available.\n"
+#endif
         },
         {
             "logs", "Application",

@@ -276,6 +276,7 @@ int main(int argc, char *argv[])
 
     qCInfo(LOG_BASIC) << "=== Started ===";
     qCInfo(LOG_BASIC) << "App version:" << AppVersion::instance().fullVersionString();
+    qCInfo(LOG_BASIC) << "Unofficial fork, commit:" << AppVersion::instance().forkCommit();
     qCInfo(LOG_BASIC) << "Platform:" << QGuiApplication::platformName();
     qCInfo(LOG_BASIC) << "OS Version:" << Utils::getOSVersion();
 #if defined(Q_OS_LINUX)

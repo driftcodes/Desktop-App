@@ -5,6 +5,7 @@
 #include "backend/preferences/preferences.h"
 #include "../linkitem.h"
 #include "../preferencegroup.h"
+#include "../generalwindow/versioninfoitem.h"
 
 namespace PreferencesWindow {
 
@@ -20,6 +21,12 @@ private slots:
     void onLanguageChanged();
 
 private:
+    // What this build is.
+    PreferenceGroup *forkGroup_;
+    LinkItem *forkLink_;
+    VersionInfoItem *versionItem_;
+    VersionInfoItem *commitItem_;
+
     PreferenceGroup *group_;
     LinkItem *statusLink_;
     LinkItem *aboutUsLink_;

@@ -125,7 +125,8 @@ static const std::map<const HelperCommand, std::function<std::string(const std::
     { HelperCommand::disableDohSettings, disableDohSettings },
     { HelperCommand::enableDohSettings, enableDohSettings },
     { HelperCommand::ssidFromInterfaceGUID, ssidFromInterfaceGUID },
-    { HelperCommand::installerStageAndVerify, installerStageAndVerify },
+    // installerStageAndVerify is not taken: this fork does not install the official updates (see
+    // client-common/utils/forkupdates.h). What an earlier version staged is still removed.
     { HelperCommand::installerCleanupStaged, installerCleanupStaged },
     { HelperCommand::getHelperInstanceId, getHelperInstanceId },
     { HelperCommand::getProtectionReport, getProtectionReport },

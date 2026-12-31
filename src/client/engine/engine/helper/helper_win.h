@@ -146,7 +146,6 @@ public:
 
     unsigned long ssidFromInterfaceGUID(const QString &interfaceGUID, QString &ssid);
 
-    QString installerStageAndVerify(const QString &srcPath);
     void installerCleanupStaged();
 
     // After a helper restart (see ProtectionReport): the new instance's id, and whether it keeps

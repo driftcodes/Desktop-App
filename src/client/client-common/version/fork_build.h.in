@@ -1,0 +1,8 @@
+#ifndef WS_FORK_BUILD_H
+#define WS_FORK_BUILD_H
+
+// The commit this was built from ("unknown" outside a git checkout, "+" when files differed from it).
+// Apart from ws_version.h, so that a new commit recompiles only what shows it.
+#define WS_FORK_COMMIT "@WS_FORK_COMMIT@"
+
+#endif // WS_FORK_BUILD_H

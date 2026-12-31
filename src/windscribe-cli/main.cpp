@@ -9,6 +9,7 @@
 #include "cliarguments.h"
 #include "help.h"
 #include "strings.h"
+#include "utils/forkupdates.h"
 #include "utils/log/logger.h"
 #include "utils/log/paths.h"
 #include "utils/systemwideapplock.h"
@@ -71,6 +72,12 @@ int main(int argc, char *argv[])
             std::cerr << std::endl << Help::usage(cliArgs.helpTopic()).toStdString();
             std::cerr << std::endl << "Run \"windscribe-cli " << cliArgs.helpTopic().toStdString() << " --help\" for more information." << std::endl;
         }
+        return 1;
+    }
+
+    // Before anything is started: it needs neither the app nor a login.
+    if (cliArgs.cliCommand() == CLI_COMMAND_UPDATE && !fork_updates::kIsOfficialUpdaterEnabled) {
+        std::cerr << fork_updates::kManualUpdateMessage << std::endl;
         return 1;
     }
 

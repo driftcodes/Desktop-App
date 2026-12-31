@@ -31,6 +31,14 @@ CheckUpdate::CheckUpdate(const std::string &json)
     }
 }
 
+CheckUpdate CheckUpdate::withoutInstaller() const
+{
+    CheckUpdate result(*this);
+    result.url_.clear();
+    result.sha256_.clear();
+    return result;
+}
+
 bool CheckUpdate::operator==(const CheckUpdate &other) const
 {
     return other.version_ == version_ &&

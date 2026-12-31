@@ -37,6 +37,7 @@
 #include "themecontroller.h"
 #include "utils/directorypermissions.h"
 #include "utils/extraconfig.h"
+#include "utils/forkupdates.h"
 #include "utils/hardcodedsettings.h"
 #include "utils/log/categories.h"
 #include "utils/log/multiline_message_logger.h"
@@ -1487,12 +1488,18 @@ void MainWindow::onBottomWindowSharingFeaturesClick()
 
 void MainWindow::onUpdateAppItemClick()
 {
+    if (!fork_updates::kIsOfficialUpdaterEnabled) {
+        return;
+    }
     mainWindowController_->getUpdateAppItem()->setMode(UpdateApp::UpdateAppItem::UPDATE_APP_ITEM_MODE_PROGRESS);
     mainWindowController_->changeWindow(MainWindowController::WINDOW_ID_UPDATE);
 }
 
 void MainWindow::onUpdateWindowAccept()
 {
+    if (!fork_updates::kIsOfficialUpdaterEnabled) {
+        return;
+    }
     downloadRunning_ = true;
     mainWindowController_->getUpdateWindow()->setProgress(0);
     mainWindowController_->getUpdateWindow()->startAnimation();
@@ -2056,7 +2063,11 @@ void MainWindow::onBackendCheckUpdateChanged(const api_responses::CheckUpdate &c
         qCInfo(LOG_BASIC) << "Update available";
         if (!checkUpdateInfo.isSupported())
         {
+            qCWarning(LOG_BASIC) << "The service no longer supports this version, no new connection is made";
             blockConnect_.setNeedUpgrade();
+        }
+        if (!fork_updates::kIsOfficialUpdaterEnabled) {
+            return;  // what is available is Windscribe's own app, not a newer build of the fork
         }
 
         QString betaStr;
@@ -2953,6 +2964,9 @@ void MainWindow::onBackendProtocolStatusChanged(const QVector<types::ProtocolSta
 void MainWindow::onBackendUpdateVersionChanged(uint progressPercent, UPDATE_VERSION_STATE state, UPDATE_VERSION_ERROR error)
 {
     // qDebug() << "Mainwindow::onBackendUpdateVersionChanged: " << progressPercent << ", " << state;
+    if (!fork_updates::kIsOfficialUpdaterEnabled) {
+        return;
+    }
 
     // Only the update window's Cancel asks for a cancel, and it resets the window itself; acting on the late report could
     // reset a download started again since.

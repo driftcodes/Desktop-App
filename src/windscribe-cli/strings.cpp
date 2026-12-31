@@ -1,4 +1,5 @@
 #include "strings.h"
+#include "utils/forkupdates.h"
 
 using namespace wsnet;
 
@@ -232,6 +233,8 @@ QString updateErrorString(UPDATE_VERSION_ERROR error)
         return QString("Update error: the installer signature could not be verified.");
     } else if (error == UPDATE_VERSION_ERROR_START_INSTALLER_FAIL) {
         return QString("Update error: the installer could not be started.");
+    } else if (error == UPDATE_VERSION_ERROR_MANUAL_ONLY) {
+        return QString(fork_updates::kManualUpdateMessage);
     } else if (error == UPDATE_VERSION_ERROR_OTHER_FAIL) {
         return QString("Update error: the installer failed.");
     } else if (error != UPDATE_VERSION_ERROR_NO_ERROR) {

@@ -281,6 +281,28 @@ elseif(WS_BUILD_TYPE STREQUAL "beta")
     set(WINDSCRIBE_IS_BETA ON)
 endif()
 configure_file(src/client/client-common/version/ws_version.h.in "${CMAKE_BINARY_DIR}/generated/version/ws_version.h" @ONLY)
+
+# Shown in About and in the log.
+set(WS_FORK_COMMIT "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" RESULT_VARIABLE WS_GIT_RESULT
+        OUTPUT_VARIABLE WS_GIT_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(WS_GIT_RESULT EQUAL 0)
+        set(WS_FORK_COMMIT "${WS_GIT_COMMIT}")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" status --porcelain --untracked-files=no
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE WS_GIT_CHANGES ERROR_QUIET)
+        if(WS_GIT_CHANGES)
+            string(APPEND WS_FORK_COMMIT "+")
+        endif()
+    endif()
+    # A new commit in the same build folder configures again.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD")
+    endif()
+endif()
+configure_file(src/client/client-common/version/fork_build.h.in "${CMAKE_BINARY_DIR}/generated/version/fork_build.h" @ONLY)
 include_directories("${CMAKE_BINARY_DIR}/generated")
 if(DEV_MODE)
     add_compile_definitions(WINDSCRIBE_DEV_MODE)

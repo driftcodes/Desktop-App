@@ -3,6 +3,7 @@
 #include <QDesktopServices>
 #include <QPainter>
 #include <QSystemTrayIcon>
+#include "utils/forkupdates.h"
 #include "utils/hardcodedsettings.h"
 #include "graphicresources/imageresourcessvg.h"
 #include "languagecontroller.h"
@@ -129,6 +130,8 @@ GeneralWindowItem::GeneralWindowItem(ScalableGraphicsObject *parent, Preferences
     connect(comboBoxUpdateChannel_, &ComboBoxItem::currentItemChanged, this, &GeneralWindowItem::onUpdateChannelItemChanged);
     updateChannelGroup_->addItem(comboBoxUpdateChannel_);
     addItem(updateChannelGroup_);
+    // Windscribe's channels, for its own installers.
+    updateChannelGroup_->setVisible(fork_updates::kIsOfficialUpdaterEnabled);
 
     connect(&LanguageController::instance(), &LanguageController::languageChanged, this, &GeneralWindowItem::onLanguageChanged);
 

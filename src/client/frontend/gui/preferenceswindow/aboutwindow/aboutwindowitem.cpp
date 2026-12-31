@@ -1,7 +1,9 @@
 #include "aboutwindowitem.h"
 #include "languagecontroller.h"
 #include "preferenceswindow/preferencesconst.h"
+#include "utils/forkupdates.h"
 #include "utils/hardcodedsettings.h"
+#include "version/appversion.h"
 
 namespace PreferencesWindow {
 
@@ -9,10 +11,20 @@ AboutWindowItem::AboutWindowItem(ScalableGraphicsObject *parent, Preferences *pr
   : CommonGraphics::BasePage(parent)
 {
     Q_UNUSED(preferences);
-    Q_UNUSED(preferencesHelper);
 
     setFlag(QGraphicsItem::ItemIsFocusable);
     setSpacerHeight(PREFERENCES_MARGIN_Y);
+
+    forkGroup_ = new PreferenceGroup(this);
+    forkLink_ = new LinkItem(forkGroup_, LinkItem::LinkType::EXTERNAL_LINK, "", fork_updates::kProjectUrl);
+    forkGroup_->addItem(forkLink_);
+    versionItem_ = new VersionInfoItem(forkGroup_, QString(), preferencesHelper->buildVersion());
+    versionItem_->setClickable(false);
+    forkGroup_->addItem(versionItem_);
+    commitItem_ = new VersionInfoItem(forkGroup_, QString(), AppVersion::instance().forkCommit());
+    commitItem_->setClickable(false);
+    forkGroup_->addItem(commitItem_);
+    addItem(forkGroup_);
 
     group_ = new PreferenceGroup(this, "", "");
 
@@ -61,6 +73,12 @@ QString AboutWindowItem::caption() const
 
 void AboutWindowItem::onLanguageChanged()
 {
+    forkLink_->setTitle(tr("Unofficial Windscribe fork"));
+    versionItem_->setCaption(tr("Version"));
+    commitItem_->setCaption(tr("Commit"));
+    if (!fork_updates::kIsOfficialUpdaterEnabled) {
+        forkGroup_->setDescription(tr("This build does not update itself. To upgrade, install a newer build of the fork by hand."));
+    }
     statusLink_->setTitle(tr("Status"));
     aboutUsLink_->setTitle(tr("About Us"));
     privacyLink_->setTitle(tr("Privacy Policy"));

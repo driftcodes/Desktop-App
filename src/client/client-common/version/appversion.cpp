@@ -2,6 +2,7 @@
 
 #include <QStringList>
 
+#include "version/fork_build.h"
 #include "version/ws_version.h"
 
 QString AppVersion::version() const
@@ -69,6 +70,11 @@ QString AppVersion::fullVersionString() const
 QString AppVersion::semanticVersionString() const
 {
     return major() + "." + minor() + "." + build();
+}
+
+QString AppVersion::forkCommit() const
+{
+    return WS_FORK_COMMIT;
 }
 
 AppVersion::AppVersion() :

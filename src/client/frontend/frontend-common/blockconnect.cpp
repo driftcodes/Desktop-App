@@ -1,5 +1,6 @@
 #include "blockconnect.h"
 #include <QObject>
+#include "utils/forkupdates.h"
 #include "utils/ws_assert.h"
 
 BlockConnect::BlockConnect() : blockConnect_(CONNECT_NOT_BLOCKED), bNeedUpgrade_(false)
@@ -19,6 +20,9 @@ bool BlockConnect::isBlockedExceedTraffic() const
 QString BlockConnect::message()
 {
     if (bNeedUpgrade_) {
+        if (!fork_updates::kIsOfficialUpdaterEnabled) {
+            return QObject::tr("%1's service no longer supports this version. This is an unofficial build, so it needs a newer, compatible build of the fork, installed by hand. The official installer would replace it.").arg(WS_PRODUCT_NAME);
+        }
         return QObject::tr("Your application version is no longer supported. Please update to continue using %1.").arg(WS_PRODUCT_NAME);
     }
 

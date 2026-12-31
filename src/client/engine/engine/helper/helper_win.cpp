@@ -676,18 +676,6 @@ unsigned long Helper_win::ssidFromInterfaceGUID(const QString &interfaceGUID, QS
     return exitCode;
 }
 
-QString Helper_win::installerStageAndVerify(const QString &srcPath)
-{
-    auto result = sendCommand(HelperCommand::installerStageAndVerify, srcPath.toStdWString());
-    std::wstring stagedPath;
-    bool success = false;
-    deserializeAnswer(result, stagedPath, success);
-    if (!success) {
-        return QString();
-    }
-    return QString::fromStdWString(stagedPath);
-}
-
 void Helper_win::installerCleanupStaged()
 {
     sendCommand(HelperCommand::installerCleanupStaged);

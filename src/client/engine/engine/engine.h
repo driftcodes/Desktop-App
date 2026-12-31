@@ -347,9 +347,11 @@ private slots:
     void updateVersionImpl(qint64 windowHandle);
     void stopUpdateVersionImpl();
     void updateAdvancedParamsImpl();
+#ifndef Q_OS_WIN  // no official updates (see forkupdates.h)
     void onDownloadHelperProgressChanged(uint progressPercent);
     void onDownloadHelperFinished(const DownloadHelper::DownloadState &state);
     void updateRunInstaller(qint32 windowCenterX, qint32 windowCenterY);
+#endif
 #ifdef Q_OS_LINUX
     void onInstallUpdateFinished(int exitCode, QProcess::ExitStatus exitStatus);
 #endif

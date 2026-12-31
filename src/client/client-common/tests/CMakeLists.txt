@@ -135,4 +135,17 @@ if(IS_BUILD_TESTS)
     )
     set_target_properties(settingsvalidation.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(settingsvalidation)
+
+    add_executable(forkupdates.test
+        forkupdates.test.cpp
+        forkupdates.test.h
+    )
+    target_link_libraries(forkupdates.test PRIVATE
+        Qt6::Test frontend-common engine client-common spdlog::spdlog ${OS_SPECIFIC_LIBRARIES})
+    target_include_directories(forkupdates.test PRIVATE
+        ${PROJECT_DIRECTORY}/frontend/frontend-common
+        ${PROJECT_DIRECTORY}/client-common
+    )
+    set_target_properties(forkupdates.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(forkupdates)
 endif(IS_BUILD_TESTS)

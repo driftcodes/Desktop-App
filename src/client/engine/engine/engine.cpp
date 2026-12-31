@@ -53,7 +53,6 @@
 
 #ifdef Q_OS_WIN
     #include <Objbase.h>
-    #include <shellapi.h>
     #include "engine/adaptermetricscontroller_win.h"
     #include "engine/dnsinfo_win.h"
     #include <QHostAddress>
@@ -882,8 +881,10 @@ void Engine::initPart2()
     connect(customConfigs_, &customconfigs::CustomConfigs::changed, this, &Engine::onCustomConfigsChanged);
 
     downloadHelper_ = new DownloadHelper(this, Utils::getPlatformName());
+#ifndef Q_OS_WIN  // there only to remove an installer that the official updater left
     connect(downloadHelper_, &DownloadHelper::finished, this, &Engine::onDownloadHelperFinished);
     connect(downloadHelper_, &DownloadHelper::progressChanged, this, &Engine::onDownloadHelperProgressChanged);
+#endif
 
     bridgeApiManager_ = new BridgeApiManager(this);
     connect(bridgeApiManager_, &BridgeApiManager::ipPinFinished, this, &Engine::onIpPinFinished);
@@ -2134,11 +2135,16 @@ void Engine::onCheckUpdateUpdated(const api_responses::CheckUpdate &checkUpdate)
 {
     qCDebug(LOG_BASIC) << "Received Check Update Answer";
 
+#ifdef Q_OS_WIN
+    // Used only to learn whether the service still supports this version (see forkupdates.h).
+    emit checkUpdateUpdated(checkUpdate.withoutInstaller());
+#else
     installerUrl_ = checkUpdate.url();
     if (checkUpdate.isAvailable()) {
         qCDebug(LOG_BASIC) << "Installer URL: " << installerUrl_;
     }
     emit checkUpdateUpdated(checkUpdate);
+#endif
 }
 
 
@@ -2804,6 +2810,27 @@ void Engine::detectAppropriatePacketSizeImpl()
     }
 }
 
+#ifdef Q_OS_WIN
+// No official installer is downloaded, staged or started, whoever asks (see forkupdates.h): the code
+// that does it is not part of the Windows build.
+void Engine::updateWindowInfoImpl(qint32 windowCenterX, qint32 windowCenterY)
+{
+    Q_UNUSED(windowCenterX);
+    Q_UNUSED(windowCenterY);
+}
+
+void Engine::updateVersionImpl(qint64 windowHandle)
+{
+    Q_UNUSED(windowHandle);
+    qCInfo(LOG_BASIC) << "An update was asked for, refused: this build is upgraded by hand";
+    // Reported, or whoever asked would wait on it forever.
+    emit updateVersionChanged(0, UPDATE_VERSION_STATE_DONE, UPDATE_VERSION_ERROR_MANUAL_ONLY);
+}
+
+void Engine::stopUpdateVersionImpl()
+{
+}
+#else
 void Engine::updateWindowInfoImpl(qint32 windowCenterX, qint32 windowCenterY)
 {
     if (installerPath_ != "" && lastDownloadProgress_ == 100)
@@ -2855,6 +2882,8 @@ void Engine::stopUpdateVersionImpl()
     }
 }
 
+#endif // Q_OS_WIN
+
 void Engine::updateAdvancedParamsImpl()
 {
     // The ExtraConfig connection is made in the constructor, so a watcher event can land here before
@@ -2883,6 +2912,7 @@ void Engine::updateAdvancedParamsImpl()
     WSNet::instance()->advancedParameters()->setSuppressBridgeApiTokenRequest(ExtraConfig::instance().getSuppressApiToken());
 }
 
+#ifndef Q_OS_WIN
 void Engine::onDownloadHelperProgressChanged(uint progressPercent)
 {
     if (lastDownloadProgress_ != progressPercent)
@@ -2911,28 +2941,7 @@ void Engine::onDownloadHelperFinished(const DownloadHelper::DownloadState &state
     }
     qCInfo(LOG_DOWNLOADER) << "Successful download";
 
-#ifdef Q_OS_WIN
-
-    // Stage the installer to a protected, non-user-writable location (under Program Files)
-    // and verify its signature there. This closes the TOCTOU window between signature
-    // verification and the subsequent ShellExecuteEx(runas) launch: an attacker running as
-    // the same user cannot replace the file once it lives in an Admins-only directory.
-    // Persist the cleanup flag *before* invoking the helper so a crash inside the helper
-    // (or between IPC return and any subsequent work) still results in cleanup on the next
-    // engine init. If staging fails, the flag stays set — the next stage call wipes the
-    // entire update dir anyway, so a leftover flag is self-healing rather than a leak.
-    QSettings().setValue("engine/pendingInstallerCleanup", true);
-    const QString stagedPath = helper_->installerStageAndVerify(installerPath_);
-    QFile::remove(installerPath_);
-    if (stagedPath.isEmpty())
-    {
-        qCInfo(LOG_AUTO_UPDATER) << "Failed to stage/verify installer";
-        emit updateVersionChanged(0, UPDATE_VERSION_STATE_DONE, UPDATE_VERSION_ERROR_SIGN_FAIL);
-        return;
-    }
-    installerPath_ = stagedPath;
-    qCInfo(LOG_AUTO_UPDATER) << "Installer signature valid";
-#elif defined Q_OS_MACOS
+#ifdef Q_OS_MACOS
 
     // Hand the downloaded DMG straight to the helper, which verifies the whole image's signature and
     // extracts the installer from a read-only mount as root. Extracting to a user-writable temp first
@@ -2985,39 +2994,7 @@ void Engine::onDownloadHelperFinished(const DownloadHelper::DownloadState &state
 
 void Engine::updateRunInstaller(qint32 windowCenterX, qint32 windowCenterY)
 {
-#ifdef Q_OS_WIN
-    std::wstring installerPath = installerPath_.toStdWString();
-
-    QString installerArgString{ "-update" };
-    if (windowCenterX != INT_MAX && windowCenterY != INT_MAX) {
-        installerArgString.append(QString(" -center %1 %2").arg(windowCenterX).arg(windowCenterY));
-    }
-    std::wstring installerArgs = installerArgString.toStdWString();
-
-    SHELLEXECUTEINFO shExInfo;
-    memset(&shExInfo, 0, sizeof(shExInfo));
-    shExInfo.cbSize = sizeof(shExInfo);
-    shExInfo.fMask = SEE_MASK_DEFAULT;
-    shExInfo.lpVerb = L"runas";                // Operation to perform
-    shExInfo.lpFile = installerPath.c_str();       // Application to start
-    shExInfo.lpParameters = installerArgs.c_str();  // Additional parameters
-    shExInfo.nShow = SW_SHOW;
-    if (guiWindowHandle_ != 0) {
-        shExInfo.hwnd = (HWND)guiWindowHandle_;
-    }
-
-    if (!ShellExecuteEx(&shExInfo)) {
-        DWORD lastError = GetLastError();
-        qCCritical(LOG_AUTO_UPDATER) << "Can't start installer: errorCode = " << lastError;
-        QFile::remove(installerPath_);
-        // ERROR_CANCELLED is the user declining the UAC prompt.
-        emit updateVersionChanged(0, UPDATE_VERSION_STATE_DONE,
-                                  lastError == ERROR_CANCELLED ? UPDATE_VERSION_ERROR_ELEVATION_DECLINED
-                                                               : UPDATE_VERSION_ERROR_START_INSTALLER_FAIL);
-        return;
-    }
-
-#elif defined Q_OS_MACOS
+#ifdef Q_OS_MACOS
     QString additionalArgs;
     if (windowCenterX != INT_MAX && windowCenterY != INT_MAX) {
         additionalArgs.append(QString("-center %1 %2").arg(windowCenterX).arg(windowCenterY));
@@ -3090,6 +3067,8 @@ void Engine::onInstallUpdateFinished(int exitCode, QProcess::ExitStatus exitStat
     emit updateVersionChanged(0, UPDATE_VERSION_STATE_DONE, err);
 }
 #endif
+
+#endif // !Q_OS_WIN
 
 void Engine::onEmergencyConnectionConnected()
 {
