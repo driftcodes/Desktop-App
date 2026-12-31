@@ -33,6 +33,9 @@ public:
 
     // Asked before every round of measurements: whether ICMP may be used now (ping_policy). Not set: always.
     void setIcmpAllowed(std::function<bool()> isIcmpAllowed);
+    // ICMP is not allowed any more: the answers of the pings under way are not used, and these targets can be measured
+    // again when it is (or over HTTP). That none leaves any more is wsnet's part (WSNetPingManager::setIcmpAllowed).
+    void cancelIcmpPings();
 
     void updateIps(const QVector<PingIpInfo> &ips);
     void clearIps();
@@ -43,6 +46,10 @@ public:
 
 signals:
     void pingInfoChanged(const QString &ip, int timems);
+
+protected:
+    // tests replace it
+    virtual void sendPing(const PingIpInfo &ipInfo, wsnet::PingType pingType, wsnet::WSNetPingCallback callback);
 
 private slots:
     void onPingTimer();
@@ -65,6 +72,8 @@ private:
         qint64 iterationTime;
         bool latestPingFailed;
         bool nowPinging;
+        bool isIcmpPing = false;   // the one under way
+        quint64 pingId = 0;        // the one under way; the answer to another one is not used
         int failedPingsInRow;
         qint64 nextTimeForFailedPing;
         int curDelayForFailedPing = MIN_DELAY_FOR_FAILED_IN_ROW_PINGS;
@@ -100,13 +109,15 @@ private:
     bool isLogPings_;
     bool isUseIcmpPings_;
     std::function<bool()> isIcmpAllowed_;
+    quint64 lastPingId_ = 0;
 
     // IPs to update when in disconnected state. hasPendingIps_ tells an update to an empty list
     // (e.g. clearIps() while connected) apart from no update at all.
     QVector<PingIpInfo> pendingIps_;
     bool hasPendingIps_ = false;
 
-    void onPingFinished(const std::string &ip, bool isSuccess, std::int32_t timeMs, bool isFromDisconnectedVpnState);
+    void startPing(PingIpState &state, wsnet::PingType pingType);
+    void onPingFinished(quint64 pingId, const std::string &ip, bool isSuccess, std::int32_t timeMs, bool isFromDisconnectedVpnState);
 
     // Process location updates when disconnected
     void processLocationUpdate(const QVector<PingIpInfo> &ips);

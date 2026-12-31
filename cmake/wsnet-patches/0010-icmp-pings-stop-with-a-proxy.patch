@@ -1,0 +1,102 @@
+diff --git a/include/wsnet/WSNetPingManager.h b/include/wsnet/WSNetPingManager.h
+index f1861a0..63a737a 100644
+--- a/include/wsnet/WSNetPingManager.h
++++ b/include/wsnet/WSNetPingManager.h
+@@ -25,6 +25,11 @@ public:
+     // pingType: 0 - HTTP, 1 - ICMP
+     virtual std::shared_ptr<WSNetCancelableCallback> ping(const std::string &ip, const std::string &hostname,
+                                                           PingType pingType, WSNetPingCallback callback) = 0;
++
++    // An ICMP ping goes directly to its address, past a proxy. Not allowed: when this returns none is sent any more; the
++    // ones that wait for their turn, and new ones, end as failed without being sent. Those sent before (one packet each)
++    // end as usual. HTTP pings are requests like any other and are not affected. Allowed at the start.
++    virtual void setIcmpAllowed(bool isAllowed) = 0;
+ };
+ 
+ } // namespace wsnet
+diff --git a/src/pingmanager/pingmanager.cpp b/src/pingmanager/pingmanager.cpp
+index 9dc239c..6ab2e0c 100644
+--- a/src/pingmanager/pingmanager.cpp
++++ b/src/pingmanager/pingmanager.cpp
+@@ -68,15 +68,43 @@ std::shared_ptr<WSNetCancelableCallback> PingManager::ping(const std::string &ip
+     return callbackFunc;
+ }
+ 
++void PingManager::setIcmpAllowed(bool isAllowed)
++{
++    // Under the lock that sending takes too: once this returns nothing is about to be sent.
++    std::lock_guard locker(mutex_);
++    if (isIcmpAllowed_ == isAllowed) {
++        return;
++    }
++    isIcmpAllowed_ = isAllowed;
++    if (!isAllowed) {
++        g_logger->info("PingManager: ICMP pings are not allowed now, {} waiting ones are dropped", queue_.size());
++        dropQueue();
++    }
++}
++
++void PingManager::dropQueue()
++{
++    while (!queue_.empty()) {
++        map_[queue_.front()]->setIsFromDisconnectedVpnState(!connectState_->isVPNConnected());
++        finishPing(queue_.front(), false);
++        queue_.pop();
++    }
++}
++
+ void PingManager::onPingMethodFinished(std::uint64_t id)
++{
++    finishPing(id, true);
++}
++
++void PingManager::finishPing(std::uint64_t id, bool isSent)
+ {
+     // Executing in thread pool to eliminate deadlocks
+-    boost::asio::post(io_context_, [this, id] {
++    boost::asio::post(io_context_, [this, id, isSent] {
+         std::lock_guard locker(mutex_);
+         auto it = map_.find(id);
+         assert(it != map_.end());
+ 
+-        if (it->second->isParallelPing()) {
++        if (isSent && it->second->isParallelPing()) {
+             curParallelPings_--;
+             assert(curParallelPings_ >= 0);
+         }
+@@ -108,6 +136,10 @@ IPingMethod *PingManager::createPingMethod(std::uint64_t id, const std::string &
+ 
+ void PingManager::processNextPingsInQueue()
+ {
++    if (!isIcmpAllowed_) {
++        dropQueue();
++        return;
++    }
+     while (curParallelPings_ < MAX_PARALLEL_PINGS && !queue_.empty()) {
+         auto id = queue_.front();
+         curParallelPings_++;
+diff --git a/src/pingmanager/pingmanager.h b/src/pingmanager/pingmanager.h
+index 2fe409e..7df5424 100644
+--- a/src/pingmanager/pingmanager.h
++++ b/src/pingmanager/pingmanager.h
+@@ -28,6 +28,7 @@ public:
+ 
+     std::shared_ptr<WSNetCancelableCallback> ping(const std::string &ip, const std::string &hostname,
+                                                   PingType pingType, WSNetPingCallback callback) override;
++    void setIcmpAllowed(bool isAllowed) override;
+ 
+ private:
+     boost::asio::io_context &io_context_;
+@@ -51,9 +52,11 @@ private:
+ 
+     static constexpr int MAX_PARALLEL_PINGS = 10;
+     int curParallelPings_ = 0;
+-
++    bool isIcmpAllowed_ = true;
+ 
+     void onPingMethodFinished(std::uint64_t id);
++    void finishPing(std::uint64_t id, bool isSent);
++    void dropQueue();
+     IPingMethod *createPingMethod(std::uint64_t id, const std::string &ip, const std::string &hostname, PingType pingType, PingFinishedCallback callback);
+     void processNextPingsInQueue();
+ };

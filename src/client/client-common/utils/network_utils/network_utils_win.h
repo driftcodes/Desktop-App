@@ -15,6 +15,24 @@ namespace NetworkUtils_win
     // Virtual adapters, such as the host adapter of a Hyper-V switch, are never offered for MAC spoofing.
     QVector<types::NetworkInterface> spoofableNetworkInterfaces(const QVector<types::NetworkInterface> &networkInterfaces);
     bool pingWithMtu(const QString &url, int mtu);
+
+    // The same in two steps, so that it can be ended meanwhile: ping.exe with one packet, started by the constructor.
+    class MtuPing
+    {
+    public:
+        MtuPing(const QString &url, int mtu);
+        ~MtuPing();
+        MtuPing(const MtuPing &) = delete;
+        MtuPing &operator=(const MtuPing &) = delete;
+        bool waitForAnswer();
+        // May be called from another thread. The process has ended when it returns.
+        void stop();
+
+    private:
+        void *process_ = nullptr;
+        void *output_ = nullptr;
+    };
+
     QString getLocalIP();
     QString getRoutingTable();
 

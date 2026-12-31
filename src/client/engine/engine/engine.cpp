@@ -868,6 +868,7 @@ void Engine::initPart2()
 
     keepAliveManager_ = new KeepAliveManager(this, connectStateController_);
     keepAliveManager_->setEnabled(engineSettings_.isKeepAliveEnabled());
+    updateDirectProbes();  // a proxy may be set since before; what is created above does not know it yet
 
     // Left at defaults (auto mode): no ctrld and no custom DNS during emergency connect; the macOS
     // system DNS restore still works.
@@ -1065,7 +1066,6 @@ void Engine::checkHelperProtection()
     confirmFirewallOnIfDone(hasReport, report);
     reconnectIfRestoreConfirmed();
     updateProtectionState();
-}
     if (hasReport && !isRestoreScheduled_ && !isRecoveringHelperConnection_) {
         checkDnsProxyRestriction(false);
     }
@@ -1084,6 +1084,7 @@ void Engine::checkDnsProxyRestriction(bool isRecoveryOver)
     if (!connectionManager_->reconnect()) {
         qCWarning(LOG_CONNECTION) << "No dialed connector to reconnect";
     }
+}
 
 void Engine::confirmFirewallOffIfDone(bool hasReport, const ProtectionReport &report)
 {
@@ -1245,10 +1246,10 @@ void Engine::restoreHelperState(const std::string &instanceId)
         qCCritical(LOG_BASIC) << "This client's state could not be confirmed in the helper; protection not confirmed";
     }
     updateProtectionState();
-}
     if (!isRestoreScheduled_) {
         checkDnsProxyRestriction(true);
     }
+}
 #endif
 
 void Engine::onInitializeHelper(INIT_HELPER_RET ret)
@@ -2415,7 +2416,7 @@ void Engine::onConnectionManagerConnected()
     // The app's own traffic from here on (F5: in a proxied session never directly, see session_traffic).
     session_traffic::onTunnelUp(*WSNet::instance()->httpNetworkManager(), *WSNet::instance()->dnsResolver(), DnsServersConfiguration::instance(),
                                 requestProxySettings(), connectionManager_->getVpnAdapterInfo());
-    keepAliveManager_->setTunnelLookupsOnly(isProxiedSession());
+    keepAliveManager_->setTunnelLookupsOnly(isProxiedSession() || isAnyProxySelected());
 
     terminateSockets();
 
@@ -4458,6 +4459,7 @@ void Engine::applyEngineTrafficProxy()
     // RequestProxySettings); a preference change reaches it when the session ends.
     const auto update = login_proxy::applyEffectiveProxy(requestProxySettings_, sessionLoginRecovery_,
                                                          ProxyServerController::instance().getCurrentProxySettings());
+    updateDirectProbes();
     if (update) {
         // First: nothing of a login started under the old settings goes out under the new ones.
         const bool isLoginEnded = endLoginBeforeProxyChange();
@@ -4493,8 +4495,15 @@ bool Engine::isAnyProxySelected() const
                                                        ProxyServerController::instance().getCurrentProxySettings().option());
 }
 
+void Engine::updateDirectProbes()
+{
+    session_traffic::applyDirectProbes(*WSNet::instance()->pingManager(), packetSizeController_, keepAliveManager_, locationsModel_,
+                                       isAnyProxySelected(), requestProxySettings().isProxyEnabled());
+}
+
 void Engine::updateDiagnosticProxyState()
 {
+    updateDirectProbes();
     if (connectivityDiagnostic_) {
         // Its comparison lookups use the system's DNS: with encrypted App Internal DNS they would show the
         // names that the setting hides.

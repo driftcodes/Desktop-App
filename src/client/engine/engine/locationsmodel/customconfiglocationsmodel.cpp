@@ -27,7 +27,7 @@ void CustomConfigLocationsModel::setCustomConfigs(const QVector<QSharedPointer<c
     // todo: check if configs actually changed
     // todo: dns-resolver cache
 
-    ++lookupGeneration_;
+    cancelLookups();
     customConfigs_ = customConfigs;
     QStringList hostnamesForResolve;
     // fill pingInfos_ array
@@ -112,7 +112,17 @@ void CustomConfigLocationsModel::lookUp(const QString &hostname)
     // Custom configs may legitimately point at v6-only or dual-stack hostnames. Ask for
     // both families so we can surface a clear warning when only IPv6 is returned; the
     // VPN data path is still IPv4-only — see onDnsRequestFinished().
-    WSNet::instance()->dnsResolver()->lookup(hostname.toStdString(), 0, IpFamily::kBoth, callback);
+    lookups_.push_back(WSNet::instance()->dnsResolver()->lookup(hostname.toStdString(), 0, IpFamily::kBoth, callback));
+}
+
+void CustomConfigLocationsModel::cancelLookups()
+{
+    ++lookupGeneration_;
+    for (const auto &lookup : std::exchange(lookups_, {})) {
+        if (lookup) {
+            lookup->cancel();
+        }
+    }
 }
 
 void CustomConfigLocationsModel::onDnsSettingChanged()
@@ -132,6 +142,7 @@ void CustomConfigLocationsModel::setDirectProbesAllowed(bool allowed)
     }
     directProbesAllowed_ = allowed;
     if (!allowed) {
+        cancelLookups();
         pingManager_.clearIps();
         emit whitelistIpsChanged(QStringList());
     } else if (!customConfigs_.isEmpty()) {
@@ -142,7 +153,7 @@ void CustomConfigLocationsModel::setDirectProbesAllowed(bool allowed)
 
 void CustomConfigLocationsModel::clear()
 {
-    ++lookupGeneration_;
+    cancelLookups();
     customConfigs_.clear();
     pingInfos_.clear();
     pingManager_.clearIps();

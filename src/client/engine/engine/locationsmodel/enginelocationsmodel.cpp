@@ -45,6 +45,17 @@ void LocationsModel::onDnsSettingChanged()
     customConfigLocationsModel_->onDnsSettingChanged();
 }
 
+void LocationsModel::cancelIcmpPings()
+{
+    apiLocationsModel_->cancelIcmpPings();
+    customConfigLocationsModel_->cancelIcmpPings();
+}
+
+void LocationsModel::cancelCustomConfigLookups()
+{
+    customConfigLocationsModel_->cancelLookups();
+}
+
 void LocationsModel::setIcmpAllowed(const std::function<bool()> &isIcmpAllowed)
 {
     apiLocationsModel_->setIcmpAllowed(isIcmpAllowed);

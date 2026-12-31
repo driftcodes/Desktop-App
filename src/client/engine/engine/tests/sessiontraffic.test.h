@@ -19,6 +19,13 @@ private slots:
     void testDnsSettingChangedWhileConnected();
     void testKeepAlive_data();
     void testKeepAlive();
+    void testDirectProbesFollowTheProxy();
+    void testLocationPingsStopWithAProxy();
+    void testPacketSizeDetection();
+    void testPacketSizeDetectionStopsWithAProxy_data();
+    void testPacketSizeDetectionStopsWithAProxy();
+    void testPacketSizeDetectionStoppedBeforeItStarts();
+    void testPacketSizePingProcess();
     void testMyIpNotAskedThroughProxyWhileConnected();
     void testTunnelTestReport();
     void testEngineLeavesTheProxyNowhereElse();

@@ -9,7 +9,8 @@
 #                      (HTTP CONNECT and SOCKS5): the first login and signup of a new installation;
 #   dns_tests          the resolver and DNS over HTTPS, against servers of its own;
 #   tunnel_tests       requests and lookups that may only use the VPN tunnel while a proxy is in use;
-#   retirement_tests   direct connections end when a proxy comes into use.
+#   retirement_tests   direct connections end when a proxy comes into use;
+#   ping_tests         and no ICMP ping is sent any more, waiting ones included.
 # Needs: Visual Studio 2022 (vcvars64.bat), the vcpkg tree the app is built with (boost, spdlog, fmt,
 # rapidjson, skyr-url, OpenSSL, libcurl, ADVobfuscator).
 #
@@ -85,6 +86,11 @@ $tunnel = @(
     "$w\utils\persistentsettings.cpp",
     "$w\utils\urlquery_utils.cpp"
 )
+$ping = @(
+    "$w\pingmanager\pingmanager.cpp",
+    "$w\pingmanager\pingmethod_http.cpp",
+    "$w\pingmanager\eventcallbackmanager_win.cpp"
+)
 $includes = @("$here\stub", $w, "$w\failover", "$w\api", "$WsnetSrc\include\wsnet", "$WsnetSrc\include", "$Vcpkg\include", "$repo\src\client\engine",
               "$repo\src\client\client-common", "$repo\src\client\frontend\frontend-common\backend",
               "$Vcpkg\include\Qt6", "$Vcpkg\include\Qt6\QtCore") |
@@ -101,6 +107,8 @@ foreach ($test in @(
         @{ Name = 'tunnel_tests'; Sources = @("$here\tunnel_only.test.cpp") + $http + $dns + $tunnel
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
         @{ Name = 'retirement_tests'; Sources = @("$here\connection_retirement.test.cpp") + $http + $dns
+           Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
+        @{ Name = 'ping_tests'; Sources = @("$here\ping_policy.test.cpp") + $ping + $http + $dns
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
         @{ Name = 'login_tests'; Sources = @("$here\proxied_login.test.cpp") + $common + $certificate + $http
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') })) {

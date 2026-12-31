@@ -25,6 +25,9 @@ public:
     void onDnsSettingChanged();
     // See PingManager::setIcmpAllowed.
     void setIcmpAllowed(const std::function<bool()> &isIcmpAllowed);
+    // See PingManager::cancelIcmpPings and CustomConfigLocationsModel::cancelLookups.
+    void cancelIcmpPings();
+    void cancelCustomConfigLookups();
     void clear();
 
     QSharedPointer<BaseLocationInfo> getMutableLocationInfoById(const LocationID &locationId);

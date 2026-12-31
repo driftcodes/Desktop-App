@@ -31,6 +31,10 @@ public:
     // App Internal DNS was changed: the addresses found with the previous setting are looked up again.
     void onDnsSettingChanged();
     void setIcmpAllowed(std::function<bool()> isIcmpAllowed) { pingManager_.setIcmpAllowed(std::move(isIcmpAllowed)); }
+    void cancelIcmpPings() { pingManager_.cancelIcmpPings(); }
+    // Stops the lookups under way: no question of theirs is sent any more, nor an answer used. Followed by
+    // setDirectProbesAllowed(false).
+    void cancelLookups();
 
     QSharedPointer<BaseLocationInfo> getMutableLocationInfoById(const LocationID &locationId);
 
@@ -77,7 +81,7 @@ private:
     QVector<QSharedPointer<const customconfigs::ICustomConfig>> customConfigs_;
     bool directProbesAllowed_ = true;
     int lookupGeneration_ = 0;  // the answers to an earlier one are not used
-
+    std::vector<std::shared_ptr<wsnet::WSNetCancelableCallback>> lookups_;  // of this generation
 
     bool isAllResolved() const;
     void startPingAndWhitelistIps();

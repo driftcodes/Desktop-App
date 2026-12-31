@@ -31,6 +31,16 @@ void PingManager::setIcmpAllowed(std::function<bool()> isIcmpAllowed)
     isIcmpAllowed_ = std::move(isIcmpAllowed);
 }
 
+void PingManager::cancelIcmpPings()
+{
+    for (PingIpState &state : ips_) {
+        if (state.nowPinging && state.isIcmpPing) {
+            state.nowPinging = false;
+            state.pingId = 0;
+        }
+    }
+}
+
 void PingManager::updateIps(const QVector<PingIpInfo> &ips)
 {
     addLog("PingManager::updateIps", "update ips:" + QString::number(ips.count()));
@@ -127,38 +137,45 @@ void PingManager::onPingTimer()
 
         if (pni.latestPingFailed) {
             if (pni.nextTimeForFailedPing == 0 || QDateTime::currentMSecsSinceEpoch() >= pni.nextTimeForFailedPing) {
-                pni.nowPinging = true;
                 addLog("PingManager::onPingTimer", "start ping because latest ping failed: " + it.key());
-                WSNet::instance()->pingManager()->ping(pni.ipInfo.ip.toStdString(), pni.ipInfo.hostname.toStdString(), pingType,
-                   [this](const std::string &ip, bool isSuccess, std::int32_t timeMs, bool isFromDisconnectedVpnState) {
-                       QMetaObject::invokeMethod(this, [this, ip, isSuccess, timeMs, isFromDisconnectedVpnState] { // NOLINT: false positive for memory leak
-                           onPingFinished(ip, isSuccess, timeMs, isFromDisconnectedVpnState);
-                    });
-                });
+                startPing(pni, pingType);
             }
         } else if (pni.iterationTime != pingStorage_.currentIterationTime()) {
             addLog("PingManager::onPingTimer", QString::fromLatin1("ping new node: %1 (%2 - %3)").arg(pni.ipInfo.ip, pni.ipInfo.city, pni.ipInfo.nick));
-            pni.nowPinging = true;
-            WSNet::instance()->pingManager()->ping(pni.ipInfo.ip.toStdString(), pni.ipInfo.hostname.toStdString(), pingType,
-                                                   [this](const std::string &ip, bool isSuccess, std::int32_t timeMs, bool isFromDisconnectedVpnState) {
-                                                       QMetaObject::invokeMethod(this, [this, ip, isSuccess, timeMs, isFromDisconnectedVpnState] { // NOLINT: false positive for memory leak
-                                                           onPingFinished(ip, isSuccess, timeMs, isFromDisconnectedVpnState);
-                                                       });
-                                                   });
+            startPing(pni, pingType);
         }
     }
 }
 
-void PingManager::onPingFinished(const std::string &ip, bool isSuccess, int32_t timeMs, bool isFromDisconnectedVpnState)
+void PingManager::sendPing(const PingIpInfo &ipInfo, wsnet::PingType pingType, wsnet::WSNetPingCallback callback)
+{
+    WSNet::instance()->pingManager()->ping(ipInfo.ip.toStdString(), ipInfo.hostname.toStdString(), pingType, std::move(callback));
+}
+
+void PingManager::startPing(PingIpState &state, wsnet::PingType pingType)
+{
+    const quint64 pingId = ++lastPingId_;
+    state.nowPinging = true;
+    state.isIcmpPing = pingType == wsnet::PingType::kIcmp;
+    state.pingId = pingId;
+    sendPing(state.ipInfo, pingType, [this, pingId](const std::string &ip, bool isSuccess, std::int32_t timeMs, bool isFromDisconnectedVpnState) {
+        QMetaObject::invokeMethod(this, [this, pingId, ip, isSuccess, timeMs, isFromDisconnectedVpnState] { // NOLINT: false positive for memory leak
+            onPingFinished(pingId, ip, isSuccess, timeMs, isFromDisconnectedVpnState);
+        });
+    });
+}
+
+void PingManager::onPingFinished(quint64 pingId, const std::string &ip, bool isSuccess, int32_t timeMs, bool isFromDisconnectedVpnState)
 {
     Q_UNUSED(isFromDisconnectedVpnState);
     QString ipStr = QString::fromStdString(ip);
 
     auto itNode = ips_.find(ipStr);
-    if (itNode == ips_.end()) {
+    if (itNode == ips_.end() || itNode->pingId != pingId) {
         return;
     }
     itNode->nowPinging = false;
+    itNode->pingId = 0;  // one answer
 
     // Note: we only issue ping requests in the disconnected state.  However, it is possible we transitioned to the
     // connecting/connected state between the time the ping request was issued to PingHost and when it was executed.

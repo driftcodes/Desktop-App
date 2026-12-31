@@ -481,13 +481,78 @@ bool NetworkUtils_win::isInterfaceSpoofed(int interfaceIndex)
 
 bool NetworkUtils_win::pingWithMtu(const QString &url, int mtu)
 {
-    const QString cmd = WinUtils::getSystemDir() + QString("\\ping.exe");
-    const QString params = QString(" -n 1 -l %1 -f %2").arg(mtu).arg(url);
-    QString result = WinUtils::executeBlockingCmd(cmd + params, params, 1000).trimmed();
-    if (result.contains("bytes=")) {
-        return true;
+    return MtuPing(url, mtu).waitForAnswer();
+}
+
+NetworkUtils_win::MtuPing::MtuPing(const QString &url, int mtu)
+{
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE readEnd = nullptr;
+    HANDLE writeEnd = nullptr;
+    if (!::CreatePipe(&readEnd, &writeEnd, &sa, 0)) {
+        qCCritical(LOG_BASIC) << "MtuPing: CreatePipe failed:" << ::GetLastError();
+        return;
     }
-    return false;
+    ::SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFO si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdError = writeEnd;
+    si.hStdOutput = writeEnd;
+    PROCESS_INFORMATION pi = {};
+    const QString exe = WinUtils::getSystemDir() + "\\ping.exe";
+    std::wstring cmd = QString("\"%1\" -n 1 -l %2 -f %3").arg(exe).arg(mtu).arg(url).toStdWString();
+    if (::CreateProcess(exe.toStdWString().c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS, nullptr,
+                        nullptr, &si, &pi)) {
+        process_ = pi.hProcess;
+        output_ = readEnd;
+        ::CloseHandle(pi.hThread);
+    } else {
+        qCCritical(LOG_BASIC) << "MtuPing: CreateProcess failed:" << ::GetLastError();
+        ::CloseHandle(readEnd);
+    }
+    ::CloseHandle(writeEnd);
+}
+
+NetworkUtils_win::MtuPing::~MtuPing()
+{
+    stop();
+    if (process_) {
+        ::CloseHandle(process_);
+    }
+    if (output_) {
+        ::CloseHandle(output_);
+    }
+}
+
+bool NetworkUtils_win::MtuPing::waitForAnswer()
+{
+    // It gives up by itself after 4 s.
+    if (!process_ || ::WaitForSingleObject(process_, 10000) != WAIT_OBJECT_0) {
+        return false;
+    }
+    QByteArray output;
+    DWORD available = 0;
+    while (::PeekNamedPipe(output_, nullptr, 0, nullptr, &available, nullptr) && available > 0) {
+        char buf[1024];
+        DWORD count = 0;
+        if (!::ReadFile(output_, buf, sizeof(buf), &count, nullptr) || count == 0) {
+            break;
+        }
+        output.append(buf, static_cast<qsizetype>(count));
+    }
+    return output.contains("bytes=");
+}
+
+void NetworkUtils_win::MtuPing::stop()
+{
+    if (process_ && ::WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) {
+        ::TerminateProcess(process_, 1);
+        ::WaitForSingleObject(process_, 5000);
+    }
 }
 
 void NetworkUtils_win::getAdapterIpAndPrefix(unsigned long ifIndex, QString &outIp, int &outPrefix)

@@ -319,6 +319,16 @@ left the login marked as running, so a later change of the proxy "stopped" a log
 - Such an answer, or one that cannot be read, ends the login and signup in `ApiResourcesManager`. A token or a captcha
   keeps it running, and an answer to an earlier attempt does not end a later one.
 
+## 0010-icmp-pings-stop-with-a-proxy.patch
+
+Review of the corrections to build #43: ten ICMP pings run at once and the rest waits. Each answer sent the next one, also
+when a proxy had come into use meanwhile. Cancelling a ping's callback does not take it out of the queue.
+
+- `WSNetPingManager::setIcmpAllowed(false)`: when it returns no ICMP ping is sent any more. Those that wait, and new ones,
+  end as failed without being sent; each callback is still called. It is checked where a ping is sent, under one lock with
+  the setting. The at most ten sent before (one packet each) end as usual. HTTP pings are not affected.
+- `setIcmpAllowed(true)`: new pings are sent again; the dropped ones do not come back.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
@@ -330,7 +340,8 @@ with the whole HTTP layer through a proxy of its own on 127.0.0.1, HTTP CONNECT 
 DNS-over-HTTPS server, a proxy and a counting plain DNS server of its own (`encrypted_dns.test.cpp`, 0004 to 0006;
 `dns_tests.exe --live` asks the four real services that the app offers;
 0007 in `tunnel_only.test.cpp` and 0008 in `connection_retirement.test.cpp`, with web, DNS and proxy servers of their own
-on several addresses of 127/8, which stand for the tunnel's and the computer's own; 0009 in `proxied_login.test.cpp`).
+on several addresses of 127/8, which stand for the tunnel's and the computer's own; 0009 in `proxied_login.test.cpp`;
+0010 in `ping_policy.test.cpp`, with an ICMP method of its own that sends nothing).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)

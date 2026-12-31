@@ -425,6 +425,9 @@ private:
     // Tells the connectivity diagnostic whether it may send its network probes (not while a proxy is
     // selected; connectivitydiagnostic/diagnosticprobepolicy.h).
     void updateDiagnosticProxyState();
+    // Pings, and the names looked up for them, go out directly: none while a proxy is selected. Those under way or waiting
+    // for their turn are stopped when this returns.
+    void updateDirectProbes();
     // Gives wsnet the DNS that App Internal DNS stands for in the current state (DnsServersConfiguration).
     void applyDnsServers();
     // What the user is told with "no API connectivity" when the cause is known, else empty.
@@ -492,11 +495,11 @@ private:
     QElapsedTimer lostHelperConnectionTimer_;
     void startProtectionCheck();
     void checkHelperProtection();
+    // ctrld in a session through a proxy: see firewall_policy::mustStopDnsProxy().
+    void checkDnsProxyRestriction(bool isRecoveryOver);
     void scheduleRestore(const std::string &instanceId, int delayMs);
     void restoreHelperState(const std::string &instanceId);
     void probeLostHelper();
-    // ctrld in a session through a proxy: see firewall_policy::mustStopDnsProxy().
-    void checkDnsProxyRestriction(bool isRecoveryOver);
     // Phase 2.1 F1: asked by the connection manager at a tunnel loss and when the attempt gate refuses:
     // the helper is probed at once; one that does not answer starts its recovery now. true: the helper
     // is restarting (protection_report::isHelperRestarting).

@@ -75,6 +75,35 @@ void onTunnelDown(Http &http, Resolver &resolver, DnsServersConfiguration &dns, 
     dns.applyTo(resolver);
 }
 
+// What measures the way to a server goes out directly: ICMP pings (Windows and wsnet know no proxy for them), the packet size
+// detection, and the lookups of imported profiles' servers. Called with every change of a proxy setting, before anything uses
+// the new one. When it returns nothing of the kind is sent any more, whatever was waiting for its turn included; without a
+// proxy new ones start.
+// icmp: wsnet's WSNetPingManager; packetSize, keepAlive, locations: the engine's PacketSizeController, KeepAliveManager and
+// LocationsModel, null before they are created (tests: recorders).
+// isAnyProxySelected: in the settings, or used by the session. isProxied: the requests use one now.
+template <typename Icmp, typename PacketSize, typename KeepAlive, typename Locations>
+void applyDirectProbes(Icmp &icmp, PacketSize *packetSize, KeepAlive *keepAlive, Locations *locations, bool isAnyProxySelected, bool isProxied)
+{
+    icmp.setIcmpAllowed(!isAnyProxySelected);
+    if (packetSize) {
+        packetSize->setDetectionAllowed(!isAnyProxySelected);
+    }
+    if (!isAnyProxySelected) {
+        return;
+    }
+    if (keepAlive) {
+        // Until the next connection: it has no address to ping without a lookup of its own.
+        keepAlive->setTunnelLookupsOnly(true);
+    }
+    if (locations) {
+        locations->cancelIcmpPings();
+        if (isProxied) {
+            locations->cancelCustomConfigLookups();
+        }
+    }
+}
+
 // How the exit address of the connected VPN may be found out.
 enum class ExitCheck {
     kMyIpRequest,  // the API's my-ip request, as upstream
