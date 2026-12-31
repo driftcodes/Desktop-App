@@ -291,6 +291,7 @@ signals:
 
     void splitTunnelingStartFailed(SPLIT_TUNNEL_START_FAIL_REASON reason = SPLIT_TUNNEL_START_FAIL_REASON_DEFAULT);
     void socksUdpProxyOwnerExcluded(const QString &ownerPath);
+    void socketsNotTerminated();
     void connectionIdChanged(const QString &connId);
 
     void bridgeApiAvailabilityChanged(bool isAvailable);

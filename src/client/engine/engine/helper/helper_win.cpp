@@ -519,9 +519,12 @@ bool Helper_win::removeHosts()
     return success;
 }
 
-void Helper_win::closeAllTcpConnections(bool isKeepLocalSockets)
+bool Helper_win::closeAllTcpConnections(bool isKeepLocalSockets)
 {
-    sendCommand(HelperCommand::closeAllTcpConnections, isKeepLocalSockets);
+    auto result = sendCommand(HelperCommand::closeAllTcpConnections, isKeepLocalSockets);
+    bool success = false;
+    deserializeAnswer(result, success);
+    return success;
 }
 
 QStringList Helper_win::getProcessesList()

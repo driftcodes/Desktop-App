@@ -142,6 +142,15 @@ void OpenVPNController::removeAdapter()
     }
 }
 
+std::optional<tcp_connections::SessionProxy> OpenVPNController::sessionProxy()
+{
+    // Its handle is held: the process id is this process's and no other's.
+    if (!proxy_.ip.isValid() || !openVpnProcess_.isValid() || openVpnProcess_.isSignaled()) {
+        return std::nullopt;
+    }
+    return tcp_connections::SessionProxy{ proxy_, ::GetProcessId(openVpnProcess_.getHandle()) };
+}
+
 void OpenVPNController::releaseHandleIfEnded()
 {
     if (openVpnProcess_.isValid() && !openVpnProcess_.isSignaled()) {
@@ -285,6 +294,8 @@ ExecuteCmdResult OpenVPNController::runOpenvpn(std::wstring &config, const std::
         return res;
     }
     openVpnProcess_.setHandle(processHandle);
+    const bool isSocks = !socksProxy.empty();
+    proxy_ = { types::IpAddress(isSocks ? socksProxy : httpProxy), static_cast<uint16_t>(isSocks ? socksPort : httpPort) };
 
     if (!msgChannel_.start(openVpnProcess_.getHandle())) {
         spdlog::error("runOpenvpn: could not start msg-channel worker");

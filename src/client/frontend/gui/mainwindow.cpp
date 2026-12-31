@@ -172,6 +172,7 @@ MainWindow::MainWindow() :
     connect(backend_, &Backend::protocolStatusChanged, this, &MainWindow::onBackendProtocolStatusChanged);
     connect(backend_, &Backend::splitTunnelingStartFailed, this, &MainWindow::onSplitTunnelingStartFailed);
     connect(backend_, &Backend::socksUdpProxyOwnerExcluded, this, &MainWindow::onSocksUdpProxyOwnerExcluded);
+    connect(backend_, &Backend::socketsNotTerminated, this, &MainWindow::onSocketsNotTerminated);
     notificationsController_.connect(backend_, &Backend::notificationsChanged, &notificationsController_, &NotificationsController::updateNotifications);
     connect(this, &MainWindow::wireGuardKeyLimitUserResponse, backend_, &Backend::wireGuardKeyLimitUserResponse);
 
@@ -3999,6 +4000,16 @@ void MainWindow::onSocksUdpProxyOwnerExcluded(const QString &ownerPath)
            " program's UDP to your network adapter, so OpenVPN UDP through the proxy is not expected to work."
            " Windscribe will still attempt the connection. TCP fallback is available when the connection settings or"
            " profile permit it. Nothing was changed.").arg(program),
+        GeneralMessageController::tr(GeneralMessageController::kOk));
+}
+
+void MainWindow::onSocketsNotTerminated()
+{
+    GeneralMessageController::instance().showMessage(
+        "WARNING_YELLOW",
+        tr("Terminate Sockets"),
+        tr("The connections that your programs opened before the VPN were not closed: Windscribe could not tell which of them"
+           " your proxy needs to carry the VPN. The VPN stays connected. Restart the programs that should use it."),
         GeneralMessageController::tr(GeneralMessageController::kOk));
 }
 

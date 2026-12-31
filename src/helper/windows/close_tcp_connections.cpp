@@ -1,9 +1,12 @@
 #include "ws_branding.h"
 #include "close_tcp_connections.h"
+#include "openvpn/openvpncontroller.h"
+#include "tcp_connections_plan.h"
 
 #include <algorithm>
 #include <cwctype>
-#include <memory>
+#include <string>
+#include <vector>
 
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -11,95 +14,138 @@
 
 #include <spdlog/spdlog.h>
 
-// static
-void CloseTcpConnections::closeAllTcpConnections(bool keepLocalSockets, bool isExclude /*= true*/, const std::vector<std::wstring> &apps/* = std::vector<std::wstring>()*/)
+namespace
 {
-    DWORD dwSize = sizeof(MIB_TCPTABLE2);
-    std::unique_ptr<BYTE[]> buffer(new BYTE[dwSize]);
 
-    DWORD dwRetVal = ERROR_INSUFFICIENT_BUFFER;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        dwRetVal = GetTcpTable2(reinterpret_cast<PMIB_TCPTABLE2>(buffer.get()), &dwSize, TRUE);
-        if (dwRetVal != ERROR_INSUFFICIENT_BUFFER) {
-            break;
+using tcp_connections::Connection;
+
+tcp_connections::State stateFromTable(DWORD state)
+{
+    return state == MIB_TCP_STATE_LISTEN ? tcp_connections::State::kListen
+         : state == MIB_TCP_STATE_ESTAB  ? tcp_connections::State::kEstablished
+                                         : tcp_connections::State::kOther;
+}
+
+tcp_connections::Endpoint endpoint(types::IpAddress::Family family, const void *address, DWORD port)
+{
+    const size_t size = family == types::IpAddress::IPv4 ? 4 : 16;
+    return { types::IpAddress(family, static_cast<const uint8_t *>(address), size), ntohs(static_cast<u_short>(port)) };
+}
+
+// get(table, &size): GetTcpTable2 or GetTcp6Table2.
+template <typename Get>
+DWORD readTable(std::vector<BYTE> &buffer, Get get)
+{
+    DWORD size = 16 * 1024;
+    DWORD result = ERROR_INSUFFICIENT_BUFFER;
+    for (int attempt = 0; attempt < 5 && result == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+        buffer.assign(size, 0);
+        result = get(buffer.data(), &size);
+    }
+    return result;
+}
+
+std::string processName(uint32_t pid)
+{
+    std::string name = "?";
+    if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        char path[1024];
+        DWORD length = sizeof(path);
+        if (QueryFullProcessImageNameA(process, 0, path, &length)) {
+            name.assign(path, length);
         }
-        buffer.reset(new BYTE[dwSize]);
+        CloseHandle(process);
+    }
+    return name;
+}
+
+}  // namespace
+
+// static
+bool CloseTcpConnections::closeAllTcpConnections(bool keepLocalSockets, bool isExclude /*= true*/, const std::vector<std::wstring> &apps/* = std::vector<std::wstring>()*/)
+{
+    std::vector<BYTE> buffer;
+    const DWORD result = readTable(buffer, [](BYTE *table, DWORD *size) {
+        return GetTcpTable2(reinterpret_cast<PMIB_TCPTABLE2>(table), size, TRUE);
+    });
+    if (result != NO_ERROR) {
+        spdlog::error("CloseTcpConnections::closeAllTcpConnections, GetTcpTable2 failed: {}", result);
+        return false;
     }
 
-    if (dwRetVal != NO_ERROR) {
-        spdlog::error("CloseTcpConnections::closeAllTcpConnections, GetTcpTable2 failed: {}", dwRetVal);
-        return;
+    // The IPv4 connections first, in the table's order: only these are ended, as before.
+    auto *table = reinterpret_cast<PMIB_TCPTABLE2>(buffer.data());
+    std::vector<Connection> connections;
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+        const MIB_TCPROW2 &row = table->table[i];
+        connections.push_back({ stateFromTable(row.dwState), endpoint(types::IpAddress::IPv4, &row.dwLocalAddr, row.dwLocalPort),
+                                endpoint(types::IpAddress::IPv4, &row.dwRemoteAddr, row.dwRemotePort), row.dwOwningPid });
+    }
+
+    // In a session through a proxy the IPv6 ones too: the proxy can be at ::1 and have an IPv4 connection to its server.
+    const auto session = OpenVPNController::instance().sessionProxy();
+    bool isIpv6Known = true;
+    if (session) {
+        std::vector<BYTE> buffer6;
+        const DWORD result6 = readTable(buffer6, [](BYTE *t, DWORD *size) {
+            return GetTcp6Table2(reinterpret_cast<PMIB_TCP6TABLE2>(t), size, TRUE);
+        });
+        isIpv6Known = result6 == NO_ERROR;
+        const auto *table6 = reinterpret_cast<const MIB_TCP6TABLE2 *>(buffer6.data());
+        for (DWORD i = 0; isIpv6Known && i < table6->dwNumEntries; ++i) {
+            const MIB_TCP6ROW2 &row = table6->table[i];
+            connections.push_back({ stateFromTable(row.State), endpoint(types::IpAddress::IPv6, &row.LocalAddr, row.dwLocalPort),
+                                    endpoint(types::IpAddress::IPv6, &row.RemoteAddr, row.dwRemotePort), row.dwOwningPid });
+        }
+    }
+
+    using Status = tcp_connections::Transport::Status;
+    auto transport = tcp_connections::findTransport(connections, session);
+    if (!isIpv6Known && session->proxy.ip.isV6()) {
+        transport.status = Status::kUnidentified;
+    }
+    if (transport.status == Status::kVerified) {
+        for (const uint32_t pid : transport.owners) {
+            spdlog::info("closeAllTcpConnections: the VPN runs through the proxy of process {} ({}); its connections to elsewhere stay",
+                         pid, processName(pid));
+        }
+    } else if (transport.status == Status::kUnidentified) {
+        spdlog::error("closeAllTcpConnections: the VPN runs through a proxy on this computer whose process could not be identified; "
+                      "connections are not ended, since one of them carries the VPN");
     }
 
     int setTcpEntryFailures = 0;
+    int ended = 0;
     DWORD lastSetTcpEntryError = NO_ERROR;
-
-    PMIB_TCPTABLE2 pTcpTable = reinterpret_cast<PMIB_TCPTABLE2>(buffer.get());
-    for (int i = 0; i < (int)pTcpTable->dwNumEntries; i++) {
-        auto *entry = &pTcpTable->table[i];
-        // Do not close listening sockets.
-        if (entry->dwState == MIB_TCP_STATE_LISTEN) {
-            continue;
+    const auto indexes = tcp_connections::connectionsToEnd(
+        connections, transport, keepLocalSockets, isExclude,
+        [](const types::IpAddress &ip) { return ip.isV4() && isLocalAddress(ip.ipv4NetworkOrder()); },
+        [](uint32_t pid) { return isCtrldProcessName(pid); },
+        [](uint32_t pid) { return isAppProcessName(pid); },
+        [&apps](uint32_t pid) {
+            return std::any_of(apps.begin(), apps.end(), [pid](const std::wstring &app) { return isAppSocket(pid, app); });
+        });
+    for (const size_t i : indexes) {
+        if (i >= table->dwNumEntries) {
+            break;  // IPv6: SetTcpEntry has no means for it
         }
-        // Do not close LAN sockets, if explicitly requested.
-        if (keepLocalSockets && isLocalAddress(entry->dwRemoteAddr)) {
-            continue;
-        }
-
-        // always close ctrld util sockets
-        if (isCtrldProcessName(entry->dwOwningPid)) {
-            entry->dwState = MIB_TCP_STATE_DELETE_TCB;
-            const DWORD setRet = SetTcpEntry(reinterpret_cast<MIB_TCPROW *>(entry));
-            if (setRet != NO_ERROR) {
-                setTcpEntryFailures++;
-                lastSetTcpEntryError = setRet;
-            }
-            continue;
-        }
-
-        // Do not close our own sockets.
-        if (isAppProcessName(entry->dwOwningPid)) {
-            continue;
-        }
-
-        // don't close apps sockets
-        if (isExclude) {
-            bool bSkip = false;
-            for (const auto &app : apps) {
-                if (isAppSocket(entry->dwOwningPid, app)) {
-                    bSkip = true;
-                    break;
-                }
-            }
-            if (bSkip) {
-                continue;
-            }
-        } else {
-            // don't close not apps sockets
-            bool bFound = false;
-            for (const auto &app : apps) {
-                if (isAppSocket(entry->dwOwningPid, app)) {
-                    bFound = true;
-                    break;
-                }
-            }
-            if (!bFound) {
-                continue;
-            }
-        }
-
+        auto *entry = &table->table[i];
         entry->dwState = MIB_TCP_STATE_DELETE_TCB;
         const DWORD setRet = SetTcpEntry(reinterpret_cast<MIB_TCPROW *>(entry));
         if (setRet != NO_ERROR) {
             setTcpEntryFailures++;
             lastSetTcpEntryError = setRet;
+        } else {
+            ended++;
         }
     }
 
+    spdlog::info("closeAllTcpConnections: {} connection(s) ended", ended);
     if (setTcpEntryFailures > 0) {
         spdlog::debug("CloseTcpConnections::closeAllTcpConnections, SetTcpEntry failed for {} connection(s), last error: {}",
                       setTcpEntryFailures, lastSetTcpEntryError);
     }
+    return transport.status != Status::kUnidentified;
 }
 
 // static

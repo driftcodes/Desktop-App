@@ -142,6 +142,9 @@ ENGINE_INC="-I$here/stubs/qt -I$G -Isrc/client/engine -Isrc/client/engine/utils 
 rm -f "$work/scopedpermits" "$work/openvpnproxyargs" "$work/proxyowner" "$work/shutdownawarewait" "$work/proxyprotocols"
 out=$(g++ -std=c++17 -Wall -Wextra -Isrc/helper/windows -I$C src/helper/windows/tests/scopedpermits.test.cpp $C/types/ipaddress.cpp -o "$work/scopedpermits" 2>&1 && "$work/scopedpermits" 2>&1)
 record scopedpermits $? "$out"
+rm -f "$work/tcpconnections"
+out=$(g++ -std=c++17 -Wall -Wextra -Isrc/helper/windows -I$C src/helper/windows/tests/tcpconnections.test.cpp $C/types/ipaddress.cpp -o "$work/tcpconnections" 2>&1 && "$work/tcpconnections" 2>&1)
+record tcpconnections $? "$out"
 # Helper_win's cleanup-then-launch sequence against real serialized replies (review of 2a44341b, finding 1)
 rm -f "$work/openvpnlaunch"
 out=$(g++ -std=c++17 -Wall -Wextra -I$C $E/helper/tests/openvpnlaunch.test.cpp $C/types/ipaddress.cpp \

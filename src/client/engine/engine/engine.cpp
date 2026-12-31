@@ -2391,12 +2391,7 @@ void Engine::onConnectionManagerConnected()
                                 requestProxySettings(), connectionManager_->getVpnAdapterInfo());
     keepAliveManager_->setTunnelLookupsOnly(isProxiedSession());
 
-    if (engineSettings_.isTerminateSockets())
-    {
-#ifdef Q_OS_WIN
-        helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
-#endif
-    }
+    terminateSockets();
 
     // Update ICS sharing. The operation may take a few seconds.
     vpnShareController_->onConnectedToVPNEvent(adapterName);
@@ -4882,6 +4877,23 @@ void Engine::updateApiResolutionSettingsInWsnet()
     }
 }
 
+void Engine::terminateSockets()
+{
+#ifdef Q_OS_WIN
+    if (!engineSettings_.isTerminateSockets()) {
+        return;
+    }
+    // The helper leaves the VPN's own way through a proxy on this computer alone. When it cannot tell which connections
+    // those are it ends none: the VPN would be interrupted right after every connection (finding F4 of build #43).
+    const bool isDone = helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
+    if (!isDone && !isSocketsNotTerminatedReported_) {
+        qCWarning(LOG_CONNECTION) << "Terminate Sockets: the connections opened before the VPN were not ended";
+        emit socketsNotTerminated();
+    }
+    isSocketsNotTerminatedReported_ = !isDone;
+#endif
+}
+
 void Engine::rotateIpImpl()
 {
     bridgeApiManager_->rotateIp();
@@ -4892,11 +4904,7 @@ void Engine::onIpRotateFinished(bool success)
     emit ipRotateResult(success);
 
     if (success) {
-#ifdef Q_OS_WIN
-        if (engineSettings_.isTerminateSockets()) {
-            helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
-        }
-#endif
+        terminateSockets();
         rotateResampling_ = true;
         rotateResampleAttempts_ = 0;
         rotateResampleTimer_.start();
@@ -4907,11 +4915,7 @@ void Engine::onIpRotateFinished(bool success)
 void Engine::onIpPinFinished(const QString &ip)
 {
     if (!ip.isEmpty()) {
-#ifdef Q_OS_WIN
-        if (engineSettings_.isTerminateSockets()) {
-            helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
-        }
-#endif
+        terminateSockets();
         emit testTunnelResult(true, false);
         acceptMyIp(ip, false);
 

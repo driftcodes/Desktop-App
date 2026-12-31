@@ -142,6 +142,7 @@ void Backend::init()
     connect(engine_, &Engine::syncRobertFinished, this, &Backend::onEngineSyncRobertFinished);
     connect(engine_, &Engine::splitTunnelingStartFailed, this, &Backend::splitTunnelingStartFailed);
     connect(engine_, &Engine::socksUdpProxyOwnerExcluded, this, &Backend::socksUdpProxyOwnerExcluded);
+    connect(engine_, &Engine::socketsNotTerminated, this, &Backend::socketsNotTerminated);
     connect(engine_, &Engine::systemExtensionAvailabilityChanged, this, &Backend::systemExtensionAvailabilityChanged);
     connect(engine_, &Engine::connectionIdChanged, this, &Backend::connectionIdChanged);
     connect(engine_, &Engine::bridgeApiAvailabilityChanged, this, &Backend::onEngineBridgeApiAvailabilityChanged);

@@ -1549,12 +1549,13 @@ std::string closeAllTcpConnections(const std::string &pars)
     deserializePars(pars, isKeepLocalSockets);
 
     spdlog::info("closeAllTcpConnections: keepLocalSockets = {}", isKeepLocalSockets);
+    bool isDone;
     if (g_SplitTunnelingPars.isEnabled && g_SplitTunnelingPars.isVpnConnected) {
-        CloseTcpConnections::closeAllTcpConnections(isKeepLocalSockets, g_SplitTunnelingPars.isExclude, g_SplitTunnelingPars.apps);
+        isDone = CloseTcpConnections::closeAllTcpConnections(isKeepLocalSockets, g_SplitTunnelingPars.isExclude, g_SplitTunnelingPars.apps);
     } else {
-        CloseTcpConnections::closeAllTcpConnections(isKeepLocalSockets);
+        isDone = CloseTcpConnections::closeAllTcpConnections(isKeepLocalSockets);
     }
-    return std::string();
+    return serializeResult(isDone);
 }
 
 std::string getProcessesList(const std::string &pars)

@@ -104,7 +104,8 @@ public:
     bool addHosts(const QString &ip, const QString &hostname);
     bool removeHosts();
 
-    void closeAllTcpConnections(bool isKeepLocalSockets);
+    // false: none was ended (the helper could not tell which of them carry the VPN, or did not answer).
+    bool closeAllTcpConnections(bool isKeepLocalSockets);
     QStringList getProcessesList();
 
     bool whitelistPorts(const QString &ports);

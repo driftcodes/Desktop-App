@@ -86,6 +86,21 @@ if(IS_BUILD_TESTS)
     set_target_properties(scopedpermits.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     ws_add_test(scopedpermits)
 
+    # Which TCP connections "Terminate Sockets" ends. Tables only.
+    add_executable(tcpconnections.test
+        tcpconnections.test.cpp
+        ../../../client/client-common/types/ipaddress.cpp
+    )
+    target_link_libraries(tcpconnections.test PRIVATE
+        Ws2_32
+    )
+    target_include_directories(tcpconnections.test PRIVATE
+        ..
+        ../../../client/client-common
+    )
+    set_target_properties(tcpconnections.test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    ws_add_test(tcpconnections)
+
     # The Always On setting survives a restart, whichever of the helper's registry keys is made first.
     # Uses the real registry, under a key of its own below HKEY_CURRENT_USER.
     add_executable(serviceregistry.test

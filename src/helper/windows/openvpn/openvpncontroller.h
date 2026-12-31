@@ -1,7 +1,10 @@
 #pragma once
 
+#include <optional>
+
 #include "../executecmd.h"
 #include "ovpn_msg_channel.h"
+#include "../tcp_connections_plan.h"
 #include "utils/win32handle.h"
 #include "../../common/protection_report.h"
 
@@ -37,6 +40,9 @@ public:
                                 const std::wstring &socksProxy, unsigned int socksPort, bool socksAuth,
                                 bool isRestartGuarded, HANDLE clientPipe, unsigned int &outPort, std::string &outDetail);
 
+    // The OpenVPN process that runs now and the proxy it was started with; nothing without a proxy.
+    std::optional<tcp_connections::SessionProxy> sessionProxy();
+
 private:
     explicit OpenVPNController();
 
@@ -46,6 +52,7 @@ private:
 
     // Kept open for the lifetime of the OpenVPN process so its PID cannot be reused while it runs.
     wsl::Win32Handle openVpnProcess_;
+    tcp_connections::Endpoint proxy_;  // of that process; invalid: none
     OvpnMsgChannel msgChannel_;
 
     void deleteAdapter(bool bestEffort = false);

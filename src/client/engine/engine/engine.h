@@ -242,6 +242,8 @@ signals:
     // UDP could not be exempted from the redirect to the physical adapter, so OpenVPN UDP through it is
     // not expected to work. Emitted once per distinct finding; informational.
     void socksUdpProxyOwnerExcluded(const QString &ownerPath);
+    // Windows: "Terminate Sockets" is on and the connections opened before the VPN go on outside it.
+    void socketsNotTerminated();
     void systemExtensionAvailabilityChanged(bool available);
 
     void connectionIdChanged(const QString &connId);
@@ -388,6 +390,7 @@ private slots:
 #endif
 
     void rotateIpImpl();
+    void terminateSockets();
     void onIpRotateFinished(bool success);
     void onIpPinFinished(const QString &ip);
     void fetchControldDevicesImpl(const QString &apiKey);
@@ -446,6 +449,7 @@ private:
     std::unique_ptr<proxy_owner::UdpExemption> udpExemption_;
     // The programs to exempt: those serving the request's proxy, if all of them are excluded.
     proxy_owner::UdpExemption::Apps findExcludedProxyApps();
+    bool isSocketsNotTerminatedReported_ = false;
     // What the last lookup found; no value: it does not apply (no local SOCKS5 proxy, or no exclusions).
     std::optional<proxy_owner::Finding> proxyOwnerFinding_;
     // Findings of the proxy-owner check already reported (see onAttemptStarting).
