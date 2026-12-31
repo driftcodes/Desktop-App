@@ -100,7 +100,7 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-31, build #43 prepared, not built)** (section 11.29). On the reviewer's package for build #43: first login and
+**Latest (2026-12-31, build #43 prepared and corrected after its review, not built)** (sections 11.29 and 11.30; waits for the next review). On the reviewer's package for build #43: first login and
 signup, no direct lookup of a VPN server reached through a proxy, encrypted App Internal DNS, no official updater on Windows. On the
 local branch `build43/first-login-dns-updates`, based on `d83f5891`; not pushed. Automated tests pass on Windows; nothing was run
 live. **Next: the review of the diff and of the live test plan, then, on the user's word, build #43 and its tests on a new
@@ -882,7 +882,7 @@ Correction after the sixth review (section 9, item 21; the fifth review's fixes 
   `PATCH_COMMAND` → `cmake/apply_wsnet_patches.cmake`, idempotent: an applied patch is skipped, one that
   neither applies nor is applied stops the build). Patches: `cmake/wsnet-patches/0001-proxied-requests-no-local-dns.patch`
   `0002-certificate-refusal-is-reported.patch` (11.22), `0003-new-login-attempts-and-proxy-changes.patch` and
-  `0004-encrypted-dns.patch` (11.29), in this order (details in `cmake/wsnet-patches/README.md`).
+  `0004-encrypted-dns.patch` (11.29), `0005` and `0006` (11.30), in this order (details in `cmake/wsnet-patches/README.md`).
 - In wsnet: one proxy decision per request (`RequestData::proxy`, snapshot at `executeRequest()`), which
   only gets stricter: when a proxy or refusal comes into force (tunnel down → the engine sets the proxy
   again), DNS-pending unproxied requests go through the proxy at once and unproxied requests already in
@@ -3126,7 +3126,7 @@ end), E6U-LONG (UDP; 11 s). Waits 5, 10, 20, 30 s as designed, TCP stayed TCP. 1
 under protection, never the real one; no OpenVPN attempt past the proxy. E8T's first run is a HARNESS_ERROR and does not count:
 the test program could not replace a control file that its own proxy was reading. Corrected and repeated.
 
-### 11.29 First login, DNS privacy, the updater (2026-12-31; for build #43, not built)
+### 11.29 First login, DNS privacy, the updater (2026-12-31; for build #43, not built; corrected in 11.30)
 
 Branch `build43/first-login-dns-updates`. The reviewer's findings were checked against the code first; all four areas were real.
 
@@ -3174,6 +3174,33 @@ not: each removes a second layer behind one that is tested (`sessionEpoch_` in `
 to an update command by a running app, going from #42 to #43 and back, anything live.
 **Linux:** `tools/fork-linux-tests/run_all.sh` was not run and needs the new source files as well.
 
+### 11.30 Corrections after the review of `d4096c98` (2026-12-31; not built)
+
+The reviewer compiled wsnet and found a crash, two ways to stale DNS and gaps with imported profiles. All were reproduced first (the
+crash and the cache with the reviewer's own program). One commit each; where 11.29 says otherwise, this counts.
+
+| Commit | Finding and correction |
+| --- | --- |
+| `2b180d31` | Custom DNS without its URL or IP ended the app (0xC0000409): wsnet called back under a lock. Patch `0005`: the failure is delivered later, once. A message names the missing part |
+| `045b1010` | An App Internal DNS change while connected was lost until a restart. Now `internal_dns` (`dns/internaldns.h`) stores it always, then boot rules, firewall, lookups, in this order. The boot rules held the previous provider's addresses before |
+| `3fecd73d` | Answers outlived the setting. Patch `0006`: kept and late answers belong to one configuration. Plain lookups under way end when encryption is turned on. The same for imported profiles' addresses |
+| `17e4cdbd` | A TCP server's name through a proxy could stand for the reserved 10.255.255.0/24 unseen. It is looked up over HTTPS through the proxy now, and OpenVPN gets the checked address; other private addresses stay valid |
+| `3a524bf3` | `route` lines with names: looked up protected (proxy or encrypted DNS). `local` by name and names sent by the server: refused with a message. No route is left out silently |
+| `20c1d379` | Control D's servers were always open to Windscribe's programs. Now 76.76.2.22, UDP 53, for ctrld only, while an attempt without a proxy needs it |
+
+**What OpenVPN looks up itself** (packaged version, unique names, DNS server on this PC): `route` network and gateway, `local`; pushed with
+`allow-pull-fqdn`: also `route-gateway` and `ifconfig`; pushed `route-ipv6` and `ifconfig-ipv6` even without it. Not: a netmask, `client-nat`,
+`dhcp-option`, `dns server`, the special gateway names.
+
+**Known limits.** A pushed IPv6 *name* that starts like an address passes the filter: the app ends the attempt, but OpenVPN has asked
+(with a proxy the leak filter blocks it). TCP profiles by name now need the DNS service to be reachable through the proxy, and rules by domain in the
+proxy see an address. With a proxy ctrld finds its upstream's name only in the tunnel (its source: it repeats, at most 10 s apart); the packaged
+ctrld was not run. **Linux:** `run_all.sh` needs the new files and `internaldns`; it was not run.
+
+**Checked, without a build (Windows).** `connectionmanager` 309, `openvpnconnection` 184, `connectionattemptstrategy` 53, `customconfiglocationinfo` 34,
+`firewallpolicy` 63, `internaldns` 7, `settingsvalidation` 63, the others as in 11.29, the plain programs, wsnet's four. Nothing live, no
+CMake build, no installer.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -3191,7 +3218,7 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ## 13. First steps for the new session
 
 **Current (2026-12-31, build #43 prepared; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
-and sections 11.21 to 11.29. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
+and sections 11.21 to 11.30. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
 Wait for the review and the user's word: no build #43, PR, merge, push or upstream sync before it. Signing, F2 and the missed stop
 command stay deferred; the Linux suite is paused and required before a merge; never cmake or ninja in the local `build/`.
 

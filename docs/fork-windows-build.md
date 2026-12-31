@@ -62,10 +62,14 @@ by Windscribe's own servers.
   route 0.0.0.0 128.0.0.0 vpn_gateway
   route 128.0.0.0 128.0.0.0 vpn_gateway
   ```
-- **The VPN server's name in an imported profile is not looked up directly.** With TCP the proxy gets the name and looks it up. With
-  UDP through SOCKS5, OpenVPN needs an address, so the app looks the name up over HTTPS through the same proxy, at the service chosen
-  in App Internal DNS (OS Default: Cloudflare). If that fails, the profile's next `remote` is tried, then the bounded retry, then an
-  error; Windows' DNS is never used instead.
+- **The VPN server's name in an imported profile is not looked up directly.** The app looks it up over HTTPS through the same proxy, for
+  UDP and TCP, at the service chosen in App Internal DNS (OS Default: Cloudflare), and gives OpenVPN and the proxy the address. If that
+  fails, the profile's next `remote` is tried, then the bounded retry, then an error; Windows' DNS is never used instead. A profile
+  with an IP address needs no lookup. A name that only the proxy's own network knows needs a Custom server there, or its IP address.
+- **Hostnames in a profile's `route` lines** are looked up the same way with a proxy, and with an encrypted App Internal DNS also without
+  one. If a name has no IPv4 address, Windscribe does not connect and says so; it leaves no route out silently. A name in `local`, and one
+  the VPN server sends, is refused with a message, because OpenVPN would look it up with Windows' DNS. IP addresses, IPv6 routes with
+  addresses and `vpn_gateway`, `net_gateway` and `remote_host` work as before. With plain DNS and no proxy nothing changes.
 - **No diagnostic lookups while a proxy is set.** When the app cannot reach Windscribe's servers it
   runs a short connection diagnostic. With a proxy selected (HTTP or SOCKS5, working or not, or
   Auto-detect) it now only records local information (adapter, routes, firewall state) and sends
@@ -96,12 +100,11 @@ Emergency Connect is unchanged and never uses the proxy.
 
 ### Still direct (not changed yet)
 
-- A `route` line in an imported profile that names another host (and one the VPN server sends) is still looked up by OpenVPN itself
-  with Windows' DNS. Lines that name the VPN server are left out while a proxy is set. Use IP addresses in the others.
+- One kind of name from a VPN server gets past the refusal above: an IPv6 route or address whose *hostname* starts like an address (2, 3,
+  fc, fd, fe8 to feb, ff). OpenVPN has asked for it by the time Windscribe ends the attempt. With a proxy the DNS leak filter blocks
+  that question; without one it can go out.
 - Throne's own lookup of its server's name is not Windscribe's. If that server is entered by name, Throne needs a DNS server it can
   reach while the firewall is on (an IP address there avoids the question).
-- With a proxy that looks up the VPN server's name itself (TCP), the app does not know the address, so it cannot check that the name
-  does not point into your local network.
 - Windscribe's API requests no longer look up the API host with your DNS while a proxy is set (see
   above). Without a proxy they use your DNS as in the official app.
 - While connecting and connected, the server's IP is on the firewall's allowed list (as in the official
@@ -109,9 +112,9 @@ Emergency Connect is unchanged and never uses the proxy.
   use it, and it is removed when the connection ends, including after a `CONNECTED,ROUTE_ERROR`.
 - While not connected (disconnected, connecting, or reconnecting after Wi-Fi or Throne drops) with a
   proxy set, the firewall on Windows does not allow the App Internal DNS servers (nor, with OS Default,
-  your adapters' DNS servers), and allows ControlD's, for ctrld, only for Windscribe's own programs: the
-  app, its bundled tools, ctrld and the helper service. The Windows DNS Client service is not on
-  that list, so programs cannot route lookups through it either. Throne and other excluded apps keep
+  your adapters' DNS servers), nor ControlD's. Connected DNS with a server given by name (Control D, or Custom)
+  therefore finds that name only once the tunnel is up; it asks again by itself. The Windows DNS Client service has no
+  permit either, so programs cannot route lookups through it. Throne and other excluded apps keep
   their own split-tunnel permit. The API server addresses and the ping targets are not allowed at all
   in that state; the API goes through the proxy. If the helper cannot identify Windscribe's programs,
   it adds no permit for those DNS servers at all (rather than one for every program), keeps the rest
@@ -226,8 +229,9 @@ Emergency Connect is unchanged and never uses the proxy.
     Windows DNS Client service are blocked while a proxied session is not connected.
   - macOS and Linux keep upstream's behaviour (DNS servers allowed for every program).
 - **Always On without a proxy (Windows; narrower than the official code).** While not connected, the DNS
-  servers Windscribe uses (Cloudflare unless you chose others), ControlD's, Windscribe's API addresses and the
-  ping targets are open only to Windscribe's own programs. Before, every program could reach them: on a
+  servers Windscribe uses (Cloudflare unless you chose others), Windscribe's API addresses and the
+  ping targets are open only to Windscribe's own programs; one server of ControlD's (76.76.2.22, UDP port 53) only to ctrld,
+  while a connection starts that uses Connected DNS with a server given by name. Before, every program could reach them: on a
   fresh installation of build #38 a test program reached 1.1.1.1 on port 443 with the real address.
   - No pings while the firewall is on: Windows does not say which program sends one, so it could only be
     permitted for all. Windscribe's locations are measured over HTTP, also with `ws-use-icmp-pings`. An imported
@@ -316,7 +320,7 @@ The DNS that Windscribe uses for its own lookups outside the VPN. "Connected DNS
 
 | Choice | Without a proxy | With a proxy |
 | --- | --- | --- |
-| OS Default | Windows' DNS servers, plain | Nothing direct. The proxy looks up names; the lookup for UDP goes over HTTPS through the proxy to Cloudflare |
+| OS Default | Windows' DNS servers, plain | Nothing direct. The proxy looks up the names of Windscribe's servers; names in imported profiles go over HTTPS through the proxy to Cloudflare |
 | Cloudflare (default), Google, OpenDNS, Control D | that service, plain DNS | the same, with that service |
 | the same four, "(encrypted)" | that service, over HTTPS | the same, with that service |
 | Custom (encrypted) | your server, over HTTPS | the same, with your server |
@@ -326,9 +330,14 @@ The DNS that Windscribe uses for its own lookups outside the VPN. "Connected DNS
   answer. Change App Internal DNS in Advanced Options.", an imported profile the same. An app without a proxy needs a DNS that works:
   on a network that blocks the service, choose another one or set a proxy.
 - **Custom** needs the server's `https://name/path` address and its IPv4 address. The name is never looked up. The certificate must be
-  valid for the name. A server in your own network needs "Allow LAN Traffic" while the firewall is on.
+  valid for the name. A server in your own network needs "Allow LAN Traffic" while the firewall is on. While one of the two is
+  missing nothing is looked up, anywhere, and the message says what to fill in.
+- **A change counts at once,** also one made while connected: the tunnel's DNS stays, and after the disconnect or reconnect the new
+  setting is used. Addresses found with the previous setting are not used any more.
 - With the firewall on, only Windscribe's programs may reach the chosen server, and none may with a proxy set.
-- Build #42 reads these settings as well; it takes an encrypted choice for plain Cloudflare.
+- **Warning, going back to build #42 or older:** they do not know the encrypted choices and use **plain Cloudflare DNS** instead, from
+  their first start and without a message. They have no encrypted DNS at all. If the names Windscribe looks up must not be readable
+  on your network, do not go back; if you have to, keep the PC offline until you have decided that.
 
 ### OpenVPN UDP through SOCKS5 (on by default)
 
