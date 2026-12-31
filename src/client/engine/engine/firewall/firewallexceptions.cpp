@@ -6,6 +6,7 @@
 #include "utils/hardcodedsettings.h"
 #include "utils/log/categories.h"
 #include "utils/dns_utils/dnsutils.h"
+#include "utils/dns_utils/encrypteddns.h"
 
 void FirewallExceptions::setHostIPs(const QSet<QString> &hostIPs)
 {
@@ -96,9 +97,10 @@ void FirewallExceptions::setDNSServers(const QStringList &ips, bool &bChanged)
     }
 }
 
-void FirewallExceptions::setDnsPolicy(DNS_POLICY_TYPE dnsPolicy)
+void FirewallExceptions::setDnsPolicy(DNS_POLICY_TYPE dnsPolicy, const QStringList &encryptedServerIps)
 {
     dnsPolicyType_ = dnsPolicy;
+    encryptedDnsServerIps_ = encryptedServerIps;
 }
 
 void FirewallExceptions::setLocationsPingIps(const QStringList &listIps)
@@ -134,8 +136,11 @@ void FirewallExceptions::addDnsPolicyServers(UniqueIpList &ipList) const
         for (const QString &s : HardcodedSettings::instance().controldDns()) {
             ipList.add(s);
         }
+    } else {
+        for (const QString &s : encryptedDnsServerIps_) {
+            ipList.add(s);
+        }
     }
-
 }
 
 void FirewallExceptions::addDnsServers(UniqueIpList &ipList) const
@@ -262,7 +267,8 @@ ScopedEndpoints FirewallExceptions::getScopedEndpoints(bool isVpnConnected, bool
     endpoints.proxyRelayPort = socksRelayPort_;
     endpoints.serverPort = serverPort_;
     endpoints.serverProtocol = serverProtocol_;
-    if (isHostnameLookup_) {
+    // An encrypted policy asks no plain server.
+    if (isHostnameLookup_ && !encrypted_dns::isEncrypted(dnsPolicyType_)) {
         UniqueIpList servers;
         addDnsPolicyServers(servers);
         endpoints.dnsServers = firewall_policy::lookupDnsServers(servers.get(), isHostnameLookup_, isVpnConnected, isAlwaysOnPlus);

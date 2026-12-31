@@ -25,6 +25,7 @@ private slots:
     void testProxiedTcpHostnameIsLeftToTheProxy();
     void testProxiedUdpHostnameIsLookedUpThroughTheProxy();
     void testProxiedLookupFailureNeverGoesDirect();
+    void testProxiedLookupUsesTheEncryptedSetting();
     void testCanceledLookupsAreForgotten();
     void testDirectAnswersAreNotUsedThroughTheProxy();
     void testProxiedConfigHasNoRouteToTheServersName();

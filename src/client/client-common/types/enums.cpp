@@ -56,6 +56,11 @@ struct EnumInfo<DNS_POLICY_TYPE>
         { DNS_TYPE_CLOUDFLARE, "Cloudflare", false },
         { DNS_TYPE_GOOGLE,     "Google",     false },
         { DNS_TYPE_CONTROLD,   "Control D",  false },
+        { DNS_TYPE_CLOUDFLARE_ENCRYPTED, QT_TRANSLATE_NOOP("QObject", "Cloudflare (encrypted)"), true },
+        { DNS_TYPE_GOOGLE_ENCRYPTED,     QT_TRANSLATE_NOOP("QObject", "Google (encrypted)"),     true },
+        { DNS_TYPE_OPEN_DNS_ENCRYPTED,   QT_TRANSLATE_NOOP("QObject", "OpenDNS (encrypted)"),    true },
+        { DNS_TYPE_CONTROLD_ENCRYPTED,   QT_TRANSLATE_NOOP("QObject", "Control D (encrypted)"),  true },
+        { DNS_TYPE_CUSTOM_ENCRYPTED,     QT_TRANSLATE_NOOP("QObject", "Custom (encrypted)"),     true },
     };
     static constexpr DNS_POLICY_TYPE kDefaultInt = DNS_TYPE_CLOUDFLARE;
     static constexpr DNS_POLICY_TYPE kDefaultString = DNS_TYPE_OS_DEFAULT;

@@ -4,12 +4,21 @@
 #include "utils/log/logger.h"
 #include <QMutexLocker>
 
-void DnsServersConfiguration::setDnsServersPolicy(DNS_POLICY_TYPE policy)
+void DnsServersConfiguration::setDnsServersPolicy(DNS_POLICY_TYPE policy, const QString &customEncryptedUrl, const QString &customEncryptedIp)
 {
     QMutexLocker locker(&mutex_);
     policy_ = policy;
+    customEncryptedUrl_ = customEncryptedUrl;
+    customEncryptedIp_ = customEncryptedIp;
     ips = dnsPolicyTypeToStringList(policy);
-    if (ips.isEmpty())
+    if (encrypted_dns::isEncrypted(policy))
+    {
+        // Not a custom server's address: it can identify the user's account with that service.
+        const bool isUsable = !encrypted_dns::forSetting(policy, customEncryptedUrl_, customEncryptedIp_).url.isEmpty();
+        qCInfo(LOG_BASIC) << "Changed DNS for DnsResolver to DNS over HTTPS, policy" << static_cast<int>(policy)
+                          << (isUsable ? "" : "- no usable server address, lookups fail");
+    }
+    else if (ips.isEmpty())
     {
         qCInfo(LOG_BASIC) << "Changed DNS servers for DnsResolver to OS default";
     }
@@ -40,7 +49,20 @@ std::vector<std::string> DnsServersConfiguration::getCurrentDnsServers() const
 encrypted_dns::Server DnsServersConfiguration::serverForProxiedLookups() const
 {
     QMutexLocker locker(&mutex_);
-    return encrypted_dns::forProxiedLookups(policy_);
+    return encrypted_dns::forProxiedLookups(policy_, customEncryptedUrl_, customEncryptedIp_);
+}
+
+encrypted_dns::Server DnsServersConfiguration::getCurrentEncryptedServer() const
+{
+    QMutexLocker locker(&mutex_);
+    if (isConnectedToVpn_ || !encrypted_dns::isEncrypted(policy_)) {
+        return encrypted_dns::Server();
+    }
+    encrypted_dns::Server server = encrypted_dns::forSetting(policy_, customEncryptedUrl_, customEncryptedIp_);
+    if (server.url.isEmpty()) {
+        server.url = "https://unset.invalid/";  // no address: wsnet sends nothing and the lookup fails
+    }
+    return server;
 }
 
 void DnsServersConfiguration::setConnectedState(const QStringList &vpnDnsServers)
@@ -59,9 +81,9 @@ void DnsServersConfiguration::setDisconnectedState()
 
 QStringList DnsServersConfiguration::dnsPolicyTypeToStringList(DNS_POLICY_TYPE dnsPolicyType)
 {
-    if (dnsPolicyType == DNS_TYPE_OS_DEFAULT)
+    if (dnsPolicyType == DNS_TYPE_OS_DEFAULT || encrypted_dns::isEncrypted(dnsPolicyType))
     {
-        // return empty list for os default
+        // return empty list for os default; not used with an encrypted one (getCurrentEncryptedServer)
     }
     else if (dnsPolicyType == DNS_TYPE_OPEN_DNS)
     {

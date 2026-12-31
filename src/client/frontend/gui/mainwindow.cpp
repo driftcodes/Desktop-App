@@ -1938,7 +1938,8 @@ void MainWindow::onBackendLoginError(wsnet::LoginResult loginError, const QStrin
     } else if (loginError == wsnet::LoginResult::kNoConnectivity) {
         setLoginOrSignupWindowError(LoginWindow::ERR_MSG_NO_INTERNET_CONNECTIVITY);
     } else if (loginError == wsnet::LoginResult::kNoApiConnectivity) {
-        setLoginOrSignupWindowError(LoginWindow::ERR_MSG_NO_API_CONNECTIVITY);
+        // With a message when the engine knows the cause.
+        setLoginOrSignupWindowError(errorMessage.isEmpty() ? LoginWindow::ERR_MSG_NO_API_CONNECTIVITY : LoginWindow::ERR_MSG_SOME_ERROR, errorMessage);
     } else if (loginError == wsnet::LoginResult::kIncorrectJson) {
         setLoginOrSignupWindowError(LoginWindow::ERR_MSG_INVALID_API_RESPONSE);
     } else if (loginError == wsnet::LoginResult::kAccountDisabled) {
@@ -3742,6 +3743,9 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
     } else if (connectState.connectError == ConnectError::kSocksUdpNoResponse) {
         msg = tr("The VPN server did not answer through the SOCKS5 proxy over UDP (the proxy, or the server it forwards to, may not carry UDP),"
                  " so Windscribe did not connect. Choose OpenVPN TCP (for a custom config, one with a TCP remote).");
+    } else if (connectState.connectError == ConnectError::kEncryptedDnsFailed) {
+        msg = tr("The encrypted DNS server in Preferences > Advanced > App Internal DNS did not answer, so the VPN server's name could not be"
+                 " looked up and Windscribe did not connect. It is not looked up in plain text instead. Choose another App Internal DNS option, or try again.");
     } else if (connectState.connectError == ConnectError::kProxiedLookupFailed) {
         msg = tr("The VPN server's name could not be looked up through the SOCKS5 proxy, so Windscribe did not connect: it never looks it up"
                  " outside the proxy. Check that the proxy is running, choose another provider in Preferences > Advanced > App Internal DNS,"

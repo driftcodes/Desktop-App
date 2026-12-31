@@ -34,6 +34,9 @@ struct EngineSettingsData : public QSharedData
     types::PacketSize packetSize;
     types::MacAddrSpoofing macAddrSpoofing;
     DNS_POLICY_TYPE dnsPolicy = DNS_TYPE_CLOUDFLARE;
+    // The server of DNS_TYPE_CUSTOM_ENCRYPTED (utils/dns_utils/encrypteddns.h).
+    QString customEncryptedDnsUrl;
+    QString customEncryptedDnsIp;
     TAP_ADAPTER_TYPE tapAdapter = TAP_ADAPTER;
     QString customOvpnConfigsPath;
     bool isKeepAliveEnabled = false;
@@ -65,6 +68,8 @@ private:
     static const inline QString kIniProtocolTweaksMethodProp = "ProtocolTweaksMethod";
     static const inline QString kIniIpStackEgressProp = "IpStackEgress";
     static const inline QString kIniDnsPolicyProp = "DNSPolicy";
+    static const inline QString kIniCustomEncryptedDnsUrlProp = "CustomEncryptedDNSUrl";
+    static const inline QString kIniCustomEncryptedDnsIpProp = "CustomEncryptedDNSServerIP";
     static const inline QString kIniIsAllowLanTrafficProp = "AllowLANTraffic";
     static const inline QString kIniIsAntiCensorshipProp = "CircumventCensorship";
     static const inline QString kIniIsKeepAliveEnabledProp = "ClientsideKeepalive";
@@ -81,6 +86,8 @@ private:
     static const inline QString kJsonCustomOvpnConfigsPathProp = "customOvpnConfigsPath";
     static const inline QString kJsonDnsManagerProp = "dnsManager";
     static const inline QString kJsonDnsPolicyProp = "dnsPolicy";
+    static const inline QString kJsonCustomEncryptedDnsUrlProp = "customEncryptedDnsUrl";
+    static const inline QString kJsonCustomEncryptedDnsIpProp = "customEncryptedDnsIp";
     static const inline QString kJsonDecoyTrafficSettingsProp = "decoyTrafficSettings";
     static const inline QString kJsonFirewallSettingsProp = "firewallSettings";
     static const inline QString kJsonIsAllowLanTrafficProp = "isAllowLanTraffic";
@@ -135,6 +142,9 @@ public:
     void setProxySettings(const types::ProxySettings &ps);
     DNS_POLICY_TYPE dnsPolicy() const;
     void setDnsPolicy(DNS_POLICY_TYPE policy);
+    QString customEncryptedDnsUrl() const;
+    QString customEncryptedDnsIp() const;
+    void setCustomEncryptedDns(const QString &url, const QString &ip);
     DNS_MANAGER_TYPE dnsManager() const;
     void setDnsManager(DNS_MANAGER_TYPE dnsManager);
     const types::MacAddrSpoofing &macAddrSpoofing() const;
@@ -185,6 +195,10 @@ private:
     // for serialization
     static constexpr quint32 magic_ = 0x7745C2AE;
     static constexpr int versionForSerialization_ = 13;  // should increment the version if the data format is changed
+    // This fork's own settings follow the versioned ones, after this mark. The version stays the official
+    // app's: a build without them (an earlier one, after going back) reads the rest and ignores them, where a
+    // higher version would make it reset every setting.
+    static constexpr quint32 forkMagic_ = 0x464B4E31;
 };
 
 } // types namespace

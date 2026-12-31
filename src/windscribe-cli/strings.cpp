@@ -24,7 +24,7 @@ QString loginStateString(LOGIN_STATE state, wsnet::LoginResult loginError, const
         case LoginResult::kNoConnectivity:
             return error.arg(QString("No internet connectivity"));
         case LoginResult::kNoApiConnectivity:
-            return error.arg(QString("No API connectivity"));
+            return error.arg(loginErrorMessage.isEmpty() ? QString("No API connectivity") : loginErrorMessage);
         case LoginResult::kBadUsername:
             return error.arg(QString("Incorrect username, password, or 2FA code"));
         case LoginResult::kMissingCode2fa:
@@ -157,6 +157,8 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
             return QString("Error: The SOCKS5 proxy does not offer a usable UDP relay, so OpenVPN UDP cannot go through it. Choose OpenVPN TCP (or a TCP remote)");
         case ConnectError::kSocksUdpNoResponse:
             return QString("Error: No answer from the VPN server through the SOCKS5 proxy over UDP (the proxy or its upstream may not carry UDP). Choose OpenVPN TCP (or a TCP remote)");
+        case ConnectError::kEncryptedDnsFailed:
+            return QString("Error: The encrypted App Internal DNS server did not answer, so the VPN server's name could not be looked up. Choose another App Internal DNS option, or try again");
         case ConnectError::kProxiedLookupFailed:
             return QString("Error: The VPN server's name could not be looked up through the SOCKS5 proxy, and Windscribe never looks it up outside the proxy. Check that the proxy is running, or use OpenVPN TCP or a server given by its IP address");
         default:

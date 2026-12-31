@@ -4,6 +4,7 @@
 #include <QJsonDocument>
 
 #include "types/global_consts.h"
+#include "utils/dns_utils/encrypteddns.h"
 #include "utils/languagesutil.h"
 #include "utils/log/categories.h"
 #include "utils/simplecrypt.h"
@@ -37,6 +38,7 @@ void EngineSettings::saveToSettings()
               d->connectedDnsInfo << d->dnsManager << d->networkPreferredProtocols <<
               d->isAPIAntiCensorship << d->decoyTrafficSettings << d->amneziawgPreset << d->serverRoutingMethod << d->protocolTweaksMethod <<
               static_cast<int>(d->IpStackEgress) << d->customSniDomain;
+        ds << forkMagic_ << d->customEncryptedDnsUrl << d->customEncryptedDnsIp;
     }
 
     QSettings settings;
@@ -110,6 +112,13 @@ bool EngineSettings::loadFromSettings()
             }
             if (version >= 13) {
                 ds >> d->customSniDomain;
+            }
+            if (!ds.atEnd()) {
+                quint32 forkMagic = 0;
+                ds >> forkMagic;
+                if (forkMagic == forkMagic_) {
+                    ds >> d->customEncryptedDnsUrl >> d->customEncryptedDnsIp;
+                }
             }
         }
 
@@ -254,6 +263,22 @@ void EngineSettings::setDnsPolicy(DNS_POLICY_TYPE policy)
     d->dnsPolicy = policy;
 }
 
+QString EngineSettings::customEncryptedDnsUrl() const
+{
+    return d->customEncryptedDnsUrl;
+}
+
+QString EngineSettings::customEncryptedDnsIp() const
+{
+    return d->customEncryptedDnsIp;
+}
+
+void EngineSettings::setCustomEncryptedDns(const QString &url, const QString &ip)
+{
+    d->customEncryptedDnsUrl = url;
+    d->customEncryptedDnsIp = ip;
+}
+
 DNS_MANAGER_TYPE EngineSettings::dnsManager() const
 {
     return d->dnsManager;
@@ -387,6 +412,8 @@ bool EngineSettings::operator==(const EngineSettings &other) const
             other.d->packetSize == d->packetSize &&
             other.d->macAddrSpoofing == d->macAddrSpoofing &&
             other.d->dnsPolicy == d->dnsPolicy &&
+            other.d->customEncryptedDnsUrl == d->customEncryptedDnsUrl &&
+            other.d->customEncryptedDnsIp == d->customEncryptedDnsIp &&
             other.d->tapAdapter == d->tapAdapter &&
             other.d->customOvpnConfigsPath == d->customOvpnConfigsPath &&
             other.d->isKeepAliveEnabled == d->isKeepAliveEnabled &&
@@ -457,6 +484,15 @@ void EngineSettingsData::validate()
     }
 
     dnsPolicy = enumFromInt<DNS_POLICY_TYPE>(static_cast<int>(dnsPolicy));
+    // The policy stays: with an incomplete custom server the lookups fail, they do not become plain ones.
+    if (!customEncryptedDnsUrl.isEmpty() && !encrypted_dns::isValidCustomUrl(customEncryptedDnsUrl)) {
+        qCWarning(LOG_BASIC) << "EngineSettings: customEncryptedDnsUrl invalid, clearing";
+        customEncryptedDnsUrl.clear();
+    }
+    if (!customEncryptedDnsIp.isEmpty() && !encrypted_dns::isValidCustomIp(customEncryptedDnsIp)) {
+        qCWarning(LOG_BASIC) << "EngineSettings: customEncryptedDnsIp invalid, clearing";
+        customEncryptedDnsIp.clear();
+    }
     dnsManager = enumFromInt<DNS_MANAGER_TYPE>(static_cast<int>(dnsManager));
     updateChannel = enumFromInt<UPDATE_CHANNEL>(static_cast<int>(updateChannel));
     serverRoutingMethod = enumFromInt<SERVER_ROUTING_METHOD_TYPE>(static_cast<int>(serverRoutingMethod));
@@ -521,6 +557,12 @@ void EngineSettingsData::fromJson(const QJsonObject &json)
 
     if (json.contains(kJsonDnsPolicyProp) && json[kJsonDnsPolicyProp].isDouble()) {
         dnsPolicy = enumFromInt<DNS_POLICY_TYPE>(json[kJsonDnsPolicyProp].toInt());
+    }
+    if (json.contains(kJsonCustomEncryptedDnsUrlProp) && json[kJsonCustomEncryptedDnsUrlProp].isString()) {
+        customEncryptedDnsUrl = json[kJsonCustomEncryptedDnsUrlProp].toString();
+    }
+    if (json.contains(kJsonCustomEncryptedDnsIpProp) && json[kJsonCustomEncryptedDnsIpProp].isString()) {
+        customEncryptedDnsIp = json[kJsonCustomEncryptedDnsIpProp].toString();
     }
 
     if (json.contains(kJsonDecoyTrafficSettingsProp) && json[kJsonDecoyTrafficSettingsProp].isObject()) {
@@ -612,6 +654,9 @@ QJsonObject EngineSettingsData::toJson(bool isForDebugLog) const
     json[kJsonDnsManagerProp] = static_cast<int>(dnsManager);
 #endif
     json[kJsonDnsPolicyProp] = static_cast<int>(dnsPolicy);
+    // Such an address can identify the user's account with the DNS service: not in the log.
+    json[kJsonCustomEncryptedDnsUrlProp] = isForDebugLog && !customEncryptedDnsUrl.isEmpty() ? QString("(set)") : customEncryptedDnsUrl;
+    json[kJsonCustomEncryptedDnsIpProp] = isForDebugLog && !customEncryptedDnsIp.isEmpty() ? QString("(set)") : customEncryptedDnsIp;
     json[kJsonDecoyTrafficSettingsProp] = decoyTrafficSettings.toJson();
     json[kJsonFirewallSettingsProp] = firewallSettings.toJson(isForDebugLog);
     json[kJsonIsAllowLanTrafficProp] = isAllowLanTraffic;
@@ -698,6 +743,8 @@ void EngineSettingsData::fromIni(QSettings &settings)
     dnsManager = enumFromString<DNS_MANAGER_TYPE>(settings.value(kIniDnsManagerProp, enumToString(defaults.dnsManager)).toString());
 #endif
     dnsPolicy = enumFromString<DNS_POLICY_TYPE>(settings.value(kIniDnsPolicyProp, enumToString(defaults.dnsPolicy)).toString());
+    customEncryptedDnsUrl = settings.value(kIniCustomEncryptedDnsUrlProp, defaults.customEncryptedDnsUrl).toString();
+    customEncryptedDnsIp = settings.value(kIniCustomEncryptedDnsIpProp, defaults.customEncryptedDnsIp).toString();
     settings.endGroup();
 }
 
@@ -731,6 +778,8 @@ void EngineSettingsData::toIni(QSettings &settings) const
 
     settings.beginGroup(QString("Advanced"));
     settings.setValue(kIniDnsPolicyProp, enumToString(dnsPolicy));
+    settings.setValue(kIniCustomEncryptedDnsUrlProp, customEncryptedDnsUrl);
+    settings.setValue(kIniCustomEncryptedDnsIpProp, customEncryptedDnsIp);
 #ifdef Q_OS_LINUX
     settings.setValue(kIniDnsManagerProp, enumToString(dnsManager));
 #endif

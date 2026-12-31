@@ -550,6 +550,26 @@ void Preferences::setDnsPolicy(DNS_POLICY_TYPE d)
     }
 }
 
+QString Preferences::customEncryptedDnsUrl() const
+{
+    return engineSettings_.customEncryptedDnsUrl();
+}
+
+QString Preferences::customEncryptedDnsIp() const
+{
+    return engineSettings_.customEncryptedDnsIp();
+}
+
+void Preferences::setCustomEncryptedDns(const QString &url, const QString &ip)
+{
+    if (engineSettings_.customEncryptedDnsUrl() != url || engineSettings_.customEncryptedDnsIp() != ip)
+    {
+        engineSettings_.setCustomEncryptedDns(url, ip);
+        emitEngineSettingsChanged();
+        emit customEncryptedDnsChanged(url, ip);
+    }
+}
+
 types::DecoyTrafficSettings Preferences::decoyTrafficSettings() const
 {
     return engineSettings_.decoyTrafficSettings();
@@ -791,6 +811,7 @@ void Preferences::setEngineSettings(const types::EngineSettings &es, bool fromJs
     setProxySettings(es.proxySettings());
     setPacketSize(es.packetSize());
     setMacAddrSpoofing(es.macAddrSpoofing());
+    setCustomEncryptedDns(es.customEncryptedDnsUrl(), es.customEncryptedDnsIp());
     setDnsPolicy(es.dnsPolicy());
     setKeepAlive(es.isKeepAliveEnabled());
     if (fromJson) {
@@ -1004,6 +1025,7 @@ void Preferences::loadIni()
     setProxySettings(es.proxySettings());
     setPacketSize(es.packetSize());
     setMacAddrSpoofing(es.macAddrSpoofing());
+    setCustomEncryptedDns(es.customEncryptedDnsUrl(), es.customEncryptedDnsIp());
     setDnsPolicy(es.dnsPolicy());
     setConnectedDnsInfo(es.connectedDnsInfo());
 #ifdef Q_OS_LINUX

@@ -20,6 +20,11 @@ private slots:
     void testEngineSettings_resetOnWindowsRelativeCustomOvpnPath();
     void testEngineSettings_oversizeNetworkPreferred();
     void testEngineSettings_outOfRangeDnsPolicy();
+    void testEngineSettings_encryptedDnsIsKept();
+    void testEngineSettings_encryptedDnsAndOtherBuilds();
+    void testEncryptedDns_customServer();
+    void testEncryptedDns_servers();
+    void testEncryptedDns_neverPlainInBetween();
 #ifdef CLI_ONLY
     void testEngineSettings_readsPerNetworkProtocolsFromIni();
     void testEngineSettings_iniWithoutNetworksClearsPerNetworkProtocols();

@@ -42,6 +42,9 @@ public:
     // Whether that asks a DNS server (or already has, and waits): a remote it keeps is a hostname without
     // an address yet.
     bool needsHostnameLookup(const QString &onlyProtocol = QString()) const;
+    // Whether App Internal DNS is an encrypted one whose server did not answer the last time (or is not set
+    // completely). Not about lookups through the proxy.
+    virtual bool isEncryptedDnsFailing() const;
     // Whether the OpenVPN config has a remote using this protocol (always false for WireGuard).
     bool hasRemoteWithProtocol(const QString &protocol) const;
 

@@ -20,7 +20,10 @@
 #include "types/sharesecurehotspot.h"
 #include "types/soundsettings.h"
 #include "types/splittunneling.h"
+#include "types/global_consts.h"
+#include "utils/dns_utils/dnsserversconfiguration.h"
 #include "utils/languagesutil.h"
+#include "utils/simplecrypt.h"
 
 void TestSettingsValidation::initTestCase()
 {
@@ -112,6 +115,166 @@ void TestSettingsValidation::testEngineSettings_outOfRangeDnsPolicy()
     data.dnsPolicy = static_cast<DNS_POLICY_TYPE>(999);
     data.validate();
     QCOMPARE(data.dnsPolicy, DNS_TYPE_CLOUDFLARE);
+}
+
+void TestSettingsValidation::testEngineSettings_encryptedDnsIsKept()
+{
+    // Nothing changes for those who do not choose it.
+    QCOMPARE(types::EngineSettings().dnsPolicy(), DNS_TYPE_CLOUDFLARE);
+    QVERIFY(types::EngineSettings().customEncryptedDnsUrl().isEmpty());
+
+    const QString url = "https://dns.example.com/dns-query/abc123";
+    for (const DNS_POLICY_TYPE policy : {DNS_TYPE_OS_DEFAULT, DNS_TYPE_OPEN_DNS, DNS_TYPE_CLOUDFLARE, DNS_TYPE_GOOGLE, DNS_TYPE_CONTROLD,
+                                         DNS_TYPE_CLOUDFLARE_ENCRYPTED, DNS_TYPE_GOOGLE_ENCRYPTED, DNS_TYPE_OPEN_DNS_ENCRYPTED,
+                                         DNS_TYPE_CONTROLD_ENCRYPTED, DNS_TYPE_CUSTOM_ENCRYPTED}) {
+        types::EngineSettings settings;
+        settings.setLanguage("en");  // loading fills in an empty one
+        settings.setDnsPolicy(policy);
+        settings.setCustomEncryptedDns(url, "192.168.1.53");
+        settings.saveToSettings();
+        types::EngineSettings loaded;
+        QVERIFY(loaded.loadFromSettings());
+        QCOMPARE(loaded.dnsPolicy(), policy);
+        QCOMPARE(loaded.customEncryptedDnsUrl(), url);
+        QCOMPARE(loaded.customEncryptedDnsIp(), QString("192.168.1.53"));
+        QVERIFY(loaded == settings);
+        const types::EngineSettings imported(settings.toJson(false));
+        QCOMPARE(imported.dnsPolicy(), policy);
+        QCOMPARE(imported.customEncryptedDnsUrl(), url);
+        // The log does not show the address: it can belong to the user's account with that service.
+        const QByteArray log = QJsonDocument(settings.toJson(true)).toJson();
+        QVERIFY(!log.contains("abc123") && !log.contains("192.168.1.53"));
+        settings.setCustomEncryptedDns(url, "192.168.1.54");
+        QVERIFY(loaded != settings);
+        QCOMPARE(enumFromInt<DNS_POLICY_TYPE>(static_cast<int>(policy)), policy);
+    }
+
+    // A server that cannot be used is not kept, but the choice is: it does not turn into plain DNS.
+    types::EngineSettingsData data;
+    data.dnsPolicy = DNS_TYPE_CUSTOM_ENCRYPTED;
+    data.customEncryptedDnsUrl = "http://dns.example.com/dns-query";
+    data.customEncryptedDnsIp = "dns.example.com";
+    data.validate();
+    QCOMPARE(data.dnsPolicy, DNS_TYPE_CUSTOM_ENCRYPTED);
+    QVERIFY(data.customEncryptedDnsUrl.isEmpty() && data.customEncryptedDnsIp.isEmpty());
+}
+
+void TestSettingsValidation::testEngineSettings_encryptedDnsAndOtherBuilds()
+{
+    types::EngineSettings settings;
+    settings.setDnsPolicy(DNS_TYPE_GOOGLE);
+    settings.setCustomSniDomain("sni.example.com");
+    settings.setCustomEncryptedDns("https://dns.example.com/dns-query", "192.168.1.53");
+    settings.saveToSettings();
+
+    // Build #42 and the official app write the same without the fork's part: read as before.
+    SimpleCrypt crypt(SIMPLE_CRYPT_KEY);
+    const QByteArray whole = crypt.decryptToByteArray(QSettings().value("engineSettings").toString());
+    QByteArray fork;
+    {
+        QDataStream ds(&fork, QIODevice::WriteOnly);
+        ds << quint32(0x464B4E31) << settings.customEncryptedDnsUrl() << settings.customEncryptedDnsIp();
+    }
+    QVERIFY(whole.endsWith(fork));
+    // The version, which those builds check, is still theirs.
+    quint32 magic = 0, version = 0;
+    QDataStream(whole) >> magic >> version;
+    QCOMPARE(version, 13u);
+    QSettings().setValue("engineSettings", crypt.encryptToString(whole.chopped(fork.size())));
+    types::EngineSettings loaded;
+    QVERIFY(loaded.loadFromSettings());
+    QCOMPARE(loaded.dnsPolicy(), DNS_TYPE_GOOGLE);
+    QCOMPARE(loaded.customSniDomain(), QString("sni.example.com"));
+    QVERIFY(loaded.customEncryptedDnsUrl().isEmpty() && loaded.customEncryptedDnsIp().isEmpty());
+    // Something else there (another version's) is ignored.
+    QSettings().setValue("engineSettings", crypt.encryptToString(whole.chopped(fork.size()) + QByteArray(8, 'x')));
+    QVERIFY(loaded.loadFromSettings());
+    QCOMPARE(loaded.customSniDomain(), QString("sni.example.com"));
+    QVERIFY(loaded.customEncryptedDnsUrl().isEmpty());
+}
+
+void TestSettingsValidation::testEncryptedDns_customServer()
+{
+    using namespace encrypted_dns;
+    for (const char *url : {"https://dns.example.com/dns-query", "https://dns.example.com:8443/dns-query", "https://dns.example.com/id?x=1"}) {
+        QVERIFY2(isValidCustomUrl(url), url);
+    }
+    for (const char *url : {"", "dns.example.com", "http://dns.example.com/dns-query", "https://dns.example.com", "https://dns.example.com/",
+                            "https://192.168.1.53/dns-query", "https://user:pw@dns.example.com/dns-query", "https://dns.example.com/dns-query#x",
+                            "https://dns.example.com/dns-query{?dns}", "https://dns.example.com/dns query", "https://dns.example.com/a\nb",
+                            "https://dns.example.com:0/dns-query", "https:///dns-query", "tls://dns.example.com/x"}) {
+        QVERIFY2(!isValidCustomUrl(url), url);
+    }
+    QVERIFY(isValidCustomIp("192.168.1.53"));
+    for (const char *ip : {"", "0.0.0.0", "dns.example.com", "192.168.1.53:443", "192.168.1.0/24", "::1"}) {
+        QVERIFY2(!isValidCustomIp(ip), ip);
+    }
+}
+
+void TestSettingsValidation::testEncryptedDns_servers()
+{
+    using namespace encrypted_dns;
+    const QString url = "https://dns.example.com/dns-query";
+    for (const DNS_POLICY_TYPE policy : {DNS_TYPE_OS_DEFAULT, DNS_TYPE_OPEN_DNS, DNS_TYPE_CLOUDFLARE, DNS_TYPE_GOOGLE, DNS_TYPE_CONTROLD}) {
+        QVERIFY(!isEncrypted(policy));
+        QVERIFY(forSetting(policy, url, "192.168.1.53").url.isEmpty());          // plain stays plain for direct lookups
+        QVERIFY(forProxiedLookups(policy, url, "192.168.1.53").url.startsWith("https://"));  // through a proxy: always encrypted
+    }
+    QCOMPARE(forProxiedLookups(DNS_TYPE_OS_DEFAULT, "", "").name, QString("Cloudflare"));
+    QCOMPARE(forProxiedLookups(DNS_TYPE_GOOGLE, "", "").name, QString("Google"));
+    for (const DNS_POLICY_TYPE policy : {DNS_TYPE_CLOUDFLARE_ENCRYPTED, DNS_TYPE_GOOGLE_ENCRYPTED, DNS_TYPE_OPEN_DNS_ENCRYPTED, DNS_TYPE_CONTROLD_ENCRYPTED}) {
+        const Server server = forSetting(policy, "", "");
+        QVERIFY(isEncrypted(policy));
+        QVERIFY(isValidCustomUrl(server.url));
+        QCOMPARE(server.ips.size(), 2);
+        QVERIFY(server == forProxiedLookups(policy, "", ""));
+    }
+    QCOMPARE(forSetting(DNS_TYPE_CUSTOM_ENCRYPTED, url, "192.168.1.53").ips, QStringList{"192.168.1.53"});
+    // Half set: no other service in its place.
+    QVERIFY(forSetting(DNS_TYPE_CUSTOM_ENCRYPTED, url, "").url.isEmpty());
+    QVERIFY(forSetting(DNS_TYPE_CUSTOM_ENCRYPTED, "", "192.168.1.53").url.isEmpty());
+    QVERIFY(forProxiedLookups(DNS_TYPE_CUSTOM_ENCRYPTED, url, "").url.isEmpty());
+}
+
+void TestSettingsValidation::testEncryptedDns_neverPlainInBetween()
+{
+    // As wsnet's resolver: with a url every lookup goes there, else to the servers (none: the system's DNS).
+    struct Resolver
+    {
+        std::string url;
+        std::vector<std::string> ips, servers;
+        QStringList states;  // what a lookup would use after each call
+        void setEncryptedServer(const std::string &u, const std::vector<std::string> &i) { url = u; ips = i; add(); }
+        void setDnsServers(const std::vector<std::string> &s) { servers = s; add(); }
+        void add() { states << (!url.empty() ? (ips.empty() ? "none" : "encrypted") : servers.empty() ? "system" : QString::fromStdString(servers[0])); }
+        QStringList take() { return std::exchange(states, QStringList()); }
+    };
+    auto &config = DnsServersConfiguration::instance();
+    Resolver resolver;
+    const auto apply = [&](DNS_POLICY_TYPE policy, const QString &url = QString(), const QString &ip = QString()) {
+        config.setDnsServersPolicy(policy, url, ip);
+        config.applyTo(resolver);
+        return resolver.take();
+    };
+    config.setDisconnectedState();
+    QCOMPARE(apply(DNS_TYPE_CLOUDFLARE).last(), QString("1.1.1.1"));
+    QCOMPARE(apply(DNS_TYPE_GOOGLE_ENCRYPTED), (QStringList{"encrypted", "encrypted"}));
+    QCOMPARE(resolver.url, std::string("https://dns.google/dns-query"));
+    QCOMPARE(apply(DNS_TYPE_CLOUDFLARE_ENCRYPTED), (QStringList{"encrypted", "encrypted"}));
+    // An incomplete custom server: lookups fail, no plain ones.
+    QCOMPARE(apply(DNS_TYPE_CUSTOM_ENCRYPTED, "https://dns.example.com/dns-query", ""), (QStringList{"none", "none"}));
+    QCOMPARE(apply(DNS_TYPE_CUSTOM_ENCRYPTED, "https://dns.example.com/dns-query", "192.168.1.53"), (QStringList{"encrypted", "encrypted"}));
+    // Back to a plain one: the new setting's server at once, never the system's in between.
+    QCOMPARE(apply(DNS_TYPE_CLOUDFLARE), (QStringList{"encrypted", "1.1.1.1"}));
+    // Connected: the tunnel's DNS. The reconnect uses the encrypted server again, first.
+    apply(DNS_TYPE_CLOUDFLARE_ENCRYPTED);
+    config.setConnectedState(QStringList{"10.255.255.2"});
+    config.applyTo(resolver);
+    QCOMPARE(resolver.take().last(), QString("system"));
+    config.setDisconnectedState();
+    config.applyTo(resolver);
+    QCOMPARE(resolver.take(), (QStringList{"encrypted", "encrypted"}));
+    config.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }
 
 #ifdef CLI_ONLY

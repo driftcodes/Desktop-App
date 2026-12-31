@@ -64,6 +64,7 @@ ConnectErrorClassification classifyConnectError(ConnectError err, bool isAutomat
         case ConnectError::kSocksUdpUnavailable:
         case ConnectError::kSocksUdpNoResponse:
         case ConnectError::kProxiedLookupFailed:
+        case ConnectError::kEncryptedDnsFailed:
             return ConnectErrorClassification::Unknown;
     }
     return ConnectErrorClassification::Unknown;

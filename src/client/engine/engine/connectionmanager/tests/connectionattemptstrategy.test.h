@@ -50,6 +50,7 @@ private slots:
     void testCustomConfigUnderProxyWithoutTcpRemoteResolvesNothing();
     void testCustomConfigNeedsHostnameLookup();
     void testCustomConfigHostnamesUnderProxy();
+    void testCustomConfigEncryptedDnsFailure();
     void testFactoryAutoAlwaysOnPlusKeepsWireguardWithCachedConfig();
     void testFactoryManualWireguardSubstitutionEmptyPortsGuard();
     void testAutoWalkSkipsEmptyPortsItem();

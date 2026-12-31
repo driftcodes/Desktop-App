@@ -757,6 +757,24 @@ void TestConnectionAttemptStrategy::testCustomConfigNeedsHostnameLookup()
     QVERIFY(!needs(makeWireGuardCustomConfigLocationInfo("vpn.example.com:51820"), true, true));
 }
 
+void TestConnectionAttemptStrategy::testCustomConfigEncryptedDnsFailure()
+{
+    for (const bool isFailing : {false, true}) {
+        auto info = customconfig_fixtures::makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote vpn.example.com 1194 udp\n");
+        info->isEncryptedDnsFailingNow = isFailing;
+        CustomConfigConnectionAttemptStrategy strategy(info, false, false);
+        QSignalSpy resolvedSpy(&strategy, &IConnectionAttemptStrategy::hostnamesResolved);
+        strategy.resolveHostnames();
+        info->lookups[0]->answer({});
+        QTRY_COMPARE(resolvedSpy.count(), 1);
+        const CurrentConnectionDescr descr = strategy.getCurrentConnectionSettings();
+        QCOMPARE(descr.connectionNodeType, CONNECTION_NODE_ERROR);
+        // Told apart, so that the window can say what to change (and does not try the best location).
+        QCOMPARE(descr.nodeError, isFailing ? ConnectError::kEncryptedDnsFailed : ConnectError::kLocationUnavailable);
+        QCOMPARE(info->lookups.count(), 1);
+    }
+}
+
 void TestConnectionAttemptStrategy::testCustomConfigHostnamesUnderProxy()
 {
     using customconfig_fixtures::makeRecordedLookupsLocationInfo;

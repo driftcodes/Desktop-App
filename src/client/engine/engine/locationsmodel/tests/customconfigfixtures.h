@@ -101,6 +101,9 @@ public:
     };
     QVector<std::shared_ptr<Lookup>> lookups;
 
+    bool isEncryptedDnsFailingNow = false;
+    bool isEncryptedDnsFailing() const override { return isEncryptedDnsFailingNow; }
+
     int directLookups() const
     {
         return static_cast<int>(std::count_if(lookups.begin(), lookups.end(), [](const auto &l) { return l->encryptedServerUrl.isEmpty(); }));

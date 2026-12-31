@@ -28,7 +28,9 @@ public:
     void setHostnameLookup(bool isActive, bool &bChanged);
     void setDNSServers(const QStringList &ips, bool &bChanged);
 
-    void setDnsPolicy(DNS_POLICY_TYPE dnsPolicy);
+    // encryptedServerIps: the addresses of an encrypted policy's server, permitted in the place of the plain
+    // servers (none of which is asked then).
+    void setDnsPolicy(DNS_POLICY_TYPE dnsPolicy, const QStringList &encryptedServerIps = QStringList());
 
     void setLocationsPingIps(const QStringList &listIps);
     void setCustomConfigPingIps(const QStringList &listIps);
@@ -98,5 +100,6 @@ private:
     QString connectingIp_;
     QStringList dnsIps_;
     DNS_POLICY_TYPE dnsPolicyType_;
+    QStringList encryptedDnsServerIps_;
 
 };

@@ -669,10 +669,13 @@ void Engine::initPart2()
     ISleepEvents *sleepEvents = CrossPlatformObjectFactory::createSleepEvents(this);
     networkDetectionManager_ = CrossPlatformObjectFactory::createNetworkDetectionManager(this, helper_, sleepEvents);
 
-    DnsServersConfiguration::instance().setDnsServersPolicy(engineSettings_.dnsPolicy());
-    WSNet::instance()->dnsResolver()->setDnsServers(DnsServersConfiguration::instance().getCurrentDnsServers());
+    DnsServersConfiguration::instance().setDnsServersPolicy(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
+                                                                engineSettings_.customEncryptedDnsIp());
+    applyDnsServers();
 
-    firewallExceptions_.setDnsPolicy(engineSettings_.dnsPolicy());
+    firewallExceptions_.setDnsPolicy(engineSettings_.dnsPolicy(),
+                                     encrypted_dns::forSetting(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
+                                                               engineSettings_.customEncryptedDnsIp()).ips);
 
     types::MacAddrSpoofing macAddrSpoofing = engineSettings_.macAddrSpoofing();
     //todo refactor
@@ -1971,7 +1974,9 @@ void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
     bool isAllowLanTrafficChanged = engineSettings_.isAllowLanTraffic() != engineSettings.isAllowLanTraffic();
     bool isUpdateChannelChanged = engineSettings_.updateChannel() != engineSettings.updateChannel();
     bool isTerminateSocketsChanged = engineSettings_.isTerminateSockets() != engineSettings.isTerminateSockets();
-    bool isDnsPolicyChanged = engineSettings_.dnsPolicy() != engineSettings.dnsPolicy();
+    bool isDnsPolicyChanged = engineSettings_.dnsPolicy() != engineSettings.dnsPolicy() ||
+                              engineSettings_.customEncryptedDnsUrl() != engineSettings.customEncryptedDnsUrl() ||
+                              engineSettings_.customEncryptedDnsIp() != engineSettings.customEncryptedDnsIp();
     bool isCustomOvpnConfigsPathChanged = engineSettings_.customOvpnConfigsPath() != engineSettings.customOvpnConfigsPath();
     bool isMACSpoofingChanged = engineSettings_.macAddrSpoofing() != engineSettings.macAddrSpoofing();
     bool isPacketSizeChanged =  engineSettings_.packetSize() != engineSettings.packetSize();
@@ -1993,11 +1998,15 @@ void Engine::setSettingsImpl(const types::EngineSettings &engineSettings)
 #endif
 
     if (isDnsPolicyChanged) {
-        firewallExceptions_.setDnsPolicy(engineSettings_.dnsPolicy());
+        firewallExceptions_.setDnsPolicy(engineSettings_.dnsPolicy(),
+                                     encrypted_dns::forSetting(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
+                                                               engineSettings_.customEncryptedDnsIp()).ips);
         if (connectStateController_->currentState() != CONNECT_STATE_CONNECTED && emergencyConnectStateController_->currentState() != CONNECT_STATE_CONNECTED) {
-            DnsServersConfiguration::instance().setDnsServersPolicy(engineSettings_.dnsPolicy());
-            WSNet::instance()->dnsResolver()->setDnsServers(DnsServersConfiguration::instance().getCurrentDnsServers());
+            DnsServersConfiguration::instance().setDnsServersPolicy(engineSettings_.dnsPolicy(), engineSettings_.customEncryptedDnsUrl(),
+                                                                engineSettings_.customEncryptedDnsIp());
+            applyDnsServers();
         }
+        updateDiagnosticProxyState();
     }
 
     if (isDnsWhileConnectedChanged) {
@@ -2363,7 +2372,7 @@ void Engine::onConnectionManagerConnected()
     WSNet::instance()->httpNetworkManager()->setProxySettings();
 
     DnsServersConfiguration::instance().setConnectedState(connectionManager_->getVpnAdapterInfo().dnsServersAsStringList());
-    WSNet::instance()->dnsResolver()->setDnsServers(DnsServersConfiguration::instance().getCurrentDnsServers());
+    applyDnsServers();
 
     if (engineSettings_.isTerminateSockets())
     {
@@ -2510,7 +2519,7 @@ void Engine::onConnectionManagerReconnecting()
     // of directly over the physical network.
     restoreWsnetProxySettings();
     DnsServersConfiguration::instance().setDisconnectedState();
-    WSNet::instance()->dnsResolver()->setDnsServers(DnsServersConfiguration::instance().getCurrentDnsServers());
+    applyDnsServers();
     connectStateController_->setConnectingState(LocationID());
     // Re-applied for the not-connected state; with a proxy set that is the narrow list.
     updateFirewallSettings();
@@ -3093,7 +3102,7 @@ void Engine::onEmergencyConnectionConnected()
     // disable proxy
     WSNet::instance()->httpNetworkManager()->setProxySettings();
     DnsServersConfiguration::instance().setConnectedState(emergencyConnectionManager_->getVpnAdapterInfo().dnsServersAsStringList());
-    WSNet::instance()->dnsResolver()->setDnsServers(DnsServersConfiguration::instance().getCurrentDnsServers());
+    applyDnsServers();
 #ifdef Q_OS_LINUX
     // Record the emergency tunnel's interface and DNS so the OS default DNS read scopes them out, matching
     // the normal connect path.
@@ -3114,7 +3123,7 @@ void Engine::onEmergencyConnectionDisconnected(DISCONNECT_REASON reason)
     const types::ProxySettings proxySettings = requestProxySettings();
     WSNet::instance()->httpNetworkManager()->setProxySettings(proxySettings.curlAddress().toStdString(), proxySettings.getUsername().toStdString(), proxySettings.getPassword().toStdString());
     DnsServersConfiguration::instance().setDisconnectedState();
-    WSNet::instance()->dnsResolver()->setDnsServers(DnsServersConfiguration::instance().getCurrentDnsServers());
+    applyDnsServers();
 #ifdef Q_OS_LINUX
     // Tunnel is down; stop scoping it out of the OS default DNS read.
     DnsUtils::setVpnContext("", QStringList());
@@ -3983,7 +3992,7 @@ void Engine::doDisconnectRestoreStuff()
     // enable proxy settings
     restoreWsnetProxySettings();
     DnsServersConfiguration::instance().setDisconnectedState();
-    WSNet::instance()->dnsResolver()->setDnsServers(DnsServersConfiguration::instance().getCurrentDnsServers());
+    applyDnsServers();
 
 
 #if defined (Q_OS_MACOS) || defined(Q_OS_LINUX)
@@ -4255,7 +4264,7 @@ void Engine::reportNoApiConnectivity(bool isResultTaken, const login_proxy::Logi
     const bool isTriedNextTime =
         isLoginFailedPath && !(isResultTaken && attempt.kind == login_proxy::LoginKind::kCredentials);
     const auto report = [this, isTriedNextTime]() {
-        emit loginError(LoginResult::kNoApiConnectivity, QString());
+        emit loginError(LoginResult::kNoApiConnectivity, noApiConnectivityReason());
         if (isTriedNextTime) {
             tryLoginNextConnectOrDisconnect_ = true;
         }
@@ -4450,8 +4459,24 @@ bool Engine::isAnyProxySelected() const
 void Engine::updateDiagnosticProxyState()
 {
     if (connectivityDiagnostic_) {
-        connectivityDiagnostic_->setProxySelected(isAnyProxySelected());
+        // Its comparison lookups use the system's DNS: with encrypted App Internal DNS they would show the
+        // names that the setting hides.
+        connectivityDiagnostic_->setProxySelected(isAnyProxySelected() || encrypted_dns::isEncrypted(engineSettings_.dnsPolicy()));
     }
+}
+
+void Engine::applyDnsServers()
+{
+    DnsServersConfiguration::instance().applyTo(*WSNet::instance()->dnsResolver());
+}
+
+QString Engine::noApiConnectivityReason() const
+{
+    // Only what is known: without a proxy the servers' names are looked up with the encrypted DNS server,
+    // and it did not answer.
+    const bool isEncryptedDnsFailing = !isAnyProxySelected() && encrypted_dns::isEncrypted(engineSettings_.dnsPolicy()) &&
+                                       WSNet::instance()->dnsResolver()->isEncryptedServerFailing();
+    return isEncryptedDnsFailing ? QString(login_proxy::kEncryptedDnsFailedMessage) : QString();
 }
 
 #ifdef Q_OS_WIN

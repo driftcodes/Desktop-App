@@ -300,7 +300,7 @@ inline QStringList ConnectivityDiagnosticResult::analyzeHints() const
     const bool allHttpFail = isFail(appApiNormal.status) && isFail(appApiV4.status);
 
     if (isNetworkProbingSkippedForProxy)
-        hints << QStringLiteral("HINT: a proxy is selected, so no network probe was sent (they would bypass it) - check that the proxy is running and its settings are correct.");
+        hints << QStringLiteral("HINT: a proxy is selected, or encrypted App Internal DNS, so no network probe was sent (they would bypass it) - check that the proxy is running and its settings are correct, or that the encrypted DNS server can be reached.");
     else if (isNetworkProbingCancelledForProxy)
         hints << QStringLiteral("HINT: a proxy was selected during the diagnostic; the probes already sent were cancelled and the results are incomplete - check that the proxy is running and its settings are correct.");
 

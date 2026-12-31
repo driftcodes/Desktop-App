@@ -7,6 +7,7 @@
 #include "preferenceswindow/toggleitem.h"
 #include "preferenceswindow/comboboxitem.h"
 #include "preferenceswindow/linkitem.h"
+#include "preferenceswindow/verticaleditboxitem.h"
 #include "preferenceswindow/preferencegroup.h"
 #include "tooltips/tooltiptypes.h"
 
@@ -35,12 +36,15 @@ signals:
 private slots:
     void onKeepAliveStateChanged(bool isChecked);
     void onAppInternalDnsItemChanged(QVariant dns);
+    void onCustomEncryptedDnsUrlChangedByUser(const QString &text);
+    void onCustomEncryptedDnsIpChangedByUser(const QString &text);
 #ifdef Q_OS_LINUX
     void onDnsManagerItemChanged(QVariant dns);
 #endif
 
     void onKeepAlivePreferencesChanged(bool b);
     void onDnsPolicyPreferencesChanged(DNS_POLICY_TYPE d);
+    void onCustomEncryptedDnsPreferencesChanged();
 #ifdef Q_OS_LINUX
     void onDnsManagerPreferencesChanged(DNS_MANAGER_TYPE d);
 #endif
@@ -54,6 +58,9 @@ protected:
     void hideOpenPopups() override;
 
 private:
+    void updateInternalDnsGroup();
+    QString internalDnsDescription() const;
+
     PreferenceGroup *advParametersGroup_;
     LinkItem *advParametersItem_;
 
@@ -61,6 +68,8 @@ private:
     ToggleItem *cbKeepAlive_;
     PreferenceGroup *internalDnsGroup_;
     ComboBoxItem *comboBoxAppInternalDns_;
+    VerticalEditBoxItem *editBoxCustomDnsUrl_;
+    VerticalEditBoxItem *editBoxCustomDnsIp_;
 
     PreferenceGroup *appPreferencesGroup_;
     LinkItem *appPreferencesItem_;

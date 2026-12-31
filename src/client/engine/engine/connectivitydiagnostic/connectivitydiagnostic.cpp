@@ -67,7 +67,7 @@ void ConnectivityDiagnostic::runLocalOnly()
     localOnlyCooldownTimer_.restart();
     result_ = ConnectivityDiagnosticResult();
     result_.isNetworkProbingSkippedForProxy = true;  // also tells the collector not to ask for the system proxy
-    qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy is selected (or its state is not known yet); "
+    qCInfo(LOG_BASIC) << "ConnectivityDiagnostic: a proxy or encrypted App Internal DNS is selected (or its state is not known yet); "
                          "collecting the local snapshot only, no network probe is sent";
     if (collector_ != nullptr)
         collector_->collectLocalSnapshot(result_);

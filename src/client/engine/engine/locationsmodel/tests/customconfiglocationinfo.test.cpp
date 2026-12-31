@@ -6,6 +6,7 @@
 #include "engine/customconfigs/wireguardcustomconfig.h"
 #include "engine/locationsmodel/customconfiglocationinfo.h"
 #include "engine/locationsmodel/tests/customconfigfixtures.h"
+#include "utils/dns_utils/dnsserversconfiguration.h"
 #include "types/locationid.h"
 
 using customconfig_fixtures::FakeDnsResult;
@@ -410,6 +411,33 @@ void TestCustomConfigLocationInfo::testDirectAnswersAreNotUsedThroughTheProxy()
     QCOMPARE(resolvedSpy.count(), 1);
     QCOMPARE(info->lookups.count(), 2);
     QVERIFY(!info->lookups[1]->encryptedServerUrl.isEmpty());
+}
+
+void TestCustomConfigLocationInfo::testProxiedLookupUsesTheEncryptedSetting()
+{
+    const QString body = "dev tun\nauth-user-pass\nremote a.example.com 1194 udp\nremote c.example.com 443 tcp\n";
+    auto &config = DnsServersConfiguration::instance();
+    const auto urlFor = [&](DNS_POLICY_TYPE policy, const QString &url = QString(), const QString &ip = QString()) {
+        config.setDnsServersPolicy(policy, url, ip);
+        auto info = makeRecordedLookupsLocationInfo(body);
+        info->resolveHostnamesThroughProxy(QString());
+        return info->lookups.count() == 1 ? info->lookups[0]->encryptedServerUrl : QString();
+    };
+    const QString custom = "https://dns.example.com/dns-query";
+    QCOMPARE(urlFor(DNS_TYPE_GOOGLE), QString("https://dns.google/dns-query"));
+    QCOMPARE(urlFor(DNS_TYPE_GOOGLE_ENCRYPTED), QString("https://dns.google/dns-query"));
+    QCOMPARE(urlFor(DNS_TYPE_OS_DEFAULT), QString("https://cloudflare-dns.com/dns-query"));
+    QCOMPARE(urlFor(DNS_TYPE_CUSTOM_ENCRYPTED, custom, "192.168.1.53"), custom);
+
+    // Not set completely: no lookup at all, neither another service's nor a direct one; the TCP remote is left.
+    config.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, custom, QString());
+    auto info = makeRecordedLookupsLocationInfo(body);
+    QSignalSpy resolvedSpy(info.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+    info->resolveHostnamesThroughProxy(QString());
+    QCOMPARE(info->lookups.count(), 0);
+    QCOMPARE(resolvedSpy.count(), 1);
+    QCOMPARE(info->getSelectedProtocol(), QString("tcp"));
+    config.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }
 
 void TestCustomConfigLocationInfo::testProxiedConfigHasNoRouteToTheServersName()

@@ -120,6 +120,9 @@ public:
 
     DNS_POLICY_TYPE dnsPolicy() const;
     void setDnsPolicy(DNS_POLICY_TYPE d);
+    QString customEncryptedDnsUrl() const;
+    QString customEncryptedDnsIp() const;
+    void setCustomEncryptedDns(const QString &url, const QString &ip);
 
     types::DecoyTrafficSettings decoyTrafficSettings() const;
     void setDecoyTrafficSettings(const types::DecoyTrafficSettings &d);
@@ -213,6 +216,7 @@ signals:
     void shareSecureHotspotChanged(const types::ShareSecureHotspot &ss);
     void shareProxyGatewayChanged(const types::ShareProxyGateway &sp);
     void dnsPolicyChanged(DNS_POLICY_TYPE d);
+    void customEncryptedDnsChanged(const QString &url, const QString &ip);
     void decoyTrafficSettingsChanged(const types::DecoyTrafficSettings &d);
     void dnsManagerChanged(DNS_MANAGER_TYPE d);
     void appSkinChanged(APP_SKIN s);

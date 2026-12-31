@@ -92,6 +92,8 @@ enum class ConnectError {
     kProxiedLookupFailed = 31,          // OpenVPN UDP through SOCKS5: the VPN server's hostname could not be looked
                                         // up through the proxy, and is not looked up outside it; the walk moves on
                                         // to OpenVPN TCP, else terminal
+    kEncryptedDnsFailed = 32,           // no proxy, encrypted App Internal DNS: its server did not answer, so the VPN
+                                        // server's hostname is not known; not looked up in plain text; terminal
 };
 
 enum PROXY_SHARING_TYPE {
@@ -104,7 +106,14 @@ enum DNS_POLICY_TYPE {
     DNS_TYPE_OPEN_DNS = 1,
     DNS_TYPE_CLOUDFLARE = 2,
     DNS_TYPE_GOOGLE = 3,
-    DNS_TYPE_CONTROLD = 4
+    DNS_TYPE_CONTROLD = 4,
+    // DNS over HTTPS (utils/dns_utils/encrypteddns.h). Saved by number: a build without them reads them as its
+    // default, Cloudflare.
+    DNS_TYPE_CLOUDFLARE_ENCRYPTED = 5,
+    DNS_TYPE_GOOGLE_ENCRYPTED = 6,
+    DNS_TYPE_OPEN_DNS_ENCRYPTED = 7,
+    DNS_TYPE_CONTROLD_ENCRYPTED = 8,
+    DNS_TYPE_CUSTOM_ENCRYPTED = 9
 };
 
 enum UPDATE_CHANNEL {

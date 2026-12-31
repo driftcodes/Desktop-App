@@ -11,6 +11,7 @@ class TestFirewallPolicy : public QObject
 private slots:
     void testNotConnectedExceptionsUnderProxy();
     void testNotConnectedExceptionsWithoutProxy();
+    void testEncryptedDnsExceptions();
     void testNoIcmpPingUnderTheFirewall();
     void testCustomRemoteOnlyForOpenVpnDuringASession();
     void testCustomRemoteTransport();

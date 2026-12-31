@@ -113,6 +113,8 @@ CurrentConnectionDescr CustomConfigConnectionAttemptStrategy::getCurrentConnecti
         ccd.connectionNodeType = CONNECTION_NODE_ERROR;
         if (isProxied_) {
             ccd.nodeError = ConnectError::kProxiedLookupFailed;  // the hostname of every remote left
+        } else if (locationInfo_->isEncryptedDnsFailing()) {
+            ccd.nodeError = ConnectError::kEncryptedDnsFailed;
         }
     }
 

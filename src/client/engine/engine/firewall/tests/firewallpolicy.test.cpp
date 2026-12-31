@@ -167,6 +167,40 @@ void TestFirewallPolicy::testNotConnectedExceptionsWithoutProxy()
     QVERIFY(exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(true, true).isEmpty());
 }
 
+void TestFirewallPolicy::testEncryptedDnsExceptions()
+{
+    const QStringList dohIps{"203.0.113.53", "203.0.113.54"};
+    for (const bool withProxy : {false, true}) {
+        FirewallExceptions exceptions = makeExceptions(withProxy);
+        exceptions.setDnsPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, dohIps);
+        // Windows: never for every program, for Windscribe's only without a proxy.
+        const QSet<QString> everyProgram = exceptions.getIPAddressesForNotConnectedState(false, true);
+        const QSet<QString> windscribeOnly = exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true);
+        QCOMPARE(everyProgram, QSet<QString>{"127.0.0.1"});
+        for (const QString &ip : dohIps) {
+            QCOMPARE(windscribeOnly.contains(ip), !withProxy);
+        }
+        // The plain servers are not opened, whatever was chosen before. ctrld's stay.
+        for (const QString &dns : HardcodedSettings::instance().cloudflareDns() + HardcodedSettings::instance().googleDns()) {
+            QVERIFY(!windscribeOnly.contains(dns));
+        }
+        for (const QString &dns : HardcodedSettings::instance().controldDns()) {
+            QVERIFY(windscribeOnly.contains(dns));
+        }
+        // Always On+ and the connected state open nothing for it.
+        for (const QString &ip : dohIps) {
+            QVERIFY(!exceptions.getIPAddressesForNotConnectedState(true, true).contains(ip));
+            QVERIFY(!exceptions.getIPAddressesForFirewallForConnectedState(true).contains(ip));
+        }
+    }
+    // Back to a plain one: that one's servers, not the encrypted one's.
+    FirewallExceptions exceptions = makeExceptions(false);
+    exceptions.setDnsPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, dohIps);
+    exceptions.setDnsPolicy(DNS_TYPE_CLOUDFLARE);
+    const QSet<QString> ips = exceptions.getWindscribeOnlyIPAddressesForNotConnectedState(false, true);
+    QVERIFY(ips.contains("1.1.1.1") && !ips.contains(dohIps[0]));
+}
+
 void TestFirewallPolicy::testNoIcmpPingUnderTheFirewall()
 {
     using namespace ping_policy;

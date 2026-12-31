@@ -201,6 +201,7 @@ inline bool isLoginEndedByProxyChange(bool isDroppedByWsnet, bool isHeld, bool i
 inline constexpr char kProxyInvalidMessage[] = "The proxy settings are invalid. Correct them in Proxy Settings.";
 inline constexpr char kProxyUnreachableMessage[] = "The proxy does not answer. Check that it is running, and its address and port.";
 inline constexpr char kProxyNoApiMessage[] = "The proxy answers, but Windscribe cannot be reached through it.";
+inline constexpr char kEncryptedDnsFailedMessage[] = "The encrypted DNS server does not answer. Change App Internal DNS in Advanced Options.";
 inline constexpr char kProxyChangedMessage[] = "The proxy settings changed, so the login was stopped. Try again.";
 
 // What follows when no API request succeeded although the proxy answers.

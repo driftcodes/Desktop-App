@@ -209,8 +209,14 @@ void CustomConfigLocationInfo::resolveSelectedNodeThroughProxy()
 {
     for (int i = nodeCount(); i > 0 && !isExistSelectedNode(); --i) {
         if (!failedProxiedLookups_.contains(remotes_[selected_].ipOrHostname_)) {
-            isProxiedLookupActive_ = true;
             const auto server = DnsServersConfiguration::instance().serverForProxiedLookups();
+            if (server.url.isEmpty()) {
+                qCWarning(LOG_CONNECTION) << "The custom encrypted DNS server is not set completely, no lookup through the proxy";
+                failedProxiedLookups_ << remotes_[selected_].ipOrHostname_;
+                selectNextNode();
+                continue;
+            }
+            isProxiedLookupActive_ = true;
             qCInfo(LOG_CONNECTION) << "Looking up" << remotes_[selected_].ipOrHostname_ << "over HTTPS, through the proxy, with" << server.name;
             lookUp(remotes_[selected_].ipOrHostname_, server.url);
             return;
@@ -218,6 +224,13 @@ void CustomConfigLocationInfo::resolveSelectedNodeThroughProxy()
         selectNextNode();
     }
     emit hostnamesResolved();
+}
+
+bool CustomConfigLocationInfo::isEncryptedDnsFailing() const
+{
+    return !DnsServersConfiguration::instance().getCurrentEncryptedServer().url.isEmpty() &&
+           (DnsServersConfiguration::instance().getCurrentEncryptedServer().ips.isEmpty() ||
+            WSNet::instance()->dnsResolver()->isEncryptedServerFailing());
 }
 
 int CustomConfigLocationInfo::nodeCount() const
