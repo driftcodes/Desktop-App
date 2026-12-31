@@ -42,7 +42,7 @@ public:
     // Both, for an OpenVPN config with a proxy or an encrypted App Internal DNS: the hostnames in its route lines are
     // looked up in the same way before hostnamesResolved(), and OpenVPN gets their addresses. It would ask the
     // system's DNS servers, in plain text. See routingNamesError(). They are looked up again for every attempt, also
-    // of an automatic reconnect. If that finds nothing, the last addresses that this object got are used.
+    // of an automatic reconnect, and without an answer for each of them there is no config: no earlier address is used.
     // Both: what was looked up with another App Internal DNS setting is not used, also when the setting is changed
     // while the lookup runs; it is looked up again.
     // Ends the lookups under way: no hostnamesResolved() comes from them, and nothing more is sent.
@@ -54,7 +54,7 @@ public:
     // completely). Not about lookups through the proxy.
     virtual bool isEncryptedDnsFailing() const;
     // Why the config cannot be used although a node is selected: kNoError; kHostnameNotAllowed (a name where only
-    // OpenVPN itself could look it up); kRouteLookupFailed or kEncryptedDnsFailed (a route's name was not found).
+    // OpenVPN itself could look it up); kRouteLookupFailed or kEncryptedDnsFailed (a route's name has no address yet).
     ConnectError routingNamesError() const;
     // Whether the OpenVPN config has a remote using this protocol (always false for WireGuard).
     bool hasRemoteWithProtocol(const QString &protocol) const;
@@ -144,9 +144,8 @@ private:
     bool isThroughProxy_ = false;
     QStringList failedProxiedLookups_;  // of this attempt
     bool isProxiedLookupActive_ = false;
-    QMap<QString, QStringList> routeAddresses_;  // the names of the route lines, their last answers
+    QMap<QString, QStringList> routeAddresses_;  // the names of the route lines, their answers for this attempt
     QStringList pendingRouteNames_;
-    QStringList failedRouteNames_;               // of this attempt
 };
 
 } //namespace locationsmodel

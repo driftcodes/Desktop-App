@@ -5083,6 +5083,25 @@ void TestConnectionManager::testProxiedLookupFailure()
     QTRY_VERIFY(cm_->connectTimer_.isActive());
     QCOMPARE(cm_->connectTimer_.interval(), 5000);
     QCOMPARE(errorSpy.count(), 0);
+    // It keeps failing, then there is an answer again: nothing is started before that, and then the connection comes back.
+    QSignalSpy startingSpy(cm_, &ConnectionManager::attemptStarting);  // comes before anything is given to a connector
+    for (int i = 0; i < 2; ++i) {
+        FIRE_RETRY();
+        QTRY_VERIFY(cm_->connectTimer_.isActive());
+        QVERIFY(!cm_->isConnectorDialed_);
+    }
+    QCOMPARE(startingSpy.count(), 0);
+    attemptStrategyFactory_->lastCreated()->setCurrentConnectionSettings(makeOpenVpnUdpDescr());
+    FIRE_RETRY();
+    QTRY_VERIFY(connectionFactory_->lastCreated() && connectionFactory_->lastCreated()->startConnectCount() > 0);
+    QCOMPARE(startingSpy.count(), 1);
+    connectionFactory_->lastCreated()->driveConnected(vpnAdapterInfo());
+    QTRY_COMPARE(cm_->state_, ConnectionManager::State::kConnected);
+    QCOMPARE(errorSpy.count(), 0);
+    // Disconnect during the wait ends it, and the lookups.
+    attemptStrategyFactory_->lastCreated()->setCurrentConnectionSettings(none);
+    connectionFactory_->lastCreated()->driveDisconnected();
+    QTRY_VERIFY(cm_->connectTimer_.isActive());
     const int canceled = attemptStrategyFactory_->lastCreated()->canceledLookups();
     cm_->clickDisconnect();
     QTRY_COMPARE(cm_->state_, ConnectionManager::State::kDisconnected);

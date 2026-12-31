@@ -608,14 +608,49 @@ void TestCustomConfigLocationInfo::testRouteNamesAreLookedUpProtected()
     QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains(
         "\nroute 5.6.7.10 255.255.255.255\nroute 10.1.0.0 255.255.0.0 192.168.1.9\nroute 10.2.0.0 255.255.0.0 vpn_gateway\n"));
     QVERIFY(!info->getOvpnConfigForSelectedEndpoint().contains("5.6.7.8"));
-    // No answer this time: the connection restores itself with the last one.
+    // An attempt gets no address of an earlier one, whatever the reason and whichever of the two names it is. A timeout, a
+    // refused certificate, NXDOMAIN and a name without addresses all come as an answer without addresses.
+    const std::vector<std::string> none, onlyIpv6{"2001:db8::1"}, invalid{"", "5.6.7", "files.example.com"};
+    int resolved = 2;
+    for (const auto &[destination, gateway] : std::vector<std::pair<std::vector<std::string>, std::vector<std::string>>>{
+             {none, none}, {none, {"192.168.1.10"}}, {{"5.6.7.11"}, none}, {onlyIpv6, {"192.168.1.10"}}, {{"5.6.7.11"}, onlyIpv6},
+             {invalid, {"192.168.1.10"}}, {{"5.6.7.11"}, invalid}}) {
+        const int next = info->lookups.count();
+        resolve();
+        QCOMPARE(info->lookups.count(), next + 2);
+        QVERIFY(info->routingNamesError() != ConnectError::kNoError);  // nothing to start with before the answers either
+        info->lookups[next]->answer(destination);
+        info->lookups[next + 1]->answer(gateway);
+        ++resolved;
+        QTRY_COMPARE(resolvedSpy.count(), resolved);
+        QCOMPARE(info->routingNamesError(), ConnectError::kRouteLookupFailed);
+        const QString failed = info->getOvpnConfigForSelectedEndpoint();
+        QVERIFY(!failed.contains("5.6.7.10") && !failed.contains("192.168.1.9"));
+        QCOMPARE(info->directLookups(), isProxied ? 0 : info->lookups.count());
+    }
+    // Given up after one of two answers: that one does not count for the next attempt.
+    int next = info->lookups.count();
     resolve();
-    QCOMPARE(info->lookups.count(), first + 6);
-    info->lookups[first + 4]->answer({});
-    info->lookups[first + 5]->answer({"192.168.1.10"});
-    QTRY_COMPARE(resolvedSpy.count(), 3);
+    info->lookups[next]->answer({"5.6.7.12"});
+    QTRY_COMPARE(info->pendingRouteNames_.count(), 1);
+    info->cancelLookups();
+    info->lookups[next + 1]->answer({"192.168.1.12"});
+    QCoreApplication::processEvents();
+    QCOMPARE(resolvedSpy.count(), resolved);
+    QVERIFY(info->routingNamesError() != ConnectError::kNoError);
+    // The service answers again: the new addresses, and only those.
+    next = info->lookups.count();
+    resolve();
+    QTRY_VERIFY(info->lookups.count() >= next + 2);
+    next = info->lookups.count() - 2;
+    info->lookups[next]->answer({"5.6.7.13"});
+    info->lookups[next + 1]->answer({"192.168.1.13"});
+    QTRY_COMPARE(resolvedSpy.count(), resolved + 1);
     QCOMPARE(info->routingNamesError(), ConnectError::kNoError);
-    QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains("\nroute 5.6.7.10 255.255.255.255\nroute 10.1.0.0 255.255.0.0 192.168.1.10\n"));
+    QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains(
+        "\nroute 5.6.7.13 255.255.255.255\nroute 10.1.0.0 255.255.0.0 192.168.1.13\nroute 10.2.0.0 255.255.0.0 vpn_gateway\n"));
+    info->cancelLookups();
+    QVERIFY(info->routingNamesError() != ConnectError::kNoError);
     dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }
 
@@ -696,7 +731,7 @@ void TestCustomConfigLocationInfo::testRouteNamesOfAnotherDnsSetting()
         info->lookups[2]->answer({"5.6.7.10"});
         QTRY_COMPARE(resolvedSpy.count(), 2);
         QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains("route 5.6.7.10\n"));
-        // The last answer of another setting does not stand in for a failed lookup.
+        // Nor does an answer of another setting stand in for a failed lookup.
         dns.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, "https://c.example.com/dns-query", "192.168.1.53");
         resolve();
         QCOMPARE(info->lookups.count(), 4);

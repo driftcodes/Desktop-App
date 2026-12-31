@@ -899,6 +899,30 @@ void TestConnectionAttemptStrategy::testCustomConfigRouteNames()
         QCOMPARE(descr.connectionNodeType, CONNECTION_NODE_CUSTOM_CONFIG);
         QCOMPARE(descr.ip, QString("5.6.7.8"));
         QVERIFY(descr.openVpn.customConfig.contains("route 192.168.1.9 255.255.255.255\n"));
+        // Found once, then not: nothing to dial, until there is a new answer.
+        for (const std::vector<std::string> &answer : std::vector<std::vector<std::string>>{{}, {"2001:db8::1"}, {"192.168.1.10"}}) {
+            const int resolved = resolvedSpy.count();
+            strategy.resolveHostnames();
+            info->lookups.last()->answer(answer);
+            QTRY_COMPARE(resolvedSpy.count(), resolved + 1);
+            descr = strategy.getCurrentConnectionSettings();
+            const bool isFound = answer == std::vector<std::string>{"192.168.1.10"};
+            QCOMPARE(descr.connectionNodeType, isFound ? CONNECTION_NODE_CUSTOM_CONFIG : CONNECTION_NODE_ERROR);
+            QVERIFY(isFound || descr.nodeError == ConnectError::kRouteLookupFailed);
+            QCOMPARE(descr.openVpn.customConfig.contains("route 192.168.1.10 255.255.255.255\n"), isFound);
+            QVERIFY(!descr.openVpn.customConfig.contains("192.168.1.9"));
+        }
+        QCOMPARE(info->directLookups(), 0);
+
+        // The server's own name fails: that is the error, and the route's name is not asked for.
+        auto named = customconfig_fixtures::makeRecordedLookupsLocationInfo(head + QString("remote vpn.example.com 443 %1\n").arg(carriesUdp ? "udp" : "tcp"));
+        CustomConfigConnectionAttemptStrategy unresolved(named, true, carriesUdp);
+        QSignalSpy unresolvedSpy(&unresolved, &IConnectionAttemptStrategy::hostnamesResolved);
+        unresolved.resolveHostnames();
+        named->lookups[0]->answer({});
+        QTRY_COMPARE(unresolvedSpy.count(), 1);
+        QCOMPARE(named->lookups.count(), 1);
+        QCOMPARE(unresolved.getCurrentConnectionSettings().nodeError, ConnectError::kProxiedLookupFailed);
 
         CustomConfigConnectionAttemptStrategy refused(customconfig_fixtures::makeRecordedLookupsLocationInfo(head + "local host.example.com\n" + remote), true, carriesUdp);
         refused.resolveHostnames();

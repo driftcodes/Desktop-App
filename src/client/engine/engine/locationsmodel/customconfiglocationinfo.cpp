@@ -91,7 +91,6 @@ void CustomConfigLocationInfo::dropAnswersOfAnotherSetting()
     }
     dnsSetting_ = setting;
     cancelLookups();
-    routeAddresses_.clear();
     if (std::none_of(remotes_.cbegin(), remotes_.cend(), [](const RemoteDescr &rd) { return rd.isHostname; })) {
         return;
     }
@@ -153,6 +152,7 @@ void CustomConfigLocationInfo::cancelLookups()
     }
     isProxiedLookupActive_ = false;
     pendingRouteNames_.clear();
+    routeAddresses_.clear();
     if (!bAllResolved_) {
         remotes_.clear();  // the next resolveHostnames() starts from the beginning
     }
@@ -218,7 +218,6 @@ void CustomConfigLocationInfo::resolveHostnamesThroughProxy(const QString &onlyP
         // Nothing found out without the proxy is used with it.
         cancelLookups();
         remotes_.clear();
-        routeAddresses_.clear();
         selected_ = selectedHostname_ = 0;
         isThroughProxy_ = true;
         bAllResolved_ = true;
@@ -284,14 +283,13 @@ customconfigs::OvpnRoutingNames CustomConfigLocationInfo::routingNames() const
 
 void CustomConfigLocationInfo::finishResolving()
 {
-    failedRouteNames_.clear();
+    routeAddresses_.clear();  // only what is found for this attempt counts
     const customconfigs::OvpnRoutingNames names = routingNames();
     if (isExistSelectedNode() && names.unsupportedLine.isEmpty()) {
         const auto server = isThroughProxy_ ? DnsServersConfiguration::instance().serverForProxiedLookups() : encrypted_dns::Server();
         for (const QString &name : names.routeNames) {
             if (isThroughProxy_ && server.url.isEmpty()) {
                 qCWarning(LOG_CONNECTION) << "The custom encrypted DNS server is not set completely, no lookup of a route's name";
-                failedRouteNames_ << name;
                 continue;
             }
             pendingRouteNames_ << name;
@@ -317,12 +315,9 @@ void CustomConfigLocationInfo::onRouteLookupFinished(const QString &hostname, st
             addresses << QString::fromStdString(ip);
         }
     }
-    if (addresses.isEmpty() && routeAddresses_.contains(hostname)) {
-        // A short DNS outage must not end a connection that restores itself.
-        qCWarning(LOG_CONNECTION) << "No new address was found for" << hostname << "in a route of the custom config; the last one of this connection is used";
-    } else if (addresses.isEmpty()) {
+    if (addresses.isEmpty()) {
+        // Whatever the reason, an earlier address is not used: the route could lead to the wrong place, or out of the tunnel.
         qCWarning(LOG_CONNECTION) << "No IPv4 address was found for" << hostname << "in a route of the custom config; it is not looked up elsewhere";
-        failedRouteNames_ << hostname;
     } else {
         routeAddresses_[hostname] = addresses;
     }
@@ -338,7 +333,8 @@ ConnectError CustomConfigLocationInfo::routingNamesError() const
         qCWarning(LOG_CONNECTION) << "The custom config has a hostname where only OpenVPN could look it up, in plain DNS:" << unsupportedLine;
         return ConnectError::kHostnameNotAllowed;
     }
-    if (failedRouteNames_.isEmpty()) {
+    const QStringList names = routingNames().routeNames;
+    if (!isExistSelectedNode() || std::all_of(names.cbegin(), names.cend(), [this](const QString &name) { return routeAddresses_.contains(name); })) {
         return ConnectError::kNoError;
     }
     return !isThroughProxy_ && isEncryptedDnsFailing() ? ConnectError::kEncryptedDnsFailed : ConnectError::kRouteLookupFailed;
