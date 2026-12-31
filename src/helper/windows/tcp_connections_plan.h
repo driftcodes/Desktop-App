@@ -54,6 +54,7 @@ struct Transport
         kNone,          // nothing to protect: no proxy, one on another computer, or OpenVPN is not connected to it now
         kVerified,      // owners and hops are the proxy's
         kUnidentified,  // the proxy is on this computer, but not to be told which process it is
+        kAmbiguous,     // it is known, but more than one program behind it could be the VPN's way out
     };
     Status status = Status::kNone;
     std::set<uint32_t> owners;
@@ -63,6 +64,12 @@ struct Transport
 inline bool isSame(const Connection &a, const Connection &b)
 {
     return a.local == b.local && a.remote == b.remote;
+}
+
+// None is ended then but ctrld's: whichever is ended could be the VPN's transport, and the connection would never last.
+inline bool isCleanupSkipped(Transport::Status status)
+{
+    return status == Transport::Status::kUnidentified || status == Transport::Status::kAmbiguous;
 }
 
 inline bool isOtherEnd(const Connection &a, const Connection &b)
@@ -76,6 +83,38 @@ inline bool isWithinThisComputer(const Connection &c)
     return c.remote.ip.isLoopbackOrUnspecified() || c.remote.ip == c.local.ip;
 }
 
+// Somebody else opened it to c's process, which listens there.
+inline bool isAccepted(const Connection &c, const std::vector<Connection> &connections)
+{
+    for (const Connection &l : connections) {
+        if (l.state == State::kListen && l.pid == c.pid && l.local.port == c.local.port) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A helper that was restarted does not have the session's OpenVPN process, which can have outlived the previous one. It
+// is there if Windscribe's OpenVPN has a connection of its own making to a program here that is not Windscribe's
+// (stunnel and wstunnel are): that is a proxy, and nobody knows any more whether it is the session's.
+template <typename IsOpenVpn, typename IsOwn>
+bool isSessionForgotten(const std::vector<Connection> &connections, IsOpenVpn isOpenVpn, IsOwn isOwn)
+{
+    for (const Connection &c : connections) {
+        if (c.state != State::kEstablished || !isWithinThisComputer(c) || !isOpenVpn(c.pid) || isAccepted(c, connections)) {
+            continue;
+        }
+        bool isToOwnProgram = false;
+        for (const Connection &end : connections) {
+            isToOwnProgram = isToOwnProgram || (end.state != State::kListen && isOtherEnd(c, end) && isOwn(end.pid));
+        }
+        if (!isToOwnProgram) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // connections: of both address families.
 inline Transport findTransport(const std::vector<Connection> &connections, const std::optional<SessionProxy> &session)
 {
@@ -83,9 +122,9 @@ inline Transport findTransport(const std::vector<Connection> &connections, const
     if (!session || session->openVpnPid == 0) {
         return transport;
     }
-    const auto unidentified = [] {
+    const auto nothingToEnd = [](Transport::Status status) {
         Transport t;
-        t.status = Transport::Status::kUnidentified;
+        t.status = status;
         return t;
     };
     // The process at the other end. 0 and 4 are Windows itself: a connection whose process is gone, or a driver's.
@@ -106,7 +145,7 @@ inline Transport findTransport(const std::vector<Connection> &connections, const
     for (const Connection &c : connections) {
         if (c.state == State::kEstablished && c.pid == session->openVpnPid && c.remote == session->proxy && isWithinThisComputer(c) &&
             !addOwnerOf(c)) {
-            return unidentified();
+            return nothingToEnd(Transport::Status::kUnidentified);
         }
     }
     if (transport.owners.empty()) {
@@ -114,33 +153,41 @@ inline Transport findTransport(const std::vector<Connection> &connections, const
     }
     transport.status = Transport::Status::kVerified;
 
-    // A proxy that reaches its server through another one on this computer: followed only while none of those found so far
-    // has a connection to elsewhere.
+    // A proxy may reach its server through another one on this computer: every connection that it opened to a program here
+    // is followed, also when it has some to elsewhere, since those can be for other programs. All of these hops stay.
+    const std::set<uint32_t> direct = transport.owners;  // OpenVPN itself is connected to them
+    std::set<uint32_t> exits;                            // of the owners, the ones with a connection to elsewhere
     for (size_t known = 0; known != transport.owners.size();) {
         known = transport.owners.size();
         std::vector<Connection> next;
         for (const Connection &c : connections) {
-            if (c.state != State::kEstablished || transport.owners.count(c.pid) == 0) {
+            if (c.state != State::kEstablished || transport.owners.count(c.pid) == 0 || isAccepted(c, connections)) {
                 continue;
             }
             if (!isWithinThisComputer(c)) {
-                return transport;
+                exits.insert(c.pid);
+                continue;
             }
             bool isKnownHop = false;
             for (const Connection &hop : transport.hops) {
                 isKnownHop = isKnownHop || isSame(hop, c);
             }
-            // Not one that somebody else opened to it: a listener of its own is at this end then.
-            bool isAccepted = false;
-            for (const Connection &l : connections) {
-                isAccepted = isAccepted || (l.state == State::kListen && l.pid == c.pid && l.local.port == c.local.port);
-            }
-            if (!isKnownHop && !isAccepted) {
+            if (!isKnownHop) {
                 next.push_back(c);
             }
         }
         for (const Connection &c : next) {
-            addOwnerOf(c);
+            if (!addOwnerOf(c)) {
+                return nothingToEnd(Transport::Status::kAmbiguous);
+            }
+        }
+    }
+    // More than one of them reaches the outside: which one carries the VPN is not to be seen in the table. Ending the
+    // others' connections could end the VPN, and leaving all of them alone would exempt programs that may have nothing to
+    // do with it.
+    for (const uint32_t pid : exits) {
+        if (exits.size() > 1 && direct.count(pid) == 0) {
+            return nothingToEnd(Transport::Status::kAmbiguous);
         }
     }
     return transport;
@@ -159,21 +206,12 @@ inline bool isTransport(const Connection &c, const Transport &transport, const s
             return true;
         }
     }
-    if (transport.owners.count(c.pid) == 0 || isWithinThisComputer(c)) {
-        return false;
-    }
-    for (const Connection &l : connections) {
-        if (l.state == State::kListen && l.pid == c.pid && l.local.port == c.local.port) {
-            return false;
-        }
-    }
-    return true;
+    return transport.owners.count(c.pid) > 0 && !isWithinThisComputer(c) && !isAccepted(c, connections);
 }
 
 // Indexes of the connections to end. isLocalAddress(ip): see keepLocalSockets; isCtrld, isOwn and isListed(pid): Windscribe's
 // DNS program, its other programs, the split tunneling's list, which is of the programs to leave alone (isExclude) or of the only
-// ones to consider. With a proxy on this computer that could not be identified nothing is ended but ctrld's: whatever is
-// ended could be the VPN's transport, and the connection would never last. The caller reports that.
+// ones to consider. The caller reports a cleanup that is skipped (isCleanupSkipped).
 template <typename IsLocalAddress, typename IsCtrld, typename IsOwn, typename IsListed>
 std::vector<size_t> connectionsToEnd(const std::vector<Connection> &connections, const Transport &transport, bool keepLocalSockets,
                                      bool isExclude, IsLocalAddress isLocalAddress, IsCtrld isCtrld, IsOwn isOwn, IsListed isListed)
@@ -188,7 +226,7 @@ std::vector<size_t> connectionsToEnd(const std::vector<Connection> &connections,
             result.push_back(i);
             continue;
         }
-        if (transport.status == Transport::Status::kUnidentified || isTransport(c, transport, connections) || isOwn(c.pid) ||
+        if (isCleanupSkipped(transport.status) || isTransport(c, transport, connections) || isOwn(c.pid) ||
             isListed(c.pid) == isExclude) {
             continue;
         }

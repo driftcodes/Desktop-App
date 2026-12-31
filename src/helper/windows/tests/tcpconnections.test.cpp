@@ -231,11 +231,99 @@ void testChainOnThisComputer()
     c.pair("chain", kCore, at("127.0.0.1", 50030), kSecondProxy, at("127.0.0.1", 1080));
     c.pair("browser to second", kBrowser, at("127.0.0.1", 50031), kSecondProxy, at("127.0.0.1", 1080));
     VERIFY(c.ended() == (Names{"browser", "mail", "ssh", "browser to second", "browser to second'"}));
-    // One with a connection to its server is not followed: what it has here is for other programs.
-    c = usual();
-    c.listen(kMail, at("127.0.0.1", 8080));
-    c.pair("site", kCore, at("127.0.0.1", 50032), kMail, at("127.0.0.1", 8080));
-    VERIFY(c.ended() == (Names{"browser", "mail", "ssh", "site", "site'"}));
+    // The second one has no TCP connection of its own (its way out is UDP): the hop stays, the rest is ended.
+    c.table.erase(c.table.begin() + server);
+    c.names.erase(c.names.begin() + server);
+    VERIFY(c.ended() == (Names{"browser", "mail", "ssh", "browser to second", "browser to second'"}));
+}
+
+void testMixedChain()
+{
+    // Review of the corrections, 3: the first proxy has a connection to elsewhere besides, for another program or its own
+    // rules. Before, that one alone made the VPN's hop and the second proxy's connection to the server be ended.
+    Computer c = usual();
+    c.add("ctrld", kCtrld, at("192.168.1.5", 50015), at("198.51.100.8", 443));
+    const auto server = std::find(c.names.begin(), c.names.end(), "proxy to server") - c.names.begin();
+    c.table[server].pid = kSecondProxy;
+    c.listen(kSecondProxy, at("127.0.0.1", 1080));
+    c.pair("chain", kCore, at("127.0.0.1", 50030), kSecondProxy, at("127.0.0.1", 1080));
+    VERIFY(c.transport().status == Status::kVerified);
+    VERIFY(c.ended() == (Names{"browser", "mail", "ssh", "ctrld"}));
+    Computer mixed = c;
+    mixed.add("other", kCore, at("192.168.1.5", 50029), at("198.51.100.17", 443));
+    VERIFY(mixed.transport().status == Status::kAmbiguous && isCleanupSkipped(mixed.transport().status));
+    VERIFY(mixed.ended() == Names{"ctrld"});
+    mixed.isExclude = false;
+    mixed.listed = {kMail, kCore, kSecondProxy};
+    VERIFY(mixed.ended() == Names{"ctrld"});
+    // Over IPv6 likewise.
+    mixed = c;
+    mixed.add("other", kCore, at("fd00::5", 50029), at("2001:db8::17", 443));
+    VERIFY(mixed.transport().status == Status::kAmbiguous);
+    // Three in a row, the extra connection at the one in the middle.
+    mixed = c;
+    mixed.table[server].pid = 220;
+    mixed.listen(220, at("127.0.0.1", 1090));
+    mixed.pair("chain 2", kSecondProxy, at("127.0.0.1", 50040), 220, at("127.0.0.1", 1090));
+    VERIFY(mixed.ended() == (Names{"browser", "mail", "ssh", "ctrld"}));
+    mixed.add("other", kSecondProxy, at("192.168.1.5", 50029), at("198.51.100.17", 443));
+    VERIFY(mixed.transport().status == Status::kAmbiguous && mixed.ended() == Names{"ctrld"});
+    // The second one's way out is UDP, which the table does not show: the hop to it stays, nothing is ambiguous.
+    mixed = c;
+    mixed.table[server].pid = kCore;
+    VERIFY(mixed.transport().status == Status::kVerified);
+    VERIFY(mixed.ended() == (Names{"browser", "mail", "ssh", "ctrld"}));
+    // The next one's process is not to be seen.
+    for (const int how : {0, 1, 2}) {
+        mixed = c;
+        const auto end = std::find(mixed.names.begin(), mixed.names.end(), "chain'") - mixed.names.begin();
+        if (how == 0) {
+            mixed.table.erase(mixed.table.begin() + end);
+            mixed.names.erase(mixed.names.begin() + end);
+        } else {
+            mixed.table[end].pid = how == 1 ? 0u : uint32_t(kSystem);
+        }
+        VERIFY(mixed.transport().status == Status::kAmbiguous && mixed.ended() == Names{"ctrld"});
+    }
+    // What others opened to the proxy, and a server of its own, make no chain: the ordinary cleanup goes on.
+    mixed = usual();
+    mixed.pair("browser to proxy", kBrowser, at("127.0.0.1", 50010), kCore, at("127.0.0.1", 2090));
+    mixed.listen(kCore, at("127.0.0.1", 9000));
+    mixed.pair("itself", kCore, at("127.0.0.1", 50011), kCore, at("127.0.0.1", 9000));
+    VERIFY(mixed.transport().status == Status::kVerified);
+    VERIFY(mixed.ended() == (Names{"browser", "mail", "ssh", "browser to proxy", "browser to proxy'"}));
+}
+
+void testProxyClientsWithAllowLan()
+{
+    // "Allow LAN" keeps every connection to this computer and the network, as before, a program's to the proxy included; its
+    // connections to elsewhere end either way.
+    Computer c = usual();
+    c.pair("browser to proxy", kBrowser, at("127.0.0.1", 50010), kCore, at("127.0.0.1", 2090));
+    VERIFY(c.ended() == (Names{"browser", "mail", "ssh", "browser to proxy", "browser to proxy'"}));
+    c.keepLocal = true;
+    VERIFY(c.ended() == (Names{"browser", "mail", "ssh"}));
+}
+
+void testRestartedHelper()
+{
+    // The helper was restarted, OpenVPN and its connection to the proxy go on: this instance has no session.
+    const auto isForgotten = [](const Computer &c) {
+        return isSessionForgotten(c.table, [](uint32_t p) { return p == kOpenVpn; }, [](uint32_t p) { return p == kOpenVpn || p == kApp; });
+    };
+    Computer c = usual();
+    c.session.reset();
+    VERIFY(isForgotten(c));
+    // Its management connection, which the app opened; and stunnel's or wstunnel's, Windscribe's own. No proxy: as before.
+    c = Computer();
+    c.session.reset();
+    c.listen(kOpenVpn, at("127.0.0.1", 7000));
+    c.pair("management", kApp, at("127.0.0.1", 50050), kOpenVpn, at("127.0.0.1", 7000));
+    VERIFY(!isForgotten(c));
+    c.listen(kApp, at("127.0.0.1", 1194));
+    c.pair("stealth", kOpenVpn, at("127.0.0.1", 50051), kApp, at("127.0.0.1", 1194));
+    c.add("vpn", kOpenVpn, at("192.168.1.5", 50052), at("203.0.113.9", 443));
+    VERIFY(!isForgotten(c));
 }
 
 void testUnidentifiedOwner()
@@ -275,6 +363,8 @@ void testOneWayToEndConnections()
     }
     VERIFY(close.find("findTransport(connections, session)") != std::string::npos);
     VERIFY(close.find("OpenVPNController::instance().sessionProxy()") != std::string::npos);
+    VERIFY(close.find("!session && tcp_connections::isSessionForgotten(") != std::string::npos);
+    VERIFY(close.find("return !tcp_connections::isCleanupSkipped(transport.status);") != std::string::npos);
     for (const char *name : {"process_command.cpp", "split_tunneling/split_tunneling.cpp"}) {
         const std::string source = read(name);
         VERIFY(source.find("CloseTcpConnections::closeAllTcpConnections(") != std::string::npos);
@@ -293,6 +383,9 @@ int main()
     testRemoteProxy();
     testOwnerChanges();
     testChainOnThisComputer();
+    testMixedChain();
+    testProxyClientsWithAllowLan();
+    testRestartedHelper();
     testUnidentifiedOwner();
     testOneWayToEndConnections();
     if (g_failures == 0) {

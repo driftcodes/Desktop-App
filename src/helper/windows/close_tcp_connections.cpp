@@ -82,26 +82,29 @@ bool CloseTcpConnections::closeAllTcpConnections(bool keepLocalSockets, bool isE
                                 endpoint(types::IpAddress::IPv4, &row.dwRemoteAddr, row.dwRemotePort), row.dwOwningPid });
     }
 
-    // In a session through a proxy the IPv6 ones too: the proxy can be at ::1 and have an IPv4 connection to its server.
+    // The IPv6 ones too: a proxy can be at ::1 and have an IPv4 connection to its server.
     const auto session = OpenVPNController::instance().sessionProxy();
-    bool isIpv6Known = true;
-    if (session) {
-        std::vector<BYTE> buffer6;
-        const DWORD result6 = readTable(buffer6, [](BYTE *t, DWORD *size) {
-            return GetTcp6Table2(reinterpret_cast<PMIB_TCP6TABLE2>(t), size, TRUE);
-        });
-        isIpv6Known = result6 == NO_ERROR;
-        const auto *table6 = reinterpret_cast<const MIB_TCP6TABLE2 *>(buffer6.data());
-        for (DWORD i = 0; isIpv6Known && i < table6->dwNumEntries; ++i) {
-            const MIB_TCP6ROW2 &row = table6->table[i];
-            connections.push_back({ stateFromTable(row.State), endpoint(types::IpAddress::IPv6, &row.LocalAddr, row.dwLocalPort),
-                                    endpoint(types::IpAddress::IPv6, &row.RemoteAddr, row.dwRemotePort), row.dwOwningPid });
-        }
+    std::vector<BYTE> buffer6;
+    const DWORD result6 = readTable(buffer6, [](BYTE *t, DWORD *size) {
+        return GetTcp6Table2(reinterpret_cast<PMIB_TCP6TABLE2>(t), size, TRUE);
+    });
+    const bool isIpv6Known = result6 == NO_ERROR;
+    const auto *table6 = reinterpret_cast<const MIB_TCP6TABLE2 *>(buffer6.data());
+    for (DWORD i = 0; isIpv6Known && i < table6->dwNumEntries; ++i) {
+        const MIB_TCP6ROW2 &row = table6->table[i];
+        connections.push_back({ stateFromTable(row.State), endpoint(types::IpAddress::IPv6, &row.LocalAddr, row.dwLocalPort),
+                                endpoint(types::IpAddress::IPv6, &row.RemoteAddr, row.dwRemotePort), row.dwOwningPid });
     }
 
     using Status = tcp_connections::Transport::Status;
     auto transport = tcp_connections::findTransport(connections, session);
-    if (!isIpv6Known && session->proxy.ip.isV6()) {
+    if (session && !isIpv6Known && session->proxy.ip.isV6()) {
+        transport.status = Status::kUnidentified;
+    }
+    if (!session && tcp_connections::isSessionForgotten(
+                        connections, [](uint32_t pid) { return isAppSocket(pid, WS_PRODUCT_NAME_LOWER_W L"openvpn.exe"); },
+                        [](uint32_t pid) { return isAppProcessName(pid); })) {
+        spdlog::warn("closeAllTcpConnections: an OpenVPN process from before this service started is connected to a proxy on this computer");
         transport.status = Status::kUnidentified;
     }
     if (transport.status == Status::kVerified) {
@@ -112,6 +115,9 @@ bool CloseTcpConnections::closeAllTcpConnections(bool keepLocalSockets, bool isE
     } else if (transport.status == Status::kUnidentified) {
         spdlog::error("closeAllTcpConnections: the VPN runs through a proxy on this computer whose process could not be identified; "
                       "connections are not ended, since one of them carries the VPN");
+    } else if (transport.status == Status::kAmbiguous) {
+        spdlog::error("closeAllTcpConnections: the VPN runs through a proxy on this computer that hands connections over to another "
+                      "program here; which of them carries the VPN is not known, connections are not ended");
     }
 
     int setTcpEntryFailures = 0;
@@ -145,7 +151,7 @@ bool CloseTcpConnections::closeAllTcpConnections(bool keepLocalSockets, bool isE
         spdlog::debug("CloseTcpConnections::closeAllTcpConnections, SetTcpEntry failed for {} connection(s), last error: {}",
                       setTcpEntryFailures, lastSetTcpEntryError);
     }
-    return transport.status != Status::kUnidentified;
+    return !tcp_connections::isCleanupSkipped(transport.status);
 }
 
 // static
