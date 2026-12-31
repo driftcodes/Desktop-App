@@ -3242,6 +3242,38 @@ did not apply: they had CRLF lines for three files that are LF in the build (`co
 patches 0003 and 0004 have written them. The local check had left that setting out. Both are LF now and give the same source as before; the
 workflow tries the patches at its start. When you make a wsnet patch, test it with `git clone -c core.autocrlf=false -c core.eol=lf`.
 
+### 11.32 The findings of build #43's live tests: F1 to F5 (2026-12-31; not built)
+
+The first live tests of build #43 on a new VPS stopped at F5 (a direct connection with a proxy set). The reviewer agreed with the stop and
+approved the corrections. Live tests stay paused until a corrected build exists. One commit each, with its tests.
+
+- **F5 (`6fbf8548`, wsnet patch 0007).** Upstream's engine gave the proxy of the app's own requests up as soon as the VPN was connected. With
+  an imported profile that routes a few addresses only, and the firewall off, they left directly. Now, in a session through a proxy
+  (`engine/sessiontraffic.h` is the one place that decides):
+  - ordinary requests stay on the session's proxy from its start to its end;
+  - the exit check, the VPN server's own API, decoy traffic and every lookup use the tunnel's adapter only, or fail. wsnet binds each socket to
+    the adapter's address **and** ties it to the adapter (`IP_UNICAST_IF`): on Windows the address alone does not decide the route;
+  - the my-ip request is not made while connected. If the tunnel does not carry the exit check: "VPN Exit Not Verified", no address
+    shown, the connection stays. The proxy's exit is never shown as the VPN's;
+  - keep-alive repeats a lookup in the tunnel, no ping; no location pings and no packet size detection with a proxy selected;
+  - ctrld has no proxy. The helper's DNS filter keeps it to the tunnel, this computer and a server that the user has on the local network.
+- **F4 (`cd2d4217`).** Terminate Sockets ended the local proxy's connections, which carry the VPN, after every connect. The helper now finds the
+  proxy's process as the other end of OpenVPN's own live connection, in the snapshot that it works on (`tcp_connections_plan.h`), and leaves
+  its way to the outside alone. Everything else still ends. Owner not to be found: nothing is ended, the user is told once.
+- **F3 (`a5e18208`, wsnet patch 0008).** Setting a proxy closes the old direct connections and ends their requests at once.
+- **F1 (`6bb7e912`, wsnet patch 0009).** A token answer with an error in it ends the login.
+- **F2 (`9a865780`).** Preferences open over the welcome window are closed the way they were opened there before the window changes.
+  `loginpreferences.test` runs the real windows off screen at four display scales (Windows only).
+
+**Corrected statement about F3.** The findings said that the old connection's closing packet was blocked. The recording says more: the app's FIN was
+blocked and logged; 0.1 ms later Windows sent one RST for the same connection, and that one left. No data, next number in the old
+connection's sequence; the server had closed its side 46 s before.
+
+**Limits.** The proxy's connections to the outside for other programs cannot be told from the VPN's own; those programs' ends are closed. Windows
+has no call that ends an IPv6 connection. Closing a connection sends a packet without data. What a program outside Windscribe does is the
+firewall's and split tunneling's matter, as before. Local builds only: no CMake build, no installer, nothing live, no Linux or macOS.
+Local tests: `dns_tests` of wsnet needs `WSNET_TEST_DNS_PORT` where port 53 is taken; `startfilters` can take more than a minute.
+
 ## 12. Building locally on Windows (only if the user asks)
 
 First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from source); later rebuilds
@@ -3258,7 +3290,11 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 
 ## 13. First steps for the new session
 
-**Current (2026-12-31, build #43 built; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
+**Current (2026-12-31, F1 to F5 corrected, not built; supersedes the paragraphs below):** read section 11.32 as well. The commits after
+`622715db` on `build43/first-login-dns-updates` are local until the user says to push them. The reviewer sees the difference, the
+results and the test plan (version 5) before the next installer build. Live tests are paused; both test machines and their evidence are kept.
+
+**Earlier (2026-12-31, build #43 built):** read section 1, section 4's first "Latest" paragraph
 and sections 11.21 to 11.31. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
 Build #43 is run #44, green. Wait for the user's word before any installation, live test, PR, merge, further build or upstream sync. Signing, F2 and the missed stop
 command stay deferred; the Linux suite is paused and required before a merge; never cmake or ninja in the local `build/`.
