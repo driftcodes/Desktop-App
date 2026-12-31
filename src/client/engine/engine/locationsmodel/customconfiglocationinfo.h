@@ -41,7 +41,8 @@ public:
     void resolveHostnamesThroughProxy(const QString &onlyProtocol);
     // Both, for an OpenVPN config with a proxy or an encrypted App Internal DNS: the hostnames in its route lines are
     // looked up in the same way before hostnamesResolved(), and OpenVPN gets their addresses. It would ask the
-    // system's DNS servers, in plain text. See routingNamesError().
+    // system's DNS servers, in plain text. See routingNamesError(). They are looked up again for every attempt, also
+    // of an automatic reconnect. If that finds nothing, the last addresses that this object got are used.
     // Both: what was looked up with another App Internal DNS setting is not used, also when the setting is changed
     // while the lookup runs; it is looked up again.
     // Ends the lookups under way: no hostnamesResolved() comes from them, and nothing more is sent.
@@ -143,7 +144,7 @@ private:
     bool isThroughProxy_ = false;
     QStringList failedProxiedLookups_;  // of this attempt
     bool isProxiedLookupActive_ = false;
-    QMap<QString, QStringList> routeAddresses_;  // the names of the route lines
+    QMap<QString, QStringList> routeAddresses_;  // the names of the route lines, their last answers
     QStringList pendingRouteNames_;
     QStringList failedRouteNames_;               // of this attempt
 };

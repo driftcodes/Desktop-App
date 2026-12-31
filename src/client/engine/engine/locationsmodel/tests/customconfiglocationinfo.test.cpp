@@ -593,11 +593,29 @@ void TestCustomConfigLocationInfo::testRouteNamesAreLookedUpProtected()
     QVERIFY(!config.contains("example.com"));
     QVERIFY(config.contains("route 5.6.7.8 255.255.255.255\nroute 5.6.7.9 255.255.255.255\nroute 10.1.0.0 255.255.0.0 192.168.1.7\n"
                             "route 10.2.0.0 255.255.0.0 vpn_gateway\n"));
-    // A reconnect has the answers.
-    QVERIFY(!info->needsHostnameLookup());
+    // A reconnect asks for the routes again, in the same way, and uses the new answers.
+    QVERIFY(info->needsHostnameLookup());
     resolve();
-    QCOMPARE(resolvedSpy.count(), 2);
-    QCOMPARE(info->lookups.count(), first + 2);
+    QCOMPARE(resolvedSpy.count(), 1);
+    QCOMPARE(info->lookups.count(), first + 4);
+    for (int i = first; i < first + 2; ++i) {
+        QCOMPARE(info->lookups[i + 2]->hostname, info->lookups[i]->hostname);
+        QCOMPARE(info->lookups[i + 2]->encryptedServerUrl, info->lookups[i]->encryptedServerUrl);
+    }
+    info->lookups[first + 2]->answer({"5.6.7.10"});
+    info->lookups[first + 3]->answer({"192.168.1.9"});
+    QTRY_COMPARE(resolvedSpy.count(), 2);
+    QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains(
+        "\nroute 5.6.7.10 255.255.255.255\nroute 10.1.0.0 255.255.0.0 192.168.1.9\nroute 10.2.0.0 255.255.0.0 vpn_gateway\n"));
+    QVERIFY(!info->getOvpnConfigForSelectedEndpoint().contains("5.6.7.8"));
+    // No answer this time: the connection restores itself with the last one.
+    resolve();
+    QCOMPARE(info->lookups.count(), first + 6);
+    info->lookups[first + 4]->answer({});
+    info->lookups[first + 5]->answer({"192.168.1.10"});
+    QTRY_COMPARE(resolvedSpy.count(), 3);
+    QCOMPARE(info->routingNamesError(), ConnectError::kNoError);
+    QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains("\nroute 5.6.7.10 255.255.255.255\nroute 10.1.0.0 255.255.0.0 192.168.1.10\n"));
     dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }
 
@@ -617,18 +635,20 @@ void TestCustomConfigLocationInfo::testRouteNameWithoutAddress()
         QCOMPARE(info->routingNamesError(), ConnectError::kRouteLookupFailed);
         info->isEncryptedDnsFailingNow = true;
         QCOMPARE(info->routingNamesError(), isProxied ? ConnectError::kRouteLookupFailed : ConnectError::kEncryptedDnsFailed);
-        // The next attempt asks again, only for that one; canceled, for both again.
+        // The next attempt asks again; canceled, its late answers count for nothing.
         resolve();
-        QCOMPARE(info->lookups.count(), 3);
-        QCOMPARE(info->lookups[2]->hostname, QString("gw.example.com"));
+        QCOMPARE(info->lookups.count(), 4);
+        QCOMPARE(info->lookups[3]->hostname, QString("gw.example.com"));
         info->cancelLookups();
-        QVERIFY(info->lookups[2]->isCanceled);
-        info->lookups[2]->answer({"192.168.1.7"});
+        QVERIFY(info->lookups[2]->isCanceled && info->lookups[3]->isCanceled);
+        info->lookups[2]->answer({"5.6.7.8"});
+        info->lookups[3]->answer({"192.168.1.7"});
         QCoreApplication::processEvents();
         QCOMPARE(resolvedSpy.count(), 1);
         resolve();
-        QCOMPARE(info->lookups.count(), 4);
-        info->lookups[3]->answer({"192.168.1.7"});
+        QCOMPARE(info->lookups.count(), 6);
+        info->lookups[4]->answer({"5.6.7.8"});
+        info->lookups[5]->answer({"192.168.1.7"});
         QTRY_COMPARE(resolvedSpy.count(), 2);
         QCOMPARE(info->routingNamesError(), ConnectError::kNoError);
 
@@ -676,6 +696,13 @@ void TestCustomConfigLocationInfo::testRouteNamesOfAnotherDnsSetting()
         info->lookups[2]->answer({"5.6.7.10"});
         QTRY_COMPARE(resolvedSpy.count(), 2);
         QVERIFY(info->getOvpnConfigForSelectedEndpoint().contains("route 5.6.7.10\n"));
+        // The last answer of another setting does not stand in for a failed lookup.
+        dns.setDnsServersPolicy(DNS_TYPE_CUSTOM_ENCRYPTED, "https://c.example.com/dns-query", "192.168.1.53");
+        resolve();
+        QCOMPARE(info->lookups.count(), 4);
+        info->lookups[3]->answer({});
+        QTRY_COMPARE(resolvedSpy.count(), 3);
+        QVERIFY(info->routingNamesError() != ConnectError::kNoError);
     }
     dns.setDnsServersPolicy(DNS_TYPE_CLOUDFLARE);
 }

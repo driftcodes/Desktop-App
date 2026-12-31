@@ -60,12 +60,10 @@ bool CustomConfigLocationInfo::hasRemoteWithProtocol(const QString &protocol) co
 
 bool CustomConfigLocationInfo::needsHostnameLookup(const QString &onlyProtocol) const
 {
-    const QStringList routeNames = routingNames().routeNames;
-    const bool isSameSetting = dnsSetting_ == DnsServersConfiguration::instance().settingId();
-    if (std::any_of(routeNames.cbegin(), routeNames.cend(), [&](const QString &name) { return !isSameSetting || !routeAddresses_.contains(name); })) {
+    if (!routingNames().routeNames.isEmpty()) {
         return true;
     }
-    if (bAllResolved_ && isSameSetting) {
+    if (bAllResolved_ && dnsSetting_ == DnsServersConfiguration::instance().settingId()) {
         return false;
     }
     if (auto *config = dynamic_cast<customconfigs::OvpnCustomConfig const *>(config_.data())) {
@@ -291,9 +289,6 @@ void CustomConfigLocationInfo::finishResolving()
     if (isExistSelectedNode() && names.unsupportedLine.isEmpty()) {
         const auto server = isThroughProxy_ ? DnsServersConfiguration::instance().serverForProxiedLookups() : encrypted_dns::Server();
         for (const QString &name : names.routeNames) {
-            if (routeAddresses_.contains(name)) {
-                continue;
-            }
             if (isThroughProxy_ && server.url.isEmpty()) {
                 qCWarning(LOG_CONNECTION) << "The custom encrypted DNS server is not set completely, no lookup of a route's name";
                 failedRouteNames_ << name;
@@ -322,7 +317,10 @@ void CustomConfigLocationInfo::onRouteLookupFinished(const QString &hostname, st
             addresses << QString::fromStdString(ip);
         }
     }
-    if (addresses.isEmpty()) {
+    if (addresses.isEmpty() && routeAddresses_.contains(hostname)) {
+        // A short DNS outage must not end a connection that restores itself.
+        qCWarning(LOG_CONNECTION) << "No new address was found for" << hostname << "in a route of the custom config; the last one of this connection is used";
+    } else if (addresses.isEmpty()) {
         qCWarning(LOG_CONNECTION) << "No IPv4 address was found for" << hostname << "in a route of the custom config; it is not looked up elsewhere";
         failedRouteNames_ << hostname;
     } else {
