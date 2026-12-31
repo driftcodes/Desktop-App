@@ -100,7 +100,7 @@ during an outage test. They were asked to report whether the returned IP was the
 
 ## 4. Status at hand-off
 
-**Latest (2026-12-31, build #43 prepared and corrected after its review, not built)** (sections 11.29 and 11.30; waits for the next review). On the reviewer's package for build #43: first login and
+**Latest (2026-12-31, build #43 prepared and corrected after two reviews, not built)** (sections 11.29 to 11.31; waits for the final review). On the reviewer's package for build #43: first login and
 signup, no direct lookup of a VPN server reached through a proxy, encrypted App Internal DNS, no official updater on Windows. On the
 local branch `build43/first-login-dns-updates`, based on `d83f5891`; not pushed. Automated tests pass on Windows; nothing was run
 live. **Next: the review of the diff and of the live test plan, then, on the user's word, build #43 and its tests on a new
@@ -3192,14 +3192,42 @@ crash and the cache with the reviewer's own program). One commit each; where 11.
 `allow-pull-fqdn`: also `route-gateway` and `ifconfig`; pushed `route-ipv6` and `ifconfig-ipv6` even without it. Not: a netmask, `client-nat`,
 `dhcp-option`, `dns server`, the special gateway names.
 
-**Known limits.** A pushed IPv6 *name* that starts like an address passes the filter: the app ends the attempt, but OpenVPN has asked
-(with a proxy the leak filter blocks it). TCP profiles by name now need the DNS service to be reachable through the proxy, and rules by domain in the
+**Known limits.** (The pushed IPv6 names that got past the filter: corrected in 11.31.) TCP profiles by name now need the DNS service to be reachable through the proxy, and rules by domain in the
 proxy see an address. With a proxy ctrld finds its upstream's name only in the tunnel (its source: it repeats, at most 10 s apart); the packaged
 ctrld was not run. **Linux:** `run_all.sh` needs the new files and `internaldns`; it was not run.
 
 **Checked, without a build (Windows).** `connectionmanager` 309, `openvpnconnection` 184, `connectionattemptstrategy` 53, `customconfiglocationinfo` 34,
 `firewallpolicy` 63, `internaldns` 7, `settingsvalidation` 63, the others as in 11.29, the plain programs, wsnet's four. Nothing live, no
 CMake build, no installer.
+
+### 11.31 Numeric addresses only, in OpenVPN itself (2026-12-31; not built)
+
+The reviewer approved 11.30 but for two points, both in the `pull-filter` lines the app added for `route-ipv6` and `ifconfig-ipv6`: they
+compare the beginning of a line, so names like `2vpn...` passed, a profile's own `accept` came first, generated configs had none, and
+`Fd00::/8` was refused. All of it reproduced; the filters are gone.
+
+- **The guard is in OpenVPN now.** 2.7.7 has no setting for it: `get_ipv6_addr()` always resolves. `tools/vcpkg/ports/openvpn` is the
+  registry's port with `ws-numeric-ipv6.patch`: an option of that name, after which no IPv6 address field starts a lookup. The app
+  writes it into imported and generated configs where names are protected (proxy, or encrypted App Internal DNS), nowhere else. A program
+  without the patch does not start with it. Read `tools/vcpkg/ports/README.md` before touching it, also for renewing the copy.
+- **The app ends the attempt** with "hostname not allowed" on the pushed options, as before, and now also on OpenVPN's own line. That covers
+  what a server sends later (`PUSH_UPDATE`), and `route-ipv6-gateway`. What the profile ignores (`pull-filter ignore`, `route-nopull`, for
+  `route-ipv6` too now) does not end it.
+- **Found on the way:** on Windows the unpatched `get_ipv6_addr()` takes a *failed* lookup for a success (the error codes are positive there)
+  and goes on with an empty address. Left as it is without the option, as upstream has it.
+- **Route names are looked up again for every attempt,** so also on an automatic reconnect. If the service does not answer then, the last
+  addresses of the same connection and the same DNS setting are used. Before, one answer was kept for the whole connection. The
+  addresses of the VPN server itself are kept as before.
+- **The build:** the ports are part of the vcpkg cache key, vcpkg rebuilds OpenVPN because its files changed, the copy is compared with the
+  registry, and `tools/openvpn-tests/pushed_names_test.py` runs on the packaged program.
+
+**Corrected claim.** 11.30 and the guide said that with a proxy the DNS leak filter blocks such a query. It covers port 53 only, not
+Windows' own DNS over HTTPS. Do not rely on it for names.
+
+**Measured** (Windows, sessions on 127.0.0.1, DNS Client events by process): build #42's packaged OpenVPN looks the names up in 12 of 12 cases;
+the patched one, built from the port with the app's option, in none, and takes numeric addresses in every spelling. Suites:
+`connectionmanager` 309, `openvpnconnection` 187, `customconfiglocationinfo` 34, `connectionattemptstrategy` 53, the others as in 11.30.
+**Not done:** a CMake build, the workflow itself, anything live, Linux and macOS (their OpenVPN gets the patch too).
 
 ## 12. Building locally on Windows (only if the user asks)
 
@@ -3218,7 +3246,7 @@ First build takes 2–4 hours and 30–50 GB (Qt, Boost, OpenSSL, curl from sour
 ## 13. First steps for the new session
 
 **Current (2026-12-31, build #43 prepared; supersedes the paragraphs below):** read section 1, section 4's first "Latest" paragraph
-and sections 11.21 to 11.30. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
+and sections 11.21 to 11.31. Work on `build43/first-login-dns-updates` (based on `phase3/throne-udp`); keep `adc34884` in its history.
 Wait for the review and the user's word: no build #43, PR, merge, push or upstream sync before it. Signing, F2 and the missed stop
 command stay deferred; the Linux suite is paused and required before a merge; never cmake or ninja in the local `build/`.
 

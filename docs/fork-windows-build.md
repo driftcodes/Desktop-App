@@ -66,10 +66,18 @@ by Windscribe's own servers.
   UDP and TCP, at the service chosen in App Internal DNS (OS Default: Cloudflare), and gives OpenVPN and the proxy the address. If that
   fails, the profile's next `remote` is tried, then the bounded retry, then an error; Windows' DNS is never used instead. A profile
   with an IP address needs no lookup. A name that only the proxy's own network knows needs a Custom server there, or its IP address.
+  Two consequences: a profile with a name connects only if that DNS service can be reached through the proxy, and Throne sees an
+  address, so its rules by domain do not apply to the VPN server.
 - **Hostnames in a profile's `route` lines** are looked up the same way with a proxy, and with an encrypted App Internal DNS also without
-  one. If a name has no IPv4 address, Windscribe does not connect and says so; it leaves no route out silently. A name in `local`, and one
-  the VPN server sends, is refused with a message, because OpenVPN would look it up with Windows' DNS. IP addresses, IPv6 routes with
-  addresses and `vpn_gateway`, `net_gateway` and `remote_host` work as before. With plain DNS and no proxy nothing changes.
+  one, again for every attempt, also when the connection restores itself. If a name has no IPv4 address, Windscribe does not connect and
+  says so; it leaves no route out silently. (Only when the connection had an address for it before, and the service does not
+  answer this time, that address is used once more.) A name in `local`, and one the VPN server sends, is refused with a message,
+  because OpenVPN would look it up with Windows' DNS. IP addresses, IPv6 ones too in any spelling, and `vpn_gateway`, `net_gateway` and
+  `remote_host` work as before. `route-ipv6` and `ifconfig-ipv6` lines in the profile itself are left out, as in the official app.
+  With plain DNS and no proxy nothing changes.
+- **Names in IPv6 options from the VPN server.** OpenVPN itself has no setting against looking them up, so this fork's OpenVPN has a
+  small patch (`tools/vcpkg/ports/README.md`). With a proxy or an encrypted App Internal DNS it reads these addresses as numbers only
+  and asks nobody; a filter in the profile cannot change that. Every build tests the packaged OpenVPN for it.
 - **No diagnostic lookups while a proxy is set.** When the app cannot reach Windscribe's servers it
   runs a short connection diagnostic. With a proxy selected (HTTP or SOCKS5, working or not, or
   Auto-detect) it now only records local information (adapter, routes, firewall state) and sends
@@ -100,9 +108,6 @@ Emergency Connect is unchanged and never uses the proxy.
 
 ### Still direct (not changed yet)
 
-- One kind of name from a VPN server gets past the refusal above: an IPv6 route or address whose *hostname* starts like an address (2, 3,
-  fc, fd, fe8 to feb, ff). OpenVPN has asked for it by the time Windscribe ends the attempt. With a proxy the DNS leak filter blocks
-  that question; without one it can go out.
 - Throne's own lookup of its server's name is not Windscribe's. If that server is entered by name, Throne needs a DNS server it can
   reach while the firewall is on (an IP address there avoids the question).
 - Windscribe's API requests no longer look up the API host with your DNS while a proxy is set (see
@@ -157,7 +162,8 @@ Emergency Connect is unchanged and never uses the proxy.
     first moment the network starts; the main firewall works the same way. A test after you sign in,
     before opening Windscribe, covers that state.
 - **DNS leak filter during a proxied session (Windows).** Windscribe has a second filter that blocks
-  DNS (port 53, UDP and TCP) to the DNS servers of your physical adapters. With a proxy set it now
+  DNS (port 53, UDP and TCP) to the DNS servers of your physical adapters. It knows nothing of DNS over HTTPS: if you have turned that on
+  in Windows' own settings, only the firewall covers Windows' lookups. With a proxy set it now
   stays on from the moment you click Connect until your own Disconnect, including reconnects and the
   time between one OpenVPN process exiting and the next one starting. Before, it went off whenever an
   OpenVPN process ended. If the session ends some other way while the firewall stays on (for example
@@ -325,6 +331,9 @@ The DNS that Windscribe uses for its own lookups outside the VPN. "Connected DNS
 | the same four, "(encrypted)" | that service, over HTTPS | the same, with that service |
 | Custom (encrypted) | your server, over HTTPS | the same, with your server |
 
+- **Not the same thing: Connected DNS with a server given by name** (Control D, or Custom). Its program, ctrld, finds that name by itself.
+  Without a proxy it asks 76.76.2.22 directly, in plain DNS on UDP port 53, while the connection starts; that is not one of the app's own
+  lookups and does not follow this setting. With a proxy, or with Always On+, it cannot, and finds the name in the tunnel.
 - **Encrypted is a choice you make**; the default is as before. While connected, lookups use the tunnel's DNS as before.
 - **It never turns into plain DNS.** If the server is blocked or does not answer, the login says "The encrypted DNS server does not
   answer. Change App Internal DNS in Advanced Options.", an imported profile the same. An app without a proxy needs a DNS that works:
@@ -630,6 +639,7 @@ and when Windscribe announces a fix):
 1. `git fetch upstream --tags` (upstream: `https://github.com/Windscribe/Desktop-App.git`), then
    `git log --oneline <our base>..<newest stable tag>`. The base is in the handoff, section 3. Read the changelog as well.
 2. Do the same for wsnet (`https://github.com/Windscribe/wsnet.git`, the commit pinned in `cmake/fetch_wsnet.cmake`), OpenVPN, OpenSSL,
-   curl and c-ares (`tools/vcpkg/vcpkg-configuration.json` and the registry).
+   curl and c-ares (`tools/vcpkg/vcpkg-configuration.json` and the registry). **OpenVPN is built from this fork's copy of the
+   registry's port:** renew `tools/vcpkg/ports/openvpn` with it (README there); the build stops if the two differ.
 3. Merge a stable tag, or take a single fix, on a branch of its own; run all tests; build; test; only then use it.
 4. The message "no longer supports this version" means the same, urgently.
