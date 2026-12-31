@@ -3768,9 +3768,12 @@ void MainWindow::handleDisconnectWithError(const types::ConnectState &connectSta
         msg = tr("The encrypted DNS server in Preferences > Advanced > App Internal DNS did not answer, so the VPN server's name could not be"
                  " looked up and Windscribe did not connect. It is not looked up in plain text instead. Choose another App Internal DNS option, or try again.");
     } else if (connectState.connectError == ConnectError::kProxiedLookupFailed) {
-        msg = tr("The VPN server's name could not be looked up through the SOCKS5 proxy, so Windscribe did not connect: it never looks it up"
-                 " outside the proxy. Check that the proxy is running, choose another provider in Preferences > Advanced > App Internal DNS,"
-                 " or use OpenVPN TCP or a server given by its IP address.");
+        msg = tr("The VPN server's name could not be looked up through the proxy, so Windscribe did not connect: it never looks it up"
+                 " outside the proxy. Check that the proxy is running, choose another provider in Preferences > Advanced > App Internal DNS"
+                 " (a name that only your own network knows needs a Custom one there), or use a server given by its IP address.");
+    } else if (connectState.connectError == ConnectError::kHostnameNotAllowed) {
+        msg = tr("The OpenVPN configuration uses a hostname in a place where OpenVPN would look it up by itself, without the proxy"
+                 " or the encrypted DNS you chose, so Windscribe did not connect. Use an IP address there: in the Advanced Parameters, or in the custom config.");
     } else if (connectState.connectError == ConnectError::kSplitTunnelingFailed) {
         msg = tr("Split tunneling could not be started, so Windscribe disconnected: your proxy app (such as Throne) relies on its"
                  " exclusion to reach its server. Your split tunneling settings are kept; try connecting again.");

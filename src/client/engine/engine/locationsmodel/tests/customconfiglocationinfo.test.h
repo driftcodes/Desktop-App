@@ -22,7 +22,7 @@ private slots:
     void testSharedHostnameResolvesEveryRemote();
     void testResolveOnlyProtocolKeepsMatchingRemotes();
     void testOvpnConfigDoesNotVetoFirewall();
-    void testProxiedTcpHostnameIsLeftToTheProxy();
+    void testProxiedTcpHostnameIsLookedUpToo();
     void testProxiedUdpHostnameIsLookedUpThroughTheProxy();
     void testProxiedLookupFailureNeverGoesDirect();
     void testProxiedLookupUsesTheEncryptedSetting();

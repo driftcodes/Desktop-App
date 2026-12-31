@@ -32,29 +32,16 @@ bool CustomConfigLocationInfo::isExistSelectedNode() const
         return false;
     }
 
-    if (bAllResolved_)
-    {
-        if (selected_ >= 0 && selected_ < remotes_.count())
-        {
-            if (!remotes_[selected_].isHostname || remotes_[selected_].isNameForProxy)
-            {
-                return true;
-            }
-            else
-            {
-                return selectedHostname_ >= 0 &&
-                       selectedHostname_ < remotes_[selected_].ipsForHostname_.count();
-            }
-        }
-        else
-        {
-            return false;
-        }
+    return !bAllResolved_ || isSelectedNodeResolved();
+}
+
+bool CustomConfigLocationInfo::isSelectedNodeResolved() const
+{
+    if (selected_ < 0 || selected_ >= remotes_.count()) {
+        return false;
     }
-    else
-    {
-        return true;
-    }
+    return !remotes_[selected_].isHostname ||
+           (selectedHostname_ >= 0 && selectedHostname_ < remotes_[selected_].ipsForHostname_.count());
 }
 
 bool CustomConfigLocationInfo::hasRemoteWithProtocol(const QString &protocol) const
@@ -227,7 +214,6 @@ void CustomConfigLocationInfo::resolveHostnamesThroughProxy(const QString &onlyP
         globalPort_ = config->globalPort();
         globalProtocol_ = config->globalProtocol();
         for (const auto &remote : config->remotes()) {
-            const bool isTcp = remote.protocol.compare("tcp", Qt::CaseInsensitive) == 0;
             if (NetworkingValidation::isIpv6(remote.hostname) ||
                 (!onlyProtocol.isEmpty() && remote.protocol.compare(onlyProtocol, Qt::CaseInsensitive) != 0)) {
                 continue;
@@ -236,7 +222,6 @@ void CustomConfigLocationInfo::resolveHostnamesThroughProxy(const QString &onlyP
             rd.ipOrHostname_ = remote.hostname;
             rd.isHostname = !NetworkingValidation::isIp(remote.hostname);
             rd.isResolved = false;
-            rd.isNameForProxy = rd.isHostname && isTcp;
             rd.port = remote.port;
             rd.protocol = remote.protocol;
             rd.remoteCmdLine = remote.originalRemoteCommand;
@@ -249,8 +234,13 @@ void CustomConfigLocationInfo::resolveHostnamesThroughProxy(const QString &onlyP
 
 void CustomConfigLocationInfo::resolveSelectedNodeThroughProxy()
 {
-    for (int i = nodeCount(); i > 0 && !isExistSelectedNode(); --i) {
-        if (!failedProxiedLookups_.contains(remotes_[selected_].ipOrHostname_)) {
+    for (int i = nodeCount(); i > 0; --i) {
+        const bool isWanted = onlyProtocol_.isEmpty() || getSelectedProtocol().compare(onlyProtocol_, Qt::CaseInsensitive) == 0;
+        if (isWanted && isSelectedNodeResolved()) {
+            emit hostnamesResolved();
+            return;
+        }
+        if (isWanted && !failedProxiedLookups_.contains(remotes_[selected_].ipOrHostname_)) {
             const auto server = DnsServersConfiguration::instance().serverForProxiedLookups();
             if (server.url.isEmpty()) {
                 qCWarning(LOG_CONNECTION) << "The custom encrypted DNS server is not set completely, no lookup through the proxy";
@@ -411,10 +401,6 @@ QString CustomConfigLocationInfo::getSelectedIp() const
     {
         return remotes_[selected_].ipOrHostname_;
     }
-    else if (remotes_[selected_].isNameForProxy)
-    {
-        return QString();
-    }
     else
     {
         return remotes_[selected_].ipsForHostname_[selectedHostname_];
@@ -467,9 +453,7 @@ QString CustomConfigLocationInfo::getOvpnData() const
 QString CustomConfigLocationInfo::getOvpnConfigForSelectedEndpoint() const
 {
     QString line = getSelectedRemoteCommand();
-    if (!remotes_[selected_].isNameForProxy) {
-        line.replace(remotes_[selected_].ipOrHostname_, getSelectedIp());
-    }
+    line.replace(remotes_[selected_].ipOrHostname_, getSelectedIp());
     QString data = getOvpnData();
     if (isThroughProxy_) {
         // OpenVPN looks up a hostname in a route by itself. A route around the tunnel to the server is not
@@ -547,7 +531,8 @@ bool CustomConfigLocationInfo::selectNodeWithProtocol(const QString &protocol)
     const int startSelected = selected_;
     const int startSelectedHostname = selectedHostname_;
     for (int i = nodeCount(); i > 0; --i) {
-        if (isExistSelectedNode() && getSelectedProtocol().compare(protocol, Qt::CaseInsensitive) == 0) {
+        const bool isToBeLookedUp = isThroughProxy_ && remotes_[selected_].isHostname && remotes_[selected_].ipsForHostname_.isEmpty();
+        if ((isSelectedNodeResolved() || isToBeLookedUp) && getSelectedProtocol().compare(protocol, Qt::CaseInsensitive) == 0) {
             return true;
         }
         selectNextNode();
@@ -580,7 +565,7 @@ void CustomConfigLocationInfo::onDnsRequestFinished(const QString &qHostname, st
     // match left the others unresolved, so hostnamesResolved() was never emitted and the connect hung.
     bool logged = false;
     for (int i = 0; i < remotes_.count(); ++i) {
-        if (remotes_[i].isHostname && !remotes_[i].isNameForProxy && remotes_[i].ipOrHostname_ == qHostname) {
+        if (remotes_[i].isHostname && remotes_[i].ipOrHostname_ == qHostname) {
             // We requested kBoth so we can detect v6-only / dual-stack cases explicitly. The
             // VPN data path is still v4-only today, so we filter to v4 here. When v6 was the
             // only answer, log a clear warning and leave ipsForHostname_ empty — that drives
@@ -622,7 +607,7 @@ void CustomConfigLocationInfo::onDnsRequestFinished(const QString &qHostname, st
 
     if (isThroughProxy_) {
         isProxiedLookupActive_ = false;
-        if (!isExistSelectedNode()) {
+        if (!isSelectedNodeResolved()) {
             qCWarning(LOG_CONNECTION) << "The lookup through the proxy failed; it is not repeated outside the proxy";
             failedProxiedLookups_ << qHostname;
         }

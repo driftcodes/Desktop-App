@@ -284,23 +284,28 @@ void TestCustomConfigLocationInfo::testOvpnConfigDoesNotVetoFirewall()
     QVERIFY(ignoresPush->isAllowFirewallAfterConnection());
 }
 
-void TestCustomConfigLocationInfo::testProxiedTcpHostnameIsLeftToTheProxy()
+void TestCustomConfigLocationInfo::testProxiedTcpHostnameIsLookedUpToo()
 {
     auto info = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote vpn.example.com 443 tcp\nremote 1.2.3.4 8443 tcp\n");
     QVERIFY(info);
     QSignalSpy resolvedSpy(info.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
+    // The proxy would take the name; then nobody here would see that it stands for a reserved address.
     info->resolveHostnamesThroughProxy("tcp");
-    QCOMPARE(resolvedSpy.count(), 1);
+    QCOMPARE(resolvedSpy.count(), 0);
+    QCOMPARE(info->lookups.count(), 1);
+    QVERIFY(!info->lookups[0]->encryptedServerUrl.isEmpty());
+    info->lookups[0]->answer({"5.6.7.8"});
+    QTRY_COMPARE(resolvedSpy.count(), 1);
     QVERIFY(info->isExistSelectedNode());
-    QVERIFY(info->getSelectedIp().isEmpty());
-    QVERIFY(info->getOvpnConfigForSelectedEndpoint().endsWith("remote vpn.example.com 443 tcp\r\n"));
+    QCOMPARE(info->getSelectedIp(), QString("5.6.7.8"));
+    QVERIFY(info->getOvpnConfigForSelectedEndpoint().endsWith("remote 5.6.7.8 443 tcp\r\n"));
     info->selectNextNode();
     QCOMPARE(info->getSelectedIp(), QString("1.2.3.4"));
     info->selectNextNode();
-    QVERIFY(info->getSelectedIp().isEmpty());
     info->resolveHostnamesThroughProxy("tcp");
     QCOMPARE(resolvedSpy.count(), 2);
-    QVERIFY(info->lookups.isEmpty());
+    QCOMPARE(info->getSelectedIp(), QString("5.6.7.8"));
+    QCOMPARE(info->lookups.count(), 1);
 }
 
 void TestCustomConfigLocationInfo::testProxiedUdpHostnameIsLookedUpThroughTheProxy()
@@ -326,13 +331,13 @@ void TestCustomConfigLocationInfo::testProxiedUdpHostnameIsLookedUpThroughThePro
     QTRY_COMPARE(resolvedSpy.count(), 2);
     QVERIFY(info->getOvpnConfigForSelectedEndpoint().endsWith("remote 5.6.7.8 1194 udp\r\n"));
 
-    // Both addresses, then the TCP remote by its name; a reconnect uses the answer it has.
+    // Both addresses, then the TCP remote by the same; a reconnect uses the answer it has.
     info->selectNextNode();
     info->resolveHostnamesThroughProxy(QString());
     QCOMPARE(info->getSelectedIp(), QString("5.6.7.9"));
     info->selectNextNode();
     info->resolveHostnamesThroughProxy(QString());
-    QVERIFY(info->getOvpnConfigForSelectedEndpoint().endsWith("remote vpn.example.com 443 tcp\r\n"));
+    QVERIFY(info->getOvpnConfigForSelectedEndpoint().endsWith("remote 5.6.7.8 443 tcp\r\n"));
     QCOMPARE(info->lookups.count(), 1);
     QCOMPARE(info->directLookups(), 0);
 }
@@ -361,7 +366,7 @@ void TestCustomConfigLocationInfo::testProxiedLookupFailureNeverGoesDirect()
     QCOMPARE(info->directLookups(), 0);
 
     // With a TCP remote left, that is where the attempt goes.
-    auto withTcp = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote a.example.com 1194 udp\nremote c.example.com 443 tcp\n");
+    auto withTcp = makeRecordedLookupsLocationInfo("dev tun\nauth-user-pass\nremote a.example.com 1194 udp\nremote 5.6.7.8 443 tcp\n");
     QSignalSpy tcpSpy(withTcp.data(), &locationsmodel::CustomConfigLocationInfo::hostnamesResolved);
     withTcp->resolveHostnamesThroughProxy(QString());
     withTcp->lookups[0]->answer({});
@@ -477,7 +482,7 @@ void TestCustomConfigLocationInfo::testAnswersOfAnotherDnsSettingAreNotUsed()
 
 void TestCustomConfigLocationInfo::testProxiedLookupUsesTheEncryptedSetting()
 {
-    const QString body = "dev tun\nauth-user-pass\nremote a.example.com 1194 udp\nremote c.example.com 443 tcp\n";
+    const QString body = "dev tun\nauth-user-pass\nremote a.example.com 1194 udp\nremote 5.6.7.8 443 tcp\n";
     auto &config = DnsServersConfiguration::instance();
     const auto urlFor = [&](DNS_POLICY_TYPE policy, const QString &url = QString(), const QString &ip = QString()) {
         config.setDnsServersPolicy(policy, url, ip);
@@ -508,8 +513,10 @@ void TestCustomConfigLocationInfo::testProxiedConfigHasNoRouteToTheServersName()
                          "route 10.0.0.0 255.0.0.0\nroute other.example.com\nremote vpn.example.com 443 tcp\n";
     auto info = makeRecordedLookupsLocationInfo(body);
     info->resolveHostnamesThroughProxy("tcp");
+    info->lookups[0]->answer({"5.6.7.8"});
+    QTRY_VERIFY(info->isExistSelectedNode());
     const QString config = info->getOvpnConfigForSelectedEndpoint();
-    QCOMPARE(config.count("vpn.example.com", Qt::CaseInsensitive), 1);  // the remote
+    QCOMPARE(config.count("vpn.example.com", Qt::CaseInsensitive), 0);
     QVERIFY(config.contains("route 10.0.0.0 255.0.0.0\n") && config.contains("route other.example.com\n"));
     // Unchanged without a proxy.
     auto direct = makeRecordedLookupsLocationInfo(body);

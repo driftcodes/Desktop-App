@@ -1055,7 +1055,8 @@ void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefused()
 
 void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefusesHostname()
 {
-    // OpenVPN would look the name up itself, outside the proxy. Refused before the proxy is even asked.
+    // For UDP OpenVPN would look the name up itself, outside the proxy; for TCP the proxy would, and nobody would know
+    // which address it dials. Refused before the proxy is even asked.
     ScriptedSocksServer proxy({3, 13}, {QByteArray::fromHex("0500"), QByteArray::fromHex("050000017f0000011f90")});
     QVERIFY(proxy.listen());
     OpenVpnSessionParams params = makeSocksSessionParams(proxy.port(), "", "");
@@ -1069,15 +1070,10 @@ void TestOpenVPNConnection::testPrepareUdpWithSocksUdpRefusesHostname()
         QSignalSpy preparedSpy(&conn, &IConnection::prepared);
         QSignalSpy failedSpy(&conn, &IConnection::prepareFailed);
         conn.prepare(descr, makeEnv());
-        if (isTcp) {  // the proxy gets the name
-            QVERIFY(preparedSpy.wait(5000));
-            QCOMPARE(failedSpy.count(), 0);
-        } else {
-            QTRY_COMPARE(failedSpy.count(), 1);
-            QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kProxiedLookupFailed);
-            QCOMPARE(preparedSpy.count(), 0);
-            QVERIFY(proxy.received().isEmpty());
-        }
+        QTRY_COMPARE(failedSpy.count(), 1);
+        QCOMPARE(failedSpy.first().first().value<ConnectError>(), ConnectError::kHostnameNotAllowed);
+        QCOMPARE(preparedSpy.count(), 0);
+        QVERIFY(proxy.received().isEmpty());
     }
 }
 

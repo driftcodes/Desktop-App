@@ -89,11 +89,12 @@ enum class ConnectError {
                                         // address, UDP through SOCKS5 enabled); terminal
     kReservedEndpoint = 30,             // the VPN server's address is in 10.255.255.0/24, reserved for addresses
                                         // inside Windscribe's tunnel (e.g. in an imported profile); terminal
-    kProxiedLookupFailed = 31,          // OpenVPN UDP through SOCKS5: the VPN server's hostname could not be looked
-                                        // up through the proxy, and is not looked up outside it; the walk moves on
-                                        // to OpenVPN TCP, else terminal
+    kProxiedLookupFailed = 31,          // OpenVPN through a proxy: the VPN server's hostname could not be looked up
+                                        // through it, and is not looked up outside it; terminal
     kEncryptedDnsFailed = 32,           // no proxy, encrypted App Internal DNS: its server did not answer, so the VPN
                                         // server's hostname is not known; not looked up in plain text; terminal
+    kHostnameNotAllowed = 33,           // the OpenVPN configuration names a host where OpenVPN would look it up by
+                                        // itself, unprotected; terminal
 };
 
 enum PROXY_SHARING_TYPE {

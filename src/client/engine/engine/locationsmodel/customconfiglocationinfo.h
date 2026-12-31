@@ -32,10 +32,11 @@ public:
     // onlyProtocol (e.g. "tcp"): keep and resolve only the OpenVPN remotes using that protocol.
     void resolveHostnames(const QString &onlyProtocol = QString());
     // The same for an OpenVPN config that is reached through a proxy. No hostname is ever looked up in plain
-    // DNS or outside the proxy: a TCP remote keeps its hostname, which OpenVPN gives to the proxy; the
-    // hostname of a UDP remote (SOCKS5) is looked up over HTTPS through the proxy, and only when that remote's
-    // turn comes. A remote whose lookup fails is skipped, and looked up again the next time its turn comes;
-    // with none left, no node is selected (isExistSelectedNode).
+    // DNS or outside the proxy: it is looked up over HTTPS through the proxy, and only when that remote's turn
+    // comes. For TCP too, although the proxy would take the name: nobody here would then know which address is
+    // dialed, and one reserved for the inside of the tunnel is refused (firewall_policy::isReservedEndpoint).
+    // A remote whose lookup fails is skipped, and looked up again the next time its turn comes; with none left,
+    // no node is selected (isExistSelectedNode).
     void resolveHostnamesThroughProxy(const QString &onlyProtocol);
     // Both: what was looked up with another App Internal DNS setting is not used, also when the setting is changed
     // while the lookup runs; it is looked up again.
@@ -64,7 +65,8 @@ public:
     void selectNextNode();
     // Starting from the current node, moves the selection to the first node whose protocol is
     // `protocol` (case-insensitive, e.g. "tcp"). Returns false and leaves the selection unchanged
-    // when no resolved node uses that protocol.
+    // when no resolved node uses that protocol. Through a proxy a hostname not looked up yet counts too:
+    // resolveHostnamesThroughProxy() comes before it is dialed.
     bool selectNodeWithProtocol(const QString &protocol);
 
 
@@ -96,7 +98,6 @@ private:
         QString remoteCmdLine;
         uint port;              // 0 if not set
         QString protocol;       // empty if not set
-        bool isNameForProxy = false;  // the proxy resolves the hostname: there is no address here
     };
 
     void resolveHostnamesForWireGuardConfig();
@@ -105,6 +106,7 @@ private:
     void onDnsRequestFinished(const QString &hostname, std::shared_ptr<wsnet::WSNetDnsRequestResult> result);
     void resolveSelectedNodeThroughProxy();
     void dropAnswersOfAnotherSetting();
+    bool isSelectedNodeResolved() const;
     int nodeCount() const;
     QString getSelectedRemoteCommand() const;
     QString getOvpnData() const;

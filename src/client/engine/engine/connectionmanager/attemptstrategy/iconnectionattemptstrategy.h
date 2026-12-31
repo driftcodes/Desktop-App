@@ -30,7 +30,7 @@ struct CurrentConnectionDescr
     int nodeId = 0;
 
     // Endpoint fields, filled for every node type (custom configs leave verifyX509name and
-    // isIpv6Support at their defaults). ip is empty when the proxy resolves the server's hostname.
+    // isIpv6Support at their defaults).
     QString ip;
     uint port = 0;
     types::Protocol protocol;

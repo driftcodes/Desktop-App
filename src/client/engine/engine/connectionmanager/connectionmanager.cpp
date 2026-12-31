@@ -976,7 +976,7 @@ void ConnectionManager::onHostnamesResolved()
         return;
     }
 
-    qCInfo(LOG_CONNECTION) << "Connecting to IP:" << (currentConnectionDescr_.ip.isEmpty() ? QString("(resolved by the proxy)") : currentConnectionDescr_.ip) << " protocol:" << currentConnectionDescr_.protocol.toLongString() << " port:" << currentConnectionDescr_.port;
+    qCInfo(LOG_CONNECTION) << "Connecting to IP:" << currentConnectionDescr_.ip << " protocol:" << currentConnectionDescr_.protocol.toLongString() << " port:" << currentConnectionDescr_.port;
     emit attemptStarting(isSocksUdpAttempt());
     if (!lastRequest_.openVpn.amneziawgPreset.isEmpty()) {
         qCInfo(LOG_CONNECTION) << "Using protocol tweaks, preset:" << lastRequest_.openVpn.amneziawgPreset;
