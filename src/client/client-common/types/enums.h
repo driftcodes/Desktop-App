@@ -317,7 +317,8 @@ enum LOGIN_STATE {
 enum TUNNEL_TEST_STATE {
     TUNNEL_TEST_STATE_UNKNOWN = 0,
     TUNNEL_TEST_STATE_SUCCESS,
-    TUNNEL_TEST_STATE_FAILURE
+    TUNNEL_TEST_STATE_FAILURE,
+    TUNNEL_TEST_STATE_UNVERIFIED  // through a proxy: the tunnel did not carry the test, and nothing else may
 };
 
 enum TOGGLE_MODE {

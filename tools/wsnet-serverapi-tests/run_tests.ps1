@@ -6,7 +6,9 @@
 #   certificate_tests  with ApiResourcesManager and the real curl layer, against a TLS server of its own
 #                      on 127.0.0.1;
 #   login_tests        the whole of it with the real HTTP layer, through a proxy of its own on 127.0.0.1
-#                      (HTTP CONNECT and SOCKS5): the first login and signup of a new installation.
+#                      (HTTP CONNECT and SOCKS5): the first login and signup of a new installation;
+#   dns_tests          the resolver and DNS over HTTPS, against servers of its own;
+#   tunnel_tests       requests and lookups that may only use the VPN tunnel while a proxy is in use.
 # Needs: Visual Studio 2022 (vcvars64.bat), the vcpkg tree the app is built with (boost, spdlog, fmt,
 # rapidjson, skyr-url, OpenSSL, libcurl, ADVobfuscator).
 #
@@ -49,7 +51,8 @@ $certificate = @(
     "$w\apiresourcesmanager\inventoryparser.cpp",
     "$w\apiresourcesmanager\sessionstatus.cpp",
     "$w\httpnetworkmanager\curlnetworkmanager.cpp",
-    "$w\utils\requesterror.cpp"
+    "$w\utils\requesterror.cpp",
+    "$w\utils\tunnelbinding.cpp"
 )
 $http = @(
     "$w\httpnetworkmanager\httpnetworkmanager.cpp",
@@ -64,9 +67,22 @@ $dns = @(
     "$w\httpnetworkmanager\curlnetworkmanager.cpp",
     "$w\httpnetworkmanager\httprequest.cpp",
     "$w\utils\requesterror.cpp",
+    "$w\utils\tunnelbinding.cpp",
     "$w\utils\utils.cpp",
     "$w\utils\crypto_utils.cpp",
     "$w\utils\wsnet_logger.cpp"
+)
+$tunnel = @(
+    "$w\tunneltest\exitipprobe.cpp",
+    "$w\decoytraffic\decoytraffic_impl.cpp",
+    "$w\api\baserequest.cpp",
+    "$w\api\bridgeapi\bridgeapi_impl.cpp",
+    "$w\api\bridgeapi\bridgeapi_request.cpp",
+    "$w\api\bridgeapi\bridgeapi_requestsfactory.cpp",
+    "$w\api\bridgeapi\bridgeapi_utils.cpp",
+    "$w\api\bridgeapi\bridgetokenrequest.cpp",
+    "$w\utils\persistentsettings.cpp",
+    "$w\utils\urlquery_utils.cpp"
 )
 $includes = @("$here\stub", $w, "$w\failover", "$w\api", "$WsnetSrc\include\wsnet", "$WsnetSrc\include", "$Vcpkg\include", "$repo\src\client\engine",
               "$repo\src\client\client-common", "$repo\src\client\frontend\frontend-common\backend",
@@ -80,6 +96,8 @@ foreach ($test in @(
         @{ Name = 'certificate_tests'; Sources = @("$here\certificate_failure.test.cpp") + $common + $certificate
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
         @{ Name = 'dns_tests'; Sources = @("$here\encrypted_dns.test.cpp") + $http + $dns
+           Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
+        @{ Name = 'tunnel_tests'; Sources = @("$here\tunnel_only.test.cpp") + $http + $dns + $tunnel
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') },
         @{ Name = 'login_tests'; Sources = @("$here\proxied_login.test.cpp") + $common + $certificate + $http
            Libs = @('libcurl.lib', 'cares.lib', 'zs.lib', 'iphlpapi.lib', 'secur32.lib', 'normaliz.lib') })) {

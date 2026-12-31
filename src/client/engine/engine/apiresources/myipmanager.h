@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include <QObject>
@@ -19,6 +20,13 @@ public:
     explicit MyIpManager(QObject *parent, INetworkDetectionManager *networkDetectionManager, IConnectStateController *connectStateController);
 
     void getIP(int timeoutMs);
+    // Whether the address may be asked for while connected (not set: always). Where not, nothing is sent then, also for a
+    // request made before that is still waiting.
+    void setVpnExitLookupAllowed(std::function<bool()> isAllowed) { isVpnExitLookupAllowed_ = std::move(isAllowed); }
+
+protected:
+    // tests replace it
+    virtual std::shared_ptr<wsnet::WSNetCancelableCallback> sendRequest(wsnet::WSNetRequestFinishedCallback callback);
 
 signals:
     void myIpChanged(const QString &ip, bool isFromDisconnectedState);
@@ -35,6 +43,7 @@ private:
     std::shared_ptr<wsnet::WSNetCancelableCallback> curRequest_;
     std::unique_ptr<ConnectStateWatcher> connectStateWatcher_;
     quint64 curRequestId_ = 0;
+    std::function<bool()> isVpnExitLookupAllowed_;
 
     QTimer timer_;
 

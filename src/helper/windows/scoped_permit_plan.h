@@ -80,15 +80,59 @@ struct DnsRule
 {
     types::IpAddressRange target;
     bool isPermitForApps;  // false: block port 53 for every program; true: permit the listed programs
+    // Instead, a rule of dnsProxyRules(): for ctrld only, any port.
+    bool isForDnsProxy = false;
+    uint64_t interfaceLuid = 0;  // 0: any
 };
+
+// Windscribe's DNS program (ctrld, for a custom connected DNS over HTTPS, TLS or QUIC) in a session through a proxy: it
+// has no proxy of its own, so it reaches its server through the tunnel, or not at all. Without this an imported profile
+// that does not route the server's address made ctrld ask it directly, from this computer's own address, with the
+// firewall off (finding F5 of build #43's live test); also while the tunnel is not up yet. Permitted, in this sublayer
+// only: this computer, the tunnel's adapters, and while connected a server that the user put on the local network.
+inline std::vector<DnsRule> dnsProxyRules(bool isProxiedSession, bool isConnected, const std::set<uint64_t> &tunnels,
+                                          const std::set<types::IpAddress> &chosenServers, size_t dnsProxyAppsCount)
+{
+    if (!isProxiedSession || dnsProxyAppsCount == 0) {
+        return {};
+    }
+    std::vector<DnsRule> rules;
+    for (const char *everything : {"0.0.0.0/0", "::/0"}) {
+        const types::IpAddressRange range{std::string(everything)};
+        rules.push_back(DnsRule{range, false, true, 0});
+        for (const uint64_t luid : tunnels) {
+            rules.push_back(DnsRule{range, true, true, luid});
+        }
+    }
+    rules.push_back(DnsRule{types::IpAddressRange(std::string("127.0.0.0/8")), true, true, 0});
+    rules.push_back(DnsRule{types::IpAddressRange(std::string("::1/128")), true, true, 0});
+    if (isConnected) {
+        for (const auto &server : chosenServers) {
+            for (const auto &range : localNetworkRanges()) {
+                if (rangeContains(range, server)) {
+                    rules.push_back(DnsRule{types::IpAddressRange(server, server.isV4() ? 32 : 128), true, true, 0});
+                    break;
+                }
+            }
+        }
+    }
+    return rules;
+}
+
+// The rules' weights in the DNS filter's sublayer, where the highest matching one decides. ctrld's come first: it is among
+// the programs that may use port 53 while not connected.
+inline uint8_t dnsRuleWeight(const DnsRule &rule)
+{
+    return static_cast<uint8_t>((rule.isForDnsProxy ? 9 : 6) + (rule.isPermitForApps ? 1 : 0));
+}
 
 // DnsFirewall rules (port 53, UDP and TCP).
 // Connected (permitApps false): a block for each adapter DNS server except the excluded ones (the
 // custom connected DNS / ctrld upstreams the user chose), as upstream.
 // Not connected under a proxy (permitApps true): blocks for every local-network range, so a router
 // reached after a network change is covered before anyone has seen its address, plus each adapter DNS
-// server outside them. Exclusions do not apply: the custom connected DNS is not in use then, and ctrld
-// is among the permitted programs. Each block gets a permit for the permitted programs (Windscribe's
+// server outside them. Exclusions do not apply: the custom connected DNS is not in use then (ctrld:
+// dnsProxyRules). Each block gets a permit for the permitted programs (Windscribe's
 // own and Exclusive-mode excluded apps) when there are any.
 inline std::vector<DnsRule> dnsFilterRules(const std::set<types::IpAddress> &servers,
                                            const std::set<types::IpAddress> &excluded, bool permitApps,

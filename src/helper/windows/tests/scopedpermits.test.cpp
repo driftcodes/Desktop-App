@@ -212,6 +212,70 @@ void testCustomDnsExclusionOnlyWhileConnected()
     VERIFY(covers(scoped_permits::dnsFilterRules(servers, publicCustomDns, true, 2), ip("1.1.1.1"), false));
 }
 
+// What the DNS filter's sublayer decides: the highest matching rule, as Windows takes it. Its two kinds of rules together.
+bool isBlockedByDnsFilter(const std::vector<DnsRule> &rules, bool isCtrld, const IpAddress &to, int port, uint64_t interfaceLuid)
+{
+    int weight = -1;
+    bool isBlocked = false;
+    for (const auto &rule : rules) {
+        const bool isMatch = scoped_permits::rangeContains(rule.target, to) &&
+                             (rule.isForDnsProxy ? isCtrld && (rule.interfaceLuid == 0 || rule.interfaceLuid == interfaceLuid) : port == 53);
+        if (isMatch && scoped_permits::dnsRuleWeight(rule) > weight) {
+            weight = scoped_permits::dnsRuleWeight(rule);
+            isBlocked = !rule.isPermitForApps;
+        }
+    }
+    return isBlocked;
+}
+
+void testCtrldKeepsToTheTunnelInProxiedSession()
+{
+    // Finding F5: a session through a proxy, an imported profile that routes a few addresses only, the firewall off, and a
+    // custom connected DNS over HTTPS. ctrld asked its server over the physical adapter.
+    constexpr uint64_t kTunnel = 77, kPhysical = 5, kLoopback = 1;
+    const std::set<IpAddress> servers = {ip("192.168.1.1")};
+    const auto filter = [&](bool isProxied, bool isConnected, const std::set<uint64_t> &tunnels, const std::set<IpAddress> &chosen) {
+        auto rules = scoped_permits::dnsFilterRules(servers, chosen, !isConnected, 3);
+        const auto more = scoped_permits::dnsProxyRules(isProxied, isConnected, tunnels, chosen, 1);
+        rules.insert(rules.end(), more.begin(), more.end());
+        return rules;
+    };
+    const auto connected = filter(true, true, {kTunnel}, {ip("127.0.0.2"), ip("192.168.7.7"), ip("9.9.9.9")});
+    for (const char *server : {"1.1.1.1", "9.9.9.9", "2606:4700:4700::1111"}) {
+        for (const int port : {53, 443, 853}) {
+            VERIFY(isBlockedByDnsFilter(connected, true, ip(server), port, kPhysical));
+            VERIFY(!isBlockedByDnsFilter(connected, true, ip(server), port, kTunnel));
+        }
+        VERIFY(!isBlockedByDnsFilter(connected, false, ip(server), 443, kPhysical));  // no other program's business
+    }
+    // The system's questions to it, and a server that the user has on the local network. Only that one there.
+    VERIFY(!isBlockedByDnsFilter(connected, true, ip("127.0.0.1"), 50000, kLoopback));
+    VERIFY(!isBlockedByDnsFilter(connected, true, ip("::1"), 50000, kLoopback));
+    VERIFY(!isBlockedByDnsFilter(connected, true, ip("192.168.7.7"), 53, kPhysical));
+    VERIFY(isBlockedByDnsFilter(connected, true, ip("192.168.7.8"), 443, kPhysical));
+    VERIFY(isBlockedByDnsFilter(connected, true, ip("192.168.1.1"), 53, kPhysical));
+
+    // Before the tunnel is up and while it is down, although ctrld is among the programs that may use port 53 then.
+    for (const std::set<uint64_t> &tunnels : {std::set<uint64_t>{}, std::set<uint64_t>{kTunnel}}) {
+        const auto connecting = filter(true, false, tunnels, {ip("192.168.7.7")});
+        VERIFY(isBlockedByDnsFilter(connecting, true, ip("1.1.1.1"), 443, kPhysical));
+        VERIFY(isBlockedByDnsFilter(connecting, true, ip("192.168.1.1"), 53, kPhysical));
+        VERIFY(isBlockedByDnsFilter(connecting, true, ip("192.168.7.7"), 53, kPhysical));
+        VERIFY(isBlockedByDnsFilter(connecting, true, ip("1.1.1.1"), 443, kTunnel) == tunnels.empty());
+        VERIFY(!isBlockedByDnsFilter(connecting, false, ip("192.168.1.1"), 53, kPhysical) == covers(connecting, ip("192.168.1.1"), true));
+    }
+
+    // Without a proxy as before, and nothing for a program that is not known: a rule without one would be everyone's.
+    VERIFY(scoped_permits::dnsProxyRules(false, true, {kTunnel}, {}, 1).empty());
+    VERIFY(scoped_permits::dnsProxyRules(true, true, {kTunnel}, {}, 0).empty());
+    // Its blocks count as blocks: without them the change is not applied.
+    size_t blocks = 0;
+    for (const auto &rule : scoped_permits::dnsProxyRules(true, true, {kTunnel}, {}, 1)) {
+        blocks += scoped_permits::isBlockRule(rule) ? 1 : 0;
+    }
+    VERIFY(blocks == 2);
+}
+
 // A WFP stand-in: committed rules, and a transaction that holds a working copy.
 class FakeStore : public scoped_permits::DnsRuleStore
 {
@@ -6114,6 +6178,7 @@ int main()
     testRangeContains();
     testNotConnectedRulesCoverWifiRouterAndCloudflare();
     testCustomDnsExclusionOnlyWhileConnected();
+    testCtrldKeepsToTheTunnelInProxiedSession();
     testFailedReplacementKeepsWorkingRouterBlock();
     testFirstEnableWithUnreadableAdaptersStillBlocks();
     testResolverChangeOnSameWifiWhileConnected();

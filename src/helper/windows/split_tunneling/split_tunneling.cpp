@@ -100,6 +100,7 @@ void SplitTunneling::publishWindscribeAppsIds()
         spdlog::error("SplitTunneling: could not identify any " WS_PRODUCT_NAME " program; program-scoped permits are omitted");
     }
     FirewallFilter::instance().setWindscribeAppsIds(windscribeAppsIds);
+    DnsFirewall::instance().setDnsProxyAppsIds(ctrldExecutableId_);
     DnsFirewall::instance().setWindscribeAppsIds(windscribeAppsIds);
 }
 

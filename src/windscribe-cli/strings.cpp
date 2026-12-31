@@ -74,6 +74,8 @@ QString connectStateString(types::ConnectState state, LocationID location, TUNNE
             connectState += " " + QString("(checking the connection)");
         } else if (tunnelTest == TUNNEL_TEST_STATE_FAILURE) {
             connectState += " " + QString("(network interference detected)");
+        } else if (tunnelTest == TUNNEL_TEST_STATE_UNVERIFIED) {
+            connectState += " " + QString("(the VPN exit could not be verified through the tunnel)");
         }
         return connectState;
     case CONNECT_STATE_CONNECTING:

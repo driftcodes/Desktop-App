@@ -696,14 +696,14 @@ void Backend::onEngineEmergencyConnectError(ConnectError err)
     emergencyConnectStateHelper_.setConnectStateFromEngine(connectState);
 }
 
-void Backend::onEngineTestTunnelResult(bool bSuccess)
+void Backend::onEngineTestTunnelResult(bool bSuccess, bool isExitUnverified)
 {
     tunnelTestSuccessful_ = bSuccess;
     // A failed test reports no address, so the one a rotation is waiting for will not come. One still in flight starts a test of its own.
     if (!bSuccess && !isIpRotateInFlight_) {
         isAwaitingRotatedIp_ = false;
     }
-    emit testTunnelResult(bSuccess);
+    emit testTunnelResult(bSuccess, isExitUnverified);
 
     if (bSuccess && bridgeApiAvailable_) {
         onEngineBridgeApiAvailabilityChanged(true);

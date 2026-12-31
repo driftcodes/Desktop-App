@@ -27,6 +27,9 @@ void MyIpManager::getIP(int timeoutMs)
 
 void MyIpManager::onTimer()
 {
+    if (connectStateController_->currentState() == CONNECT_STATE_CONNECTED && isVpnExitLookupAllowed_ && !isVpnExitLookupAllowed_()) {
+        return;
+    }
     if (networkDetectionManager_->isOnline()) {
         SAFE_CANCEL_AND_DELETE_WSNET_REQUEST(curRequest_);
 
@@ -42,11 +45,16 @@ void MyIpManager::onTimer()
             });
         };
 
-        curRequest_ = WSNet::instance()->serverAPI()->myIP(callback);
+        curRequest_ = sendRequest(callback);
     } else  {
         timer_.stop();
         timer_.start(1000);
     }
+}
+
+std::shared_ptr<WSNetCancelableCallback> MyIpManager::sendRequest(WSNetRequestFinishedCallback callback)
+{
+    return WSNet::instance()->serverAPI()->myIP(callback);
 }
 
 void MyIpManager::onMyIpAnswer(ServerApiRetCode serverApiRetCode, const std::string &jsonData, quint64 requestId, bool isFromDisconnectedState)

@@ -51,6 +51,7 @@ g++ -std=c++17 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
     "$w/httpnetworkmanager/curlnetworkmanager.cpp" \
     "$w/httpnetworkmanager/dnscache.cpp" \
     "$w/utils/requesterror.cpp" \
+    "$w/utils/tunnelbinding.cpp" \
     "$w/utils/utils.cpp" \
     "$w/utils/crypto_utils.cpp" \
     -L"$curl_prefix/lib" -Wl,-rpath,"$curl_prefix/lib" -lcurl \

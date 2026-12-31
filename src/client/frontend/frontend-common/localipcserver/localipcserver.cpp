@@ -511,9 +511,9 @@ bool LocalIPCServer::isMyIpCurrent() const
            (connectState_.connectState == CONNECT_STATE_CONNECTED && !isMyIpFromDisconnectedState_);
 }
 
-void LocalIPCServer::onBackendTestTunnelResult(bool success)
+void LocalIPCServer::onBackendTestTunnelResult(bool success, bool isExitUnverified)
 {
-    tunnelTestState_ = success ? TUNNEL_TEST_STATE_SUCCESS : TUNNEL_TEST_STATE_FAILURE;
+    tunnelTestState_ = success ? TUNNEL_TEST_STATE_SUCCESS : isExitUnverified ? TUNNEL_TEST_STATE_UNVERIFIED : TUNNEL_TEST_STATE_FAILURE;
 }
 
 void LocalIPCServer::onBackendUpdateVersionChanged(uint progressPercent, UPDATE_VERSION_STATE state, UPDATE_VERSION_ERROR error)

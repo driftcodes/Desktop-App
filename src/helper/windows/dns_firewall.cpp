@@ -59,8 +59,8 @@ namespace {
 class WfpDnsRuleStore : public scoped_permits::DnsRuleStore
 {
 public:
-    WfpDnsRuleStore(FwpmWrapper &wrapper, HANDLE engine, const GUID &subLayer, AppsIds &permittedApps)
-        : wrapper_(wrapper), engine_(engine), subLayer_(subLayer), permittedApps_(permittedApps) {}
+    WfpDnsRuleStore(FwpmWrapper &wrapper, HANDLE engine, const GUID &subLayer, AppsIds &permittedApps, AppsIds &dnsProxyApps)
+        : wrapper_(wrapper), engine_(engine), subLayer_(subLayer), permittedApps_(permittedApps), dnsProxyApps_(dnsProxyApps) {}
 
     bool begin() override { return wrapper_.beginTransaction(); }
 
@@ -99,25 +99,31 @@ public:
     bool add(const scoped_permits::DnsRule &rule) override
     {
         // Blocks at weight 6, above the main firewall's LAN permit (4); permits for the permitted
-        // programs at 7, which win within this sublayer. The main firewall still decides separately
-        // whether those programs may reach the address.
-        const std::vector<types::IpAddressRange> addr = { rule.target };
+        // programs at 7, which win within this sublayer (scoped_permits::dnsRuleWeight). The main firewall
+        // still decides separately whether those programs may reach the address.
+        const std::vector<types::IpAddressRange> range = { rule.target };
+        const std::vector<types::IpAddressRange> *addr = rule.target.prefixLength() > 0 ? &range : nullptr;
         const FWP_ACTION_TYPE action = rule.isPermitForApps ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK;
-        const UINT8 weight = rule.isPermitForApps ? 7 : 6;
-        AppsIds *apps = rule.isPermitForApps ? &permittedApps_ : nullptr;
+        const UINT8 weight = scoped_permits::dnsRuleWeight(rule);
+        AppsIds *apps = rule.isForDnsProxy ? &dnsProxyApps_ : rule.isPermitForApps ? &permittedApps_ : nullptr;
+        const USHORT port = rule.isForDnsProxy ? 0 : 53;
+        NET_LUID luid;
+        luid.Value = rule.interfaceLuid;
+        PNET_LUID pluid = rule.interfaceLuid != 0 ? &luid : nullptr;
         bool ret = false;
         std::vector<UINT64> ids;
         if (rule.target.isV4()) {
-            ret = Utils::addFilterV4(engine_, &ids, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, nullptr, &addr, 0, 53, apps, false);
+            ret = Utils::addFilterV4(engine_, &ids, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, pluid, addr, 0, port, apps, false);
         } else if (rule.target.isV6()) {
-            ret = Utils::addFilterV6(engine_, &ids, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, nullptr, &addr, 0, 53, apps, false);
+            ret = Utils::addFilterV6(engine_, &ids, action, weight, subLayer_, (wchar_t*)FIREWALL_SUBLAYER_DNS_NAMEW, pluid, addr, 0, port, apps, false);
         }
         if (rule.isPermitForApps) {
             permitIds.insert(permitIds.end(), ids.begin(), ids.end());
         } else if (ret) {
             blockIds.push_back(ids);
         }
-        const char *kind = rule.isPermitForApps ? "permit (permitted programs)" : "block";
+        const char *kind = rule.isForDnsProxy ? (rule.isPermitForApps ? "permit (ctrld)" : "block (ctrld)")
+                                              : rule.isPermitForApps ? "permit (permitted programs)" : "block";
         if (!ret) {
             spdlog::error("Could not add DNS {} filter for {}", kind, rule.target.toString());
         } else {
@@ -134,6 +140,7 @@ private:
     HANDLE engine_;
     GUID subLayer_;
     AppsIds &permittedApps_;
+    AppsIds &dnsProxyApps_;
 };
 
 // The baseline's sublayer: persistent sublayer and filters, like the main firewall's.
@@ -307,12 +314,16 @@ DnsLeakFilterResult DnsFirewall::enableImpl()
         }
     }
     std::set<types::IpAddress> dnsServers;
-    const bool serversKnown = getDnsServers(dnsServers);
-    const auto plan = scoped_permits::planDnsRules(serversKnown, dnsServers, appliedServers_, requests_.excluded(), permitApps,
-                                                   permittedApps.count());
+    std::set<uint64_t> tunnels;
+    const bool serversKnown = getAdapters(dnsServers, tunnels);
+    auto plan = scoped_permits::planDnsRules(serversKnown, dnsServers, appliedServers_, requests_.excluded(), permitApps,
+                                             permittedApps.count());
+    const auto dnsProxyRules = scoped_permits::dnsProxyRules(isProxiedSession(), !permitApps, tunnels, requests_.excluded(),
+                                                             dnsProxyAppsIds_.count());
+    plan.rules.insert(plan.rules.end(), dnsProxyRules.begin(), dnsProxyRules.end());
 
     HANDLE hEngine = fwmpWrapper_.getHandleAndLock();
-    WfpDnsRuleStore store(fwmpWrapper_, hEngine, subLayerGUID_, permittedApps);
+    WfpDnsRuleStore store(fwmpWrapper_, hEngine, subLayerGUID_, permittedApps, dnsProxyAppsIds_);
     // Old rules out and new rules in within one transaction, aborted (keeping the old rules) unless
     // every block is in: re-enabling never leaves a moment without the block.
     const auto result = scoped_permits::replaceDnsRules(store, plan.canApply, plan.rules);
@@ -337,6 +348,7 @@ DnsLeakFilterResult DnsFirewall::enableImpl()
     if (!plan.isFallback) {
         appliedServers_ = dnsServers;
     }
+    appliedTunnels_ = tunnels;
     if (permitApps && result == scoped_permits::ReplaceResult::kApplied) {
         permittedApps_.onApplied();
     } else {
@@ -367,6 +379,23 @@ void DnsFirewall::setExcludedAppsIds(const AppsIds &appsIds)
     isExcludedAppsKnown_ = true;
     isWaitingForExcludedApps_ = false;
     updatePermittedApps();
+}
+
+void DnsFirewall::setDnsProxyAppsIds(const AppsIds &appsIds)
+{
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (dnsProxyAppsIds_ == appsIds) {
+        return;
+    }
+    dnsProxyAppsIds_ = appsIds;
+    if (requests_.isWanted() && isProxiedSession()) {
+        enableImpl();
+    }
+}
+
+bool DnsFirewall::isProxiedSession() const
+{
+    return requests_.ownership().hasOwner() && requests_.ownership().owner() == DnsLeakFilterOwner::kProxiedSession;
 }
 
 void DnsFirewall::updatePermittedApps()
@@ -913,12 +942,15 @@ void DnsFirewall::checkForChanges()
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     if (requests_.isWanted()) {
         std::set<types::IpAddress> servers;
-        const bool serversKnown = getDnsServers(servers);
+        std::set<uint64_t> tunnels;
+        const bool serversKnown = getAdapters(servers, tunnels);
         const bool serversChanged = scoped_permits::dnsServersChanged(serversKnown, servers, appliedServers_);
+        // A tunnel adapter that came (ctrld may use it) or went.
+        const bool tunnelsChanged = serversKnown && isProxiedSession() && tunnels != appliedTunnels_;
         const bool appsChanged = requests_.permitApps() && permittedApps_.needsRebuild();
-        if (isDirty_ || serversChanged || appsChanged) {
-            spdlog::info("DnsFirewall: rebuilding (retry: {}, DNS servers changed: {}, programs changed: {})", isDirty_,
-                         serversChanged, appsChanged);
+        if (isDirty_ || serversChanged || appsChanged || tunnelsChanged) {
+            spdlog::info("DnsFirewall: rebuilding (retry: {}, DNS servers changed: {}, programs changed: {}, tunnel adapters changed: {})",
+                         isDirty_, serversChanged, appsChanged, tunnelsChanged);
             enableImpl();
         }
     }
@@ -965,12 +997,6 @@ void DnsFirewall::setPeriodicTask(std::function<void()> task)
     startMonitor();  // the task runs from the monitor, which may not be started otherwise
 }
 
-bool DnsFirewall::getDnsServers(std::set<types::IpAddress> &dnsServers)
-{
-    std::set<uint64_t> tunnelInterfaces;
-    return getAdapters(dnsServers, tunnelInterfaces);
-}
-
 bool DnsFirewall::getAdapters(std::set<types::IpAddress> &dnsServers, std::set<uint64_t> &tunnelInterfaces)
 {
     WS_DEBUG_TRACE_SCOPE("DnsFirewall::getAdapters");
@@ -1000,7 +1026,7 @@ bool DnsFirewall::getAdapters(std::set<types::IpAddress> &dnsServers, std::set<u
         if (dwRetVal == ERROR_NO_DATA) {
             return true;
         }
-        spdlog::error("DnsFirewall::getDnsServers(), GetAdaptersAddresses failed: {}", dwRetVal);
+        spdlog::error("DnsFirewall::getAdapters(), GetAdaptersAddresses failed: {}", dwRetVal);
         return false;
     }
 

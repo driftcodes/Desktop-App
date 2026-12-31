@@ -44,7 +44,7 @@ private slots:
     void onBackendLoginError(wsnet::LoginResult code, const QString &msg);
     void onBackendLogoutFinished();
     void onBackendProtocolPortChanged(const types::Protocol &protocol, uint port);
-    void onBackendTestTunnelResult(bool success);
+    void onBackendTestTunnelResult(bool success, bool isExitUnverified);
     void onBackendUpdateDownloaded(const QString &path);
     void onBackendUpdateVersionChanged(uint progressPercent, UPDATE_VERSION_STATE state, UPDATE_VERSION_ERROR error);
     void onBackendConnectionIdChanged(const QString &connId);

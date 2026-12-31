@@ -48,7 +48,8 @@ public:
     // on a network joined meanwhile is covered too, applies no exclusions, and lets Windscribe's own
     // programs and Exclusive-mode excluded apps through: Windscribe resolves its API and imported
     // hostnames itself while reconnecting, and excluded apps such as Throne bypass the VPN by the
-    // user's choice. Calling it again rebuilds the rules in one transaction, so the block never lapses;
+    // user's choice. In a proxied session, connected or not, ctrld is kept to the tunnel besides
+    // (scoped_permits::dnsProxyRules). Calling it again rebuilds the rules in one transaction, so the block never lapses;
     // a failed rebuild keeps the rules in place. While enabled, a monitor rebuilds the rules when the
     // adapters' DNS servers change (also on the same network) and retries a rebuild that failed.
     // excludeIps: the custom connected DNS addresses not blocked while connected; taken only if the
@@ -57,6 +58,8 @@ public:
 
     void setWindscribeAppsIds(const AppsIds &appsIds);
     void setExcludedAppsIds(const AppsIds &appsIds);
+    // ctrld, for scoped_permits::dnsProxyRules.
+    void setDnsProxyAppsIds(const AppsIds &appsIds);
 
     // The DNS baseline (see scoped_permits::dnsBaselineRules): on with the main firewall, off with
     // it. Its block and program permits are persistent, like the firewall's rules, so they are in
@@ -108,8 +111,10 @@ private:
     bool isDirty_ = false;         // the last rebuild failed or was incomplete
     AppsIds windscribeAppsIds_;
     AppsIds excludedAppsIds_;
+    AppsIds dnsProxyAppsIds_;
     scoped_permits::PermittedAppsTracker<AppsIds> permittedApps_;
     std::set<types::IpAddress> appliedServers_;  // the adapters' DNS servers the rules in place cover
+    std::set<uint64_t> appliedTunnels_;          // the tunnel adapters permitted for ctrld
     GUID subLayerGUID_;
     FwpmWrapper &fwmpWrapper_;
 
@@ -135,10 +140,10 @@ private:
     explicit DnsFirewall(FwpmWrapper &fwmpWrapper);
     // Rebuilds the rules for what requests_ holds.
     DnsLeakFilterResult enableImpl();
+    bool isProxiedSession() const;
     void updatePermittedApps();
-    // false when the adapters could not be read (an empty set is a valid answer).
-    bool getDnsServers(std::set<types::IpAddress> &dnsServers);
-    // Also Windscribe's own (tunnel) adapters, by LUID; their DNS servers are not included.
+    // The adapters' DNS servers, and Windscribe's own (tunnel) adapters, by LUID; their DNS servers are not
+    // included. false when the adapters could not be read (an empty set is a valid answer).
     bool getAdapters(std::set<types::IpAddress> &dnsServers, std::set<uint64_t> &tunnelInterfaces);
 
     // The custom connected DNS addresses the baseline permits: only while the session filter is in

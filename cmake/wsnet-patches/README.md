@@ -283,6 +283,23 @@ servers the previous ones' answers were still used, and an answer that came afte
 - Encryption turned on: the plain lookups under way and waiting end at once with an error. They would have gone on in
   plain text, the waiting ones to the system's servers. The requests that wait for them repeat them encrypted.
 
+## 0007-requests-for-the-tunnel-only.patch
+
+Finding F5 of build #43's live test: in a session through a proxy the app gave its proxy up once connected, and with a
+profile that routes only a few addresses its requests and lookups left from this computer's own address.
+
+- `WSNetHttpRequest::setTunnelRequired()`: the request is about the VPN itself (the exit address, the VPN server's own
+  API, decoy traffic). With a proxy set it uses the VPN's tunnel or fails: never the proxy, whose exit is not the VPN's,
+  and never another route. Without a proxy it is a request like any other, as before. Every other request keeps the proxy.
+- `WSNetHttpNetworkManager::setTunnel()` / `clearTunnel()`: the tunnel's addresses and adapter. Each socket is bound to
+  the address and tied to the adapter before it connects (`IP_UNICAST_IF` on Windows, `SO_BINDTODEVICE` or
+  `IP_BOUND_IF` elsewhere, `utils/tunnelbinding`); if that is refused the connection is not made. A destination that the
+  tunnel does not route is unreachable, at once. A proxy that the environment names is not used. A tunnel that ends, or
+  another one, ends the requests under way in it.
+- `WSNetDnsResolver::setDnsServersInTunnel()`: these servers only, asked in the tunnel only (a server on this computer
+  excepted). No server given: lookups fail, the system's are not asked. Entering and leaving stops the lookups under way
+  and waiting; none goes on at the other side, and c-ares keeps no answer in between. Encrypted DNS is not used meanwhile.
+
 ## Tests
 
 `tools/wsnet-serverapi-tests/run_tests.ps1 -WsnetSrc <patched wsnet> -Work <dir>` (Windows, MSVC) builds
@@ -292,7 +309,9 @@ and with `ApiResourcesManager` and a real libcurl against a TLS server of its ow
 with the whole HTTP layer through a proxy of its own on 127.0.0.1, HTTP CONNECT and SOCKS5
 (`proxied_login.test.cpp`: the first login and signup of a new installation, 0003), and the resolver with a
 DNS-over-HTTPS server, a proxy and a counting plain DNS server of its own (`encrypted_dns.test.cpp`, 0004 to 0006;
-`dns_tests.exe --live` asks the four real services that the app offers).
+`dns_tests.exe --live` asks the four real services that the app offers;
+0007 in `tunnel_only.test.cpp`, with web, DNS and proxy servers of its own on several addresses of 127/8, which stand
+for the tunnel's and the computer's own).
 
 wsnet's own test suite is not in its public repository. `tools/wsnet-patch-tests/` builds the patched HTTP
 stack (`HttpNetworkManager_impl`, `CurlNetworkManager`, `DnsCache`) and resolver (`DnsResolver_cares`)

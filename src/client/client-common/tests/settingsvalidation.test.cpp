@@ -243,6 +243,7 @@ void TestSettingsValidation::testEncryptedDns_incompleteCustom()
         std::string url;
         std::vector<std::string> ips;
         void setEncryptedServer(const std::string &u, const std::vector<std::string> &i) { url = u; ips = i; }
+        void setDnsServersInTunnel(const std::vector<std::string> &, const std::string &, const std::string &, std::uint32_t, const std::string &) { QFAIL("not without a proxied session"); }
         void setDnsServers(const std::vector<std::string> &) {}
     } resolver;
     auto &config = DnsServersConfiguration::instance();
@@ -284,6 +285,7 @@ void TestSettingsValidation::testEncryptedDns_neverPlainInBetween()
         std::vector<std::string> ips, servers;
         QStringList states;  // what a lookup would use after each call
         void setEncryptedServer(const std::string &u, const std::vector<std::string> &i) { url = u; ips = i; add(); }
+        void setDnsServersInTunnel(const std::vector<std::string> &, const std::string &, const std::string &, std::uint32_t, const std::string &) { QFAIL("not without a proxied session"); }
         void setDnsServers(const std::vector<std::string> &s) { servers = s; add(); }
         void add() { states << (!url.empty() ? (ips.empty() ? "none" : "encrypted") : servers.empty() ? "system" : QString::fromStdString(servers[0])); }
         QStringList take() { return std::exchange(states, QStringList()); }

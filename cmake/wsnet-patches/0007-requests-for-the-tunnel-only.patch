@@ -1,0 +1,1105 @@
+diff --git a/include/wsnet/WSNetDnsResolver.h b/include/wsnet/WSNetDnsResolver.h
+index a73c267..d66e6b8 100644
+--- a/include/wsnet/WSNetDnsResolver.h
++++ b/include/wsnet/WSNetDnsResolver.h
+@@ -24,6 +24,15 @@ public:
+ 
+     virtual void setDnsServers(const std::vector<std::string> &dnsServers) = 0;
+ 
++    // Instead of setDnsServers() while the tunnel of a proxied session is up: every lookup uses these servers (plain
++    // DNS), over sockets tied to the tunnel's adapter (see WSNetHttpNetworkManager::setTunnel). A server that the
++    // tunnel has no route to is not reached another way, and without any server the lookups fail: the system's
++    // servers are not used. A server on this computer (127.0.0.1) needs no tunnel. Until setDnsServers().
++    // The lookups under way end with an error, here and at the setDnsServers() that ends it.
++    virtual void setDnsServersInTunnel(const std::vector<std::string> &/*dnsServers*/, const std::string &/*ipv4*/, const std::string &/*ipv6*/,
++                                       std::uint32_t /*interfaceIndex*/, const std::string &/*interfaceName*/) {}
++    virtual bool isInTunnel() const { return false; }
++
+     // The callback is called later, once, on a thread of the library; never from inside this function.
+     virtual std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &hostname, std::uint64_t requestId, IpFamily ipFamily, WSNetDnsResolverCallback callback) = 0;
+     virtual std::shared_ptr<WSNetDnsRequestResult> lookupBlocked(const std::string &hostname, IpFamily ipFamily) = 0;
+diff --git a/include/wsnet/WSNetHttpNetworkManager.h b/include/wsnet/WSNetHttpNetworkManager.h
+index 46b99a6..54dbe88 100644
+--- a/include/wsnet/WSNetHttpNetworkManager.h
++++ b/include/wsnet/WSNetHttpNetworkManager.h
+@@ -64,6 +64,15 @@ public:
+                                   const std::string &username = std::string(),
+                                   const std::string &password = std::string()) = 0;
+ 
++    // The VPN tunnel for the requests that must use it (WSNetHttpRequest::setTunnelRequired), while the others keep the
++    // proxy: the addresses of its adapter (empty: none), and its index (Windows, macOS) and name (Linux). To be set after
++    // WSNetDnsResolver::setDnsServersInTunnel(), and cleared before other DNS servers are.
++    // setProxySettings() with a proxy clears it as well.
++    // Once either has returned, the requests for the previous tunnel look nothing up any more; they fail.
++    virtual void setTunnel(const std::string &/*ipv4*/, const std::string &/*ipv6*/, std::uint32_t /*interfaceIndex*/,
++                           const std::string &/*interfaceName*/) {}
++    virtual void clearTunnel() {}
++
+     // callback function allowing the caller to add IP-addresses to the firewall exceptions
+     // this callback function must return control after the firewall is configured
+     // you can pass null to disable the callback function
+diff --git a/include/wsnet/WSNetHttpRequest.h b/include/wsnet/WSNetHttpRequest.h
+index 57ead22..8241155 100644
+--- a/include/wsnet/WSNetHttpRequest.h
++++ b/include/wsnet/WSNetHttpRequest.h
+@@ -96,6 +96,14 @@ public:
+     // The request may only go through a proxy: without one in force it fails and nothing is sent or looked up.
+     virtual void setProxyRequired(bool /*isRequired*/) {}
+     virtual bool isProxyRequired() const { return false; }
++
++    // false by default
++    // The request says something about the VPN tunnel (its exit address, its server's own services), so it may not
++    // go through a proxy. While a proxy is in force it uses the tunnel set with WSNetHttpNetworkManager::setTunnel(),
++    // over sockets tied to its adapter; without one it fails and nothing is sent or looked up.
++    // No proxy in force and no tunnel set: as any other request.
++    virtual void setTunnelRequired(bool /*isRequired*/) {}
++    virtual bool isTunnelRequired() const { return false; }
+ };
+ 
+ } // namespace wsnet
+diff --git a/src/api/bridgeapi/bridgeapi_impl.cpp b/src/api/bridgeapi/bridgeapi_impl.cpp
+index 2c04cb0..e69a022 100644
+--- a/src/api/bridgeapi/bridgeapi_impl.cpp
++++ b/src/api/bridgeapi/bridgeapi_impl.cpp
+@@ -152,6 +152,7 @@ void BridgeAPI_impl::executeRequestImpl(std::unique_ptr<BaseRequest> request)
+     g_logger->info("BridgeAPI_impl::executeRequestImpl, bIgnoreSslErrors_: {}", bIgnoreSslErrors_);
+     auto httpRequest = serverapi_utils::createHttpRequest(httpNetworkManager_, Settings::instance().bridgeApiAddress(), request.get(), bIgnoreSslErrors_, advancedParameters_->isAPIExtraTLSPadding());
+     httpRequest->setIsDebugLogCurlError(true);
++    httpRequest->setTunnelRequired(true);   // the VPN server's own address inside the tunnel
+     std::uint64_t requestId = curUniqueId_++;
+     auto asyncCallback_ = httpNetworkManager_->executeRequestEx(httpRequest, requestId, std::bind(&BridgeAPI_impl::onHttpNetworkRequestFinished, this, _1, _2, _3, _4),
+                                                                 std::bind(&BridgeAPI_impl::onHttpNetworkRequestProgressCallback, this, _1, _2, _3));
+diff --git a/src/decoytraffic/decoytraffic_impl.cpp b/src/decoytraffic/decoytraffic_impl.cpp
+index 1ccf387..1114e0f 100644
+--- a/src/decoytraffic/decoytraffic_impl.cpp
++++ b/src/decoytraffic/decoytraffic_impl.cpp
+@@ -96,6 +96,7 @@ void DecoyTraffic_impl::sendRequest(std::uint32_t dataToSendSize, std::uint32_t
+     req->addHttpHeader("Content-type: text/plain; charset=utf-8");
+     req->addHttpHeader("X-DECOY-RESPONSE: " + std::to_string(dataToReceiveSize));
+     req->setIsEnableFreshConnect(false);
++    req->setTunnelRequired(true);   // the VPN server's own address inside the tunnel
+ 
+     //g_logger->info("sendRequest {} {}", dataToSendSize, dataToReceiveSize);
+ 
+diff --git a/src/dnsresolver/dnsresolver.cpp b/src/dnsresolver/dnsresolver.cpp
+index bacdfda..f3abc69 100644
+--- a/src/dnsresolver/dnsresolver.cpp
++++ b/src/dnsresolver/dnsresolver.cpp
+@@ -231,8 +231,9 @@ void DnsResolver::setDnsServers(const std::vector<std::string> &dnsServers)
+     bool isChanged = false;
+     {
+         std::lock_guard<std::mutex> lock(mutex_);
+-        isChanged = dnsServers_ != dnsServers;
++        isChanged = dnsServers_ != dnsServers || tunnel_;
+         dnsServers_ = dnsServers;
++        tunnel_.reset();
+     }
+     plain_.setDnsServers(dnsServers);  // without mutex_: it can wait for a callback that starts a lookup
+     // After the change: a lookup of the new servers may still get the old number, and is repeated for nothing. The
+@@ -241,6 +242,31 @@ void DnsResolver::setDnsServers(const std::vector<std::string> &dnsServers)
+         ++configurationNumber_;
+ }
+ 
++void DnsResolver::setDnsServersInTunnel(const std::vector<std::string> &dnsServers, const std::string &ipv4, const std::string &ipv6,
++                                        std::uint32_t interfaceIndex, const std::string &interfaceName)
++{
++    const auto tunnel = std::make_shared<const TunnelBinding>(TunnelBinding { ipv4, ipv6, interfaceIndex, interfaceName });
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (tunnel_ && *tunnel_ == *tunnel && dnsServers_ == dnsServers)
++            return;
++    }
++    plain_.setDnsServersInTunnel(dnsServers, tunnel);
++    {
++        // After plain_: a lookup in between still goes to the encrypted server, or already into the tunnel.
++        std::lock_guard<std::mutex> lock(mutex_);
++        dnsServers_ = dnsServers;
++        tunnel_ = tunnel;
++    }
++    ++configurationNumber_;
++}
++
++bool DnsResolver::isInTunnel() const
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    return tunnel_ != nullptr;
++}
++
+ void DnsResolver::setEncryptedServer(const std::string &url, const std::vector<std::string> &ips)
+ {
+     bool isTurnedOn = false;
+@@ -274,7 +300,7 @@ std::shared_ptr<WSNetCancelableCallback> DnsResolver::lookup(const std::string &
+     {
+         std::lock_guard<std::mutex> lock(mutex_);
+         // With the lock held, so that setEncryptedServer() finds it to stop. It only joins a queue here.
+-        if (encryptedServer_.url.empty())
++        if (encryptedServer_.url.empty() || tunnel_)
+             return plain_.lookup(hostname, userDataId, ipFamily, callback);
+         server.url = encryptedServer_.url;
+         server.ips = encryptedServer_.ips;
+@@ -307,8 +333,10 @@ std::shared_ptr<WSNetDnsRequestResult> DnsResolver::lookupBlocked(const std::str
+     std::shared_ptr<EncryptedServerState> state;
+     {
+         std::lock_guard<std::mutex> lock(mutex_);
+-        server.url = encryptedServer_.url;
+-        server.ips = encryptedServer_.ips;
++        if (!tunnel_) {
++            server.url = encryptedServer_.url;
++            server.ips = encryptedServer_.ips;
++        }
+         state = serverState_;
+     }
+     const bool isEncrypted = !server.url.empty();
+diff --git a/src/dnsresolver/dnsresolver.h b/src/dnsresolver/dnsresolver.h
+index f69c0b0..f2466e4 100644
+--- a/src/dnsresolver/dnsresolver.h
++++ b/src/dnsresolver/dnsresolver.h
+@@ -35,6 +35,9 @@ public:
+     void setHttpNetworkManager(WSNetHttpNetworkManager *httpNetworkManager) { httpNetworkManager_ = httpNetworkManager; }
+ 
+     void setDnsServers(const std::vector<std::string> &dnsServers) override;
++    void setDnsServersInTunnel(const std::vector<std::string> &dnsServers, const std::string &ipv4, const std::string &ipv6,
++                               std::uint32_t interfaceIndex, const std::string &interfaceName) override;
++    bool isInTunnel() const override;
+     void setEncryptedServer(const std::string &url, const std::vector<std::string> &ips) override;
+     bool isEncryptedServerFailing() const override;
+     std::uint64_t configurationNumber() const override { return configurationNumber_; }
+@@ -58,6 +61,7 @@ private:
+     WSNetHttpNetworkManager *httpNetworkManager_ = nullptr;
+     mutable std::mutex mutex_;
+     std::vector<std::string> dnsServers_;  // the ones plain_ has
++    std::shared_ptr<const TunnelBinding> tunnel_;  // set: plain_ is in this tunnel, and encryptedServer_ is not used
+     EncryptedServer encryptedServer_;
+     std::atomic<std::uint64_t> configurationNumber_ = 0;
+     // Of encryptedServer_: another one gets its own, which a late failure of the previous one does not reach.
+diff --git a/src/dnsresolver/dnsresolver_cares.cpp b/src/dnsresolver/dnsresolver_cares.cpp
+index fe0b3a1..979b4e7 100644
+--- a/src/dnsresolver/dnsresolver_cares.cpp
++++ b/src/dnsresolver/dnsresolver_cares.cpp
+@@ -72,9 +72,28 @@ void DnsResolver_cares::cancelTogether(const std::vector<std::shared_ptr<WSNetCa
+ 
+ void DnsResolver_cares::setDnsServers(const std::vector<std::string> &dnsServers)
+ {
++    {
++        std::lock_guard locker(mutex_);
++        if (!tunnel_) {
++            g_logger->info("Set dns servers by client: {}", fmt::join(dnsServers, ","));
++            dnsServers_ = DnsServers(dnsServers);
++            return;
++        }
++    }
++    setDnsServersInTunnel(dnsServers, nullptr);     // out of it
++}
++
++void DnsResolver_cares::setDnsServersInTunnel(const std::vector<std::string> &dnsServers, std::shared_ptr<const TunnelBinding> tunnel)
++{
++    // At once for the worker (the gate): a lookup begun before never goes on with the other servers, into the tunnel
++    // or out of it.
++    std::lock_guard<std::recursive_mutex> gate(gate_->mutex);
+     std::lock_guard locker(mutex_);
+-    g_logger->info("Set dns servers by client: {}", fmt::join(dnsServers, ","));
++    g_logger->info("Set dns servers by client{}: {}", tunnel ? ", in the VPN tunnel only" : "", fmt::join(dnsServers, ","));
+     dnsServers_ = DnsServers(dnsServers);
++    tunnel_ = std::move(tunnel);
++    ++tunnelNumber_;
++    stoppedBefore_ = curRequestId_;
+ }
+ 
+ void DnsResolver_cares::stopLookups()
+@@ -140,18 +159,8 @@ std::shared_ptr<WSNetDnsRequestResult> DnsResolver_cares::lookupBlocked(const st
+ 
+ void DnsResolver_cares::run()
+ {
+-    ares_channel channel;
+-    struct ares_options options;
+-    int optmask;
+-
+-    memset(&options, 0, sizeof(options));
+-    optmask = ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS | ARES_OPT_MAXTIMEOUTMS;
+-    options.tries = kTries;
+-    options.timeout = kTimeoutMs;
+-    options.maxtimeout = kTimeoutMs;
+-
+-    [[maybe_unused]] int status = ares_init_options(&channel, &options, optmask);
+-    assert(status == ARES_SUCCESS);
++    ares_channel channel = createChannel(false);
++    [[maybe_unused]] int status;
+ 
+     DnsServers dnsServersInstalled;
+ 
+@@ -189,6 +198,8 @@ void DnsResolver_cares::run()
+         {
+             std::lock_guard<std::recursive_mutex> gate(gate_->mutex);
+ 
++            applyTunnel(channel, dnsServersInstalled, dnsServersInChannel);
++
+             // Check if the list of DNS-servers has changed
+             // We must to cancel current requests before installing new DNS-servers
+             applyDnsServers(channel, dnsServersInstalled, dnsServersInChannel);
+@@ -284,8 +295,81 @@ void DnsResolver_cares::run()
+     ares_destroy(channel);
+ }
+ 
++ares_channel DnsResolver_cares::createChannel(bool isInTunnel)
++{
++    ares_channel channel = nullptr;
++    struct ares_options options;
++    memset(&options, 0, sizeof(options));
++    int optmask = ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS | ARES_OPT_MAXTIMEOUTMS;
++    options.tries = kTries;
++    options.timeout = kTimeoutMs;
++    options.maxtimeout = kTimeoutMs;
++    if (isInTunnel) {
++        // no answers from c-ares's own cache: a lookup in the tunnel shows that its DNS works
++        optmask |= ARES_OPT_QUERY_CACHE;
++        options.qcache_max_ttl = 0;
++    }
++    [[maybe_unused]] const int status = ares_init_options(&channel, &options, optmask);
++    assert(status == ARES_SUCCESS);
++    return channel;
++}
++
++int DnsResolver_cares::tieToTunnel(ares_socket_t socket, int /*type*/, void *tunnel)
++{
++    if (bindToTunnel(static_cast<std::intptr_t>(socket), *static_cast<const TunnelBinding *>(tunnel)))
++        return ARES_SUCCESS;
++    g_logger->warn("DNS in the VPN tunnel: the socket could not be tied to its adapter; nothing sent");
++    return -1;
++}
++
++void DnsResolver_cares::applyTunnel(ares_channel &channel, DnsServers &dnsServersInstalled, DnsServers &dnsServersInChannel)
++{
++    std::shared_ptr<const TunnelBinding> tunnel;
++    {
++        std::lock_guard locker(mutex_);
++        if (tunnelNumberInstalled_ == tunnelNumber_)
++            return;
++        tunnelNumberInstalled_ = tunnelNumber_;
++        tunnel = tunnel_;
++        dnsServersInstalled = dnsServers_;
++    }
++
++    // Every lookup submitted so far was stopped with the change.
++    isRestarting_ = true;
++    ares_cancel(channel);
++    isRestarting_ = false;
++    std::vector<QueueItem> stopped;
++    stopped.swap(restart_);
++    ares_destroy(channel);
++
++    channel = createChannel(tunnel != nullptr);
++    tunnelInstalled_ = tunnel;
++    dnsServersInChannel = DnsServers();
++    isServerInstalled_ = true;
++    if (tunnel) {
++        // Set here and not by applyDnsServers(): whatever goes wrong, the channel's own (the system's) are not used.
++        const std::string csv = dnsServersInstalled.getAsCsv();
++        isServerInstalled_ = !dnsServersInstalled.isEmpty() && ares_set_servers_csv(channel, csv.c_str()) == ARES_SUCCESS;
++        dnsServersInChannel = dnsServersInstalled;
++        if (!isServerInstalled_)
++            g_logger->warn("DNS in the VPN tunnel: no server; lookups fail");
++        bool isTied = !dnsServersInstalled.isOnThisComputer();
++#ifdef WSNET_PATCH_TEST_HOOKS
++        isTied = isTied || testIsLoopbackTied_;
++#endif
++        if (isTied)
++            ares_set_socket_configure_callback(channel, tieToTunnel, const_cast<TunnelBinding *>(tunnelInstalled_.get()));
++    }
++    for (const QueueItem &qi : stopped)
++        drop(qi);
++}
++
+ void DnsResolver_cares::submit(ares_channel channel, const QueueItem &qi)
+ {
++    if (!isServerInstalled_ && !utils::isIpAddress(qi.hostname) && !utils::isIpv6Address(qi.hostname)) {
++        drop(qi, ARES_ENOSERVER);
++        return;
++    }
+     ArgToCaresCallback *arg = new ArgToCaresCallback();     // will be deleted in caresAddrInfoCallback
+     arg->this_ = this;
+     arg->qi = qi;
+@@ -302,14 +386,14 @@ void DnsResolver_cares::submit(ares_channel channel, const QueueItem &qi)
+     ares_getaddrinfo(channel, arg->qi.hostname.c_str(), nullptr, &hints, caresAddrInfoCallback, arg);
+ }
+ 
+-void DnsResolver_cares::drop(const QueueItem &qi)
++void DnsResolver_cares::drop(const QueueItem &qi, int status)
+ {
+     forgetRequest(qi.requestId);
+     if (qi.callback->isCanceled())
+         return;
+     auto result = std::make_shared<DnsRequestResult>();
+     result->elapsedMs_ = qi.startTime.time_since_epoch().count() == 0 ? 0 : (unsigned int)utils::since(qi.startTime).count();
+-    result->error_ = std::make_shared<RequestError>(ARES_ECANCELLED, RequestErrorType::kCares);
++    result->error_ = std::make_shared<RequestError>(status, RequestErrorType::kCares);
+     qi.callback->call(qi.userDataId, qi.hostname, result);
+ }
+ 
+@@ -336,12 +420,17 @@ bool DnsResolver_cares::restartAfterCancellations(ares_channel channel, DnsServe
+     isRestarting_ = false;
+ 
+     // The other lookups go out again to the DNS servers configured now (e.g. those of the disconnected
+-    // state after the tunnel went down), not to the ones they were first sent to.
++    // state after the tunnel went down), not to the ones they were first sent to. Into a tunnel or out of it
++    // there are no others: all were stopped, and applyTunnel() comes before the next one is submitted.
++    bool isTunnelChanged;
+     {
+         std::lock_guard locker(mutex_);
+-        dnsServersInstalled = dnsServers_;
++        isTunnelChanged = tunnelNumberInstalled_ != tunnelNumber_;
++        if (!isTunnelChanged)
++            dnsServersInstalled = dnsServers_;
+     }
+-    applyDnsServers(channel, dnsServersInstalled, dnsServersInChannel);
++    if (!isTunnelChanged)
++        applyDnsServers(channel, dnsServersInstalled, dnsServersInChannel);
+ 
+     std::vector<QueueItem> restart;
+     restart.swap(restart_);
+@@ -356,6 +445,8 @@ bool DnsResolver_cares::restartAfterCancellations(ares_channel channel, DnsServe
+ 
+ void DnsResolver_cares::applyDnsServers(ares_channel channel, const DnsServers &dnsServersInstalled, DnsServers &dnsServersInChannel)
+ {
++    if (tunnelInstalled_)
++        return;     // set with it (applyTunnel)
+     int status;
+     if (dnsServersInstalled.isEmpty()) {    // Use default system DNS-servers
+ 
+diff --git a/src/dnsresolver/dnsresolver_cares.h b/src/dnsresolver/dnsresolver_cares.h
+index a836831..5ef61df 100644
+--- a/src/dnsresolver/dnsresolver_cares.h
++++ b/src/dnsresolver/dnsresolver_cares.h
+@@ -16,6 +16,7 @@
+ #include "areslibraryinit.h"
+ #include "dnsservers.h"
+ #include "utils/cancelablecallback.h"
++#include "utils/tunnelbinding.h"
+ 
+ namespace wsnet {
+ 
+@@ -54,6 +55,8 @@ public:
+     bool init();
+ 
+     void setDnsServers(const std::vector<std::string> &dnsServers) override;
++    // See WSNetDnsResolver::setDnsServersInTunnel(). The lookups under way and waiting are stopped, as by stopLookups().
++    void setDnsServersInTunnel(const std::vector<std::string> &dnsServers, std::shared_ptr<const TunnelBinding> tunnel);
+ 
+     std::shared_ptr<WSNetCancelableCallback> lookup(const std::string &hostname, std::uint64_t userDataId, IpFamily ipFamily, WSNetDnsResolverCallback callback) override;
+     std::shared_ptr<WSNetDnsRequestResult> lookupBlocked(const std::string &hostname, IpFamily ipFamily) override;
+@@ -85,6 +88,8 @@ public:
+     std::function<void()> testHookAfterPoll_;
+     // Tests only: called by the worker holding the gate, just before c-ares processes timeouts and events.
+     std::function<void()> testHookBeforeProcess_;
++    // Tests only: tie the sockets to the tunnel for a server on this computer too.
++    static inline bool testIsLoopbackTied_ = false;
+ #endif
+ private:
+ 
+@@ -123,6 +128,8 @@ private:
+     std::queue<QueueItem> queue_;
+     std::set<std::uint64_t> activeRequests_;
+     DnsServers dnsServers_;
++    std::shared_ptr<const TunnelBinding> tunnel_;   // null: the lookups are not tied to one
++    std::uint64_t tunnelNumber_ = 0;                // goes up with each change of tunnel_
+     std::uint64_t curRequestId_;
+     std::atomic<std::uint64_t> stoppedBefore_ = 0;  // stopLookups(): the request ids below this one
+ 
+@@ -133,13 +140,21 @@ private:
+     // (or are dropped if their lookup was cancelled) instead of reporting ARES_ECANCELLED.
+     bool isRestarting_ = false;
+     std::vector<QueueItem> restart_;
++    // Those of the channel, which is a new one after each change (no socket or answer of the previous is kept).
++    std::shared_ptr<const TunnelBinding> tunnelInstalled_;
++    std::uint64_t tunnelNumberInstalled_ = 0;
++    bool isServerInstalled_ = true;     // in a tunnel: false without a DNS server
+ 
+     std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
+ 
+     bool isStopped(const QueueItem &qi) const { return qi.requestId < stoppedBefore_; }
++    static ares_channel createChannel(bool isInTunnel);
++    // tunnel_ and its DNS servers, if they changed. Called with the gate held, before anything is submitted.
++    void applyTunnel(ares_channel &channel, DnsServers &dnsServersInstalled, DnsServers &dnsServersInChannel);
++    static int tieToTunnel(ares_socket_t socket, int type, void *tunnel);
+     void submit(ares_channel channel, const QueueItem &qi);
+     // Instead of sending it: cancelled, no callback; stopped, its failure.
+-    void drop(const QueueItem &qi);
++    void drop(const QueueItem &qi, int status = ARES_ECANCELLED);
+     void forgetRequest(std::uint64_t requestId);
+     // A cancelled lookup must stop producing DNS traffic. c-ares cannot cancel one query, so when a
+     // submitted lookup has been cancelled, all outstanding queries are cancelled and the others are
+diff --git a/src/dnsresolver/dnsservers.cpp b/src/dnsresolver/dnsservers.cpp
+index d6f070d..120d344 100644
+--- a/src/dnsresolver/dnsservers.cpp
++++ b/src/dnsresolver/dnsservers.cpp
+@@ -36,6 +36,15 @@ bool DnsServers::operator!=(const DnsServers &other) const
+     return !operator==(other);
+ }
+ 
++bool DnsServers::isOnThisComputer() const
++{
++    for (const auto &it : servers_) {
++        if (it.rfind("127.", 0) != 0 && it.rfind("[::1]", 0) != 0)
++            return false;
++    }
++    return !servers_.empty();
++}
++
+ std::string DnsServers::getAsCsv() const
+ {
+     return utils::join(servers_, ",");
+diff --git a/src/dnsresolver/dnsservers.h b/src/dnsresolver/dnsservers.h
+index 771271a..c9577ef 100644
+--- a/src/dnsresolver/dnsservers.h
++++ b/src/dnsresolver/dnsservers.h
+@@ -18,6 +18,8 @@ public:
+     bool operator!=( const DnsServers &other ) const;
+ 
+     bool isEmpty() const { return servers_.empty(); }
++    // All of them are (127.0.0.0/8, ::1): no adapter is involved.
++    bool isOnThisComputer() const;
+ 
+     std::string getAsCsv() const;
+ 
+diff --git a/src/httpnetworkmanager/curlnetworkmanager.cpp b/src/httpnetworkmanager/curlnetworkmanager.cpp
+index 6007f4b..1ffd704 100644
+--- a/src/httpnetworkmanager/curlnetworkmanager.cpp
++++ b/src/httpnetworkmanager/curlnetworkmanager.cpp
+@@ -90,9 +90,10 @@ bool CurlNetworkManager::init()
+ }
+ 
+ void CurlNetworkManager::executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs,
+-                                        const proxy_policy::ProxySnapshot &proxy)
++                                        const proxy_policy::ProxySnapshot &proxy, std::shared_ptr<const TunnelBinding> tunnel)
+ {
+     RequestInfo *requestInfo = new RequestInfo();
++    requestInfo->tunnel = std::move(tunnel);
+     requestInfo->id = requestId;
+     requestInfo->curlNetworkManager = this;
+     requestInfo->curlEasyHandle = curl_easy_init();
+@@ -309,7 +310,13 @@ int CurlNetworkManager::progressCallback(void *ri, curl_off_t dltotal, curl_off_
+ 
+ int CurlNetworkManager::curlSocketCallback(void *clientp, curl_socket_t curlfd, curlsocktype purpose)
+ {
+-    CurlNetworkManager *this_ = (CurlNetworkManager *)clientp;
++    const RequestInfo *requestInfo = static_cast<RequestInfo *>(clientp);
++    CurlNetworkManager *this_ = requestInfo->curlNetworkManager;
++
++    if (requestInfo->tunnel && !bindToTunnel(static_cast<std::intptr_t>(curlfd), *requestInfo->tunnel)) {
++        g_logger->warn("Curl request for the VPN tunnel: its socket could not be tied to the tunnel's adapter; not connected");
++        return CURL_SOCKOPT_ERROR;
++    }
+ 
+     std::lock_guard locker(this_->mutexForWhiteListSockets_);
+     // whitelist the new socket descriptor
+@@ -370,7 +377,7 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2 | CURL_SSLVERSION_MAX_DEFAULT) != CURLE_OK) return false;
+ 
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_SOCKOPTFUNCTION, curlSocketCallback) != CURLE_OK) return false;
+-    if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_SOCKOPTDATA, this) != CURLE_OK) return false;
++    if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_SOCKOPTDATA, requestInfo) != CURLE_OK) return false;
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_CLOSESOCKETFUNCTION, curlCloseSocketCallback) != CURLE_OK) return false;
+     if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_CLOSESOCKETDATA, this) != CURLE_OK) return false;
+ 
+@@ -385,7 +392,7 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     // the address of a DNS-over-HTTPS service can name its user's account
+     g_logger->debug("New curl request : {}", hasHeader("Content-Type: application/dns-message") ? "DNS over HTTPS" : logUrl);
+ 
+-    if (request->isEnableFreshConnect()) {
++    if (request->isEnableFreshConnect() || requestInfo->tunnel) {
+         if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_FRESH_CONNECT, 1L) != CURLE_OK) return false;
+         // make connection get closed at once after use
+         if (curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_FORBID_REUSE, 1L) != CURLE_OK) return false;
+@@ -439,6 +446,10 @@ bool CurlNetworkManager::setupOptions(RequestInfo *requestInfo, const std::share
+     if (!setupResolveHosts(requestInfo, request, ips, proxy)) return false;
+     if (!setupSslVerification(requestInfo, request)) return false;
+     if (!setupProxy(requestInfo, proxy)) return false;
++    if (requestInfo->tunnel) {
++        // an empty proxy: also not the one of the environment (https_proxy, ALL_PROXY)
++        if (proxy.isProxied() || curl_easy_setopt(requestInfo->curlEasyHandle, CURLOPT_PROXY, "") != CURLE_OK) return false;
++    }
+ 
+     if (!request->echConfig().empty()) {
+         std::string tempStr = "ecl:" + request->echConfig();
+diff --git a/src/httpnetworkmanager/curlnetworkmanager.h b/src/httpnetworkmanager/curlnetworkmanager.h
+index 9914568..b8b50fe 100644
+--- a/src/httpnetworkmanager/curlnetworkmanager.h
++++ b/src/httpnetworkmanager/curlnetworkmanager.h
+@@ -12,6 +12,7 @@
+ #include "WSNetHttpNetworkManager.h"
+ #include "WSNetRequestError.h"
+ #include "utils/cancelablecallback.h"
++#include "utils/tunnelbinding.h"
+ #include "proxypolicy.h"
+ 
+ namespace wsnet {
+@@ -31,8 +32,10 @@ public:
+ 
+     // the calling party must take care that the requestId's are unique
+     // proxy: the request's own proxy decision (see proxypolicy.h); an empty ips list is allowed only for a proxied request
++    // tunnel: every connection of the request is a new one tied to this adapter, or fails; without a proxy, also one
++    // that the environment names
+     void executeRequest(std::uint64_t requestId, const std::shared_ptr<WSNetHttpRequest> &request, const std::vector<std::string> &ips, std::uint32_t timeoutMs,
+-                        const proxy_policy::ProxySnapshot &proxy);
++                        const proxy_policy::ProxySnapshot &proxy, std::shared_ptr<const TunnelBinding> tunnel = nullptr);
+     // After it returns, the request takes no further network step (no new connection, no more data).
+     // Returns false if it had already finished; its result then arrives through finishedCallback_.
+     bool cancelRequest(std::uint64_t requestId);
+@@ -81,6 +84,7 @@ private:
+         std::vector<std::string> ips;
+         std::vector<std::string> ipsMd5;
+         std::vector<std::string> debugLogs;
++        std::shared_ptr<const TunnelBinding> tunnel;
+ 
+         // free all curl handles and data
+         ~RequestInfo() {
+diff --git a/src/httpnetworkmanager/httpnetworkmanager.cpp b/src/httpnetworkmanager/httpnetworkmanager.cpp
+index 7bed3fe..f04fa5f 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager.cpp
+@@ -51,6 +51,16 @@ void HttpNetworkManager::setProxySettings(const std::string &address, const std:
+     impl_.setProxySettingsFromCaller(address, username, password);
+ }
+ 
++void HttpNetworkManager::setTunnel(const std::string &ipv4, const std::string &ipv6, std::uint32_t interfaceIndex, const std::string &interfaceName)
++{
++    impl_.setTunnelFromCaller(std::make_shared<TunnelBinding>(TunnelBinding { ipv4, ipv6, interfaceIndex, interfaceName }));
++}
++
++void HttpNetworkManager::clearTunnel()
++{
++    impl_.setTunnelFromCaller(nullptr);
++}
++
+ std::shared_ptr<WSNetCancelableCallback> HttpNetworkManager::setWhitelistIpsCallback(WSNetHttpNetworkManagerWhitelistIpsCallback whitelistIpsCallback)
+ {
+     if (whitelistIpsCallback) {
+diff --git a/src/httpnetworkmanager/httpnetworkmanager.h b/src/httpnetworkmanager/httpnetworkmanager.h
+index 7d02eb1..d2d4372 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager.h
++++ b/src/httpnetworkmanager/httpnetworkmanager.h
+@@ -35,6 +35,9 @@ public:
+                           const std::string &username = std::string(),
+                           const std::string &password = std::string()) override;
+ 
++    void setTunnel(const std::string &ipv4, const std::string &ipv6, std::uint32_t interfaceIndex, const std::string &interfaceName) override;
++    void clearTunnel() override;
++
+     std::shared_ptr<WSNetCancelableCallback> setWhitelistIpsCallback(WSNetHttpNetworkManagerWhitelistIpsCallback whitelistIpsCallback) override;
+     std::shared_ptr<WSNetCancelableCallback> setWhitelistSocketsCallback(WSNetHttpNetworkManagerWhitelistSocketsCallback whitelistSocketsCallback) override;
+ 
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+index cf11a25..3b0cd6b 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.cpp
+@@ -8,6 +8,7 @@ namespace wsnet {
+ 
+ HttpNetworkManager_impl::HttpNetworkManager_impl(boost::asio::io_context &io_context, WSNetDnsResolver *dnsResolver) :
+     io_context_(io_context),
++    dnsResolver_(dnsResolver),
+     dnsCache_(dnsResolver, std::bind(&HttpNetworkManager_impl::onDnsResolvedCallback, this, std::placeholders::_1)),
+     curlNetworkManager_(std::bind(&HttpNetworkManager_impl::onCurlFinishedCallback, this, std::placeholders::_1, std::placeholders::_2),
+                         std::bind(&HttpNetworkManager_impl::onCurlProgressCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3),
+@@ -40,7 +41,7 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+     // proxy until a local lookup has been handed to DnsCache: a proxy set meanwhile from the engine's
+     // thread (setProxySettingsFromCaller) then finds the lookup there and cancels it.
+     std::unique_lock<std::mutex> proxyLock(proxyMutex_);
+-    const proxy_policy::ProxySnapshot proxy = proxy_;
++    proxy_policy::ProxySnapshot proxy = proxy_;
+     if (request->isObsolete()) {
+         // Given up by its caller (e.g. a login whose proxy settings changed): not sent under this proxy.
+         proxyLock.unlock();
+@@ -53,6 +54,18 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+         callbacks->callFinished(id, 0, RequestError::createProxyChanged(), std::string());
+         return;
+     }
++    // About the tunnel: over it, never through the proxy (whose exit it would report), and nowhere else. The names
++    // as well: only with the resolver in the tunnel.
++    const bool isInTunnel = request->isTunnelRequired() && (tunnel_ || proxy.state != proxy_policy::ProxyState::kNone);
++    if (isInTunnel) {
++        if (!tunnel_ || (request->overrideIp().empty() && !dnsResolver_->isInTunnel())) {
++            proxyLock.unlock();
++            g_logger->warn("HttpNetworkManager: a request for the VPN tunnel only, and no tunnel for it: not sent");
++            callbacks->callFinished(id, 0, RequestError::createNoTunnel(), std::string());
++            return;
++        }
++        proxy = proxy_policy::ProxySnapshot();
++    }
+     if (proxy.isRefused()) {
+         proxyLock.unlock();
+         g_logger->error("HttpNetworkManager: the proxy settings are not usable; refusing the request instead of connecting directly");
+@@ -63,6 +76,10 @@ void HttpNetworkManager_impl::executeRequest(const std::shared_ptr<WSNetHttpRequ
+     const std::uint64_t requestId = curRequestId_++;
+     requestsMap_[requestId] = RequestData { request, id, callbacks, std::chrono::steady_clock::now(), {}, {}, proxy };
+     requestsMap_[requestId].decidedAt = restrictions_;
++    if (isInTunnel) {
++        requestsMap_[requestId].tunnel = tunnel_;
++        requestsMap_[requestId].tunnelNumber = tunnelNumber_;
++    }
+ 
+     // skip DNS-resolution if the overrideIp is settled
+     if (!request->overrideIp().empty()) {
+@@ -100,6 +117,67 @@ void HttpNetworkManager_impl::setProxySettingsFromCaller(const std::string &addr
+     });
+ }
+ 
++void HttpNetworkManager_impl::setTunnelFromCaller(std::shared_ptr<const TunnelBinding> tunnel)
++{
++    if (tunnel && !tunnel->isUsable()) {
++        g_logger->error("HttpNetworkManager: the VPN tunnel's adapter is not known; requests for the tunnel are not sent");
++        tunnel.reset();
++    }
++    std::uint64_t number;
++    bool isProxied;
++    {
++        // First none: no request for the next one starts a lookup while those of the previous are cancelled below.
++        std::lock_guard<std::mutex> lock(proxyMutex_);
++        if (tunnel == tunnel_ || (tunnel && tunnel_ && *tunnel == *tunnel_))
++            return;
++        tunnel_.reset();
++        number = ++tunnelNumber_;
++        isProxied = proxy_.state != proxy_policy::ProxyState::kNone;
++    }
++    // As in beginProxyTransition(). With a proxy in force the only lookups are those of requests for the tunnel.
++    if (isProxied)
++        dnsCache_.cancelAll();
++    if (tunnel) {
++        std::lock_guard<std::mutex> lock(proxyMutex_);
++        tunnel_ = std::move(tunnel);
++    }
++    boost::asio::post(io_context_, [this, number] {
++        endTunnelRequests(number);
++    });
++}
++
++bool HttpNetworkManager_impl::isTunnelGone(const RequestData &rd) const
++{
++    return rd.tunnel && (rd.tunnelNumber != tunnelNumber_ || (rd.request->overrideIp().empty() && !dnsResolver_->isInTunnel()));
++}
++
++void HttpNetworkManager_impl::endTunnelRequests(std::uint64_t tunnelNumber)
++{
++    std::vector<std::uint64_t> ids;
++    for (const auto &it : requestsMap_) {
++        if (it.second.tunnel && it.second.tunnelNumber < tunnelNumber)
++            ids.push_back(it.first);
++    }
++    dnsCache_.cancelGroup(ids);
++    for (std::uint64_t requestId : ids) {
++        const auto request = requestsMap_.find(requestId);
++        if (request != requestsMap_.end())
++            endTunnelRequest(request);
++    }
++}
++
++void HttpNetworkManager_impl::endTunnelRequest(const std::map<std::uint64_t, RequestData>::iterator &request)
++{
++    if (request->second.isDispatched && !curlNetworkManager_.cancelRequest(request->first))
++        return;     // finished already: its result is on its way
++    g_logger->info("HttpNetworkManager: stopped a request for a VPN tunnel that is no longer in use");
++    const std::shared_ptr<HttpNetworkManagerCallbacks> callbacks = request->second.callbacks;
++    const std::uint64_t userDataId = request->second.userDataId;
++    const auto elapsedMs = static_cast<std::uint32_t>(utils::since(request->second.startTime).count());
++    requestsMap_.erase(request);
++    callbacks->callFinished(userDataId, elapsedMs, RequestError::createNoTunnel(), std::string());
++}
++
+ // Any thread. From its return on, no new request resolves locally under the old decision and, when a
+ // proxy or refusal comes into force, no lookup of a request waiting to go direct is still pending in
+ // the resolver: they are cancelled as one group (every lookup in DnsCache belongs to such a request;
+@@ -112,8 +190,13 @@ HttpNetworkManager_impl::ProxyTransition HttpNetworkManager_impl::beginProxyTran
+         // onDnsResolvedImpl): from here on, none that was decided earlier is handed over.
+         std::lock_guard<std::mutex> lock(proxyMutex_);
+         proxy_ = transition.proxy;
+-        if (transition.proxy.state != proxy_policy::ProxyState::kNone)
++        if (transition.proxy.state != proxy_policy::ProxyState::kNone) {
+             ++restrictions_;
++            // The tunnel belonged to the previous one's session: to be set again. Its requests are ended with the
++            // direct ones (moveUnproxiedRequestsToProxy), and none starts a lookup that cancelAll() would strand.
++            tunnel_.reset();
++            ++tunnelNumber_;
++        }
+         transition.number = restrictions_;
+     }
+     // Without proxyMutex_: executeRequest() held it while handing its lookup to DnsCache, so every lookup
+@@ -159,6 +242,11 @@ void HttpNetworkManager_impl::moveUnproxiedRequestsToProxy(const ProxyTransition
+             cancelAndRemoveRequest(request);
+             continue;
+         }
++        if (rd.tunnel) {
++            // Never through a proxy. Its lookup may just have been cancelled with the others.
++            endTunnelRequest(request);
++            continue;
++        }
+         const auto elapsedMs = static_cast<std::uint32_t>(utils::since(rd.startTime).count());
+         if (rd.isDispatched) {
+             // Its direct connection is under way. When cancelRequest() returns true, curl takes no further
+@@ -234,13 +322,20 @@ void HttpNetworkManager_impl::repeatLookup(std::uint64_t requestId)
+     }
+     rd.elapsedBeforeLookupMs = elapsedMs;
+     DnsCacheResult result;
++    bool isGone = false;
+     {
+         // As in executeRequest(): no lookup is handed over under a decision that is no longer valid; the
+         // transition, already posted, sends the request through the proxy or refuses it.
+         std::lock_guard<std::mutex> lock(proxyMutex_);
+         if (proxy_policy::isDirectDecisionObsolete(rd.proxy, rd.decidedAt, restrictions_))
+             return;
+-        result = startLookup(requestId, *rd.request);
++        isGone = isTunnelGone(rd);
++        if (!isGone)
++            result = startLookup(requestId, *rd.request);
++    }
++    if (isGone) {
++        endTunnelRequest(request);
++        return;
+     }
+     g_logger->info("HttpNetworkManager: other DNS servers were set during a lookup; it is repeated with them");
+     if (result.bFromCache)
+@@ -275,6 +370,18 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+             return;
+     }
+ 
++    if (request->second.tunnel) {
++        bool isGone;
++        {
++            std::lock_guard<std::mutex> lock(proxyMutex_);
++            isGone = isTunnelGone(request->second);
++        }
++        if (isGone) {
++            endTunnelRequest(request);
++            return;
++        }
++    }
++
+     if (dnsCache_.isOutdated(result)) {
+         repeatLookup(result.id);
+         return;
+@@ -293,12 +400,13 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+         return;
+     }
+ 
+-    request->second.ips = result.ips;
++    if (!request->second.tunnel)
++        request->second.ips = result.ips;   // for the whitelist
+ 
+     // May block: the engine's callback waits until its thread has updated the firewall, and that thread
+     // can set the proxy meanwhile. No lock is held here.
+     std::vector<std::string> addedToWhitelist;
+-    if (request->second.request->isWhiteListIps())
++    if (request->second.request->isWhiteListIps() && !request->second.tunnel)   // the firewall is open in the tunnel
+         addedToWhitelist = whitelistIps(result.ips);
+ 
+     {
+@@ -318,10 +426,15 @@ void HttpNetworkManager_impl::onDnsResolvedImpl(const DnsCacheResult &result)
+             callbacks->callFinished(userDataId, elapsedMs, RequestError::createProxyChanged(), std::string());
+             return;
+         }
++        if (isTunnelGone(request->second)) {
++            lock.unlock();
++            endTunnelRequest(request);
++            return;
++        }
+         const bool isOutdated = dnsCache_.isOutdated(result);  // other DNS servers set during that wait
+         if (!isOutdated && !proxy_policy::isDirectDecisionObsolete(request->second.proxy, request->second.decidedAt, restrictions_)) {
+             request->second.isDispatched = true;
+-            curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - lookupMs, request->second.proxy);
++            curlNetworkManager_.executeRequest(request->first, request->second.request, result.ips, request->second.request->timeoutMs() - lookupMs, request->second.proxy, request->second.tunnel);
+             return;
+         }
+         if (isOutdated) {
+diff --git a/src/httpnetworkmanager/httpnetworkmanager_impl.h b/src/httpnetworkmanager/httpnetworkmanager_impl.h
+index a8280b7..aef8ffc 100644
+--- a/src/httpnetworkmanager/httpnetworkmanager_impl.h
++++ b/src/httpnetworkmanager/httpnetworkmanager_impl.h
+@@ -8,6 +8,7 @@
+ #include "dnscache.h"
+ #include "proxypolicy.h"
+ #include "utils/cancelablecallback.h"
++#include "utils/tunnelbinding.h"
+ 
+ namespace wsnet {
+ 
+@@ -34,6 +35,10 @@ public:
+     void setProxySettingsFromCaller(const std::string &address,
+                                     const std::string &username, const std::string &password);
+ 
++    // From any thread; null: none. Once it has returned, no request for the previous tunnel looks a name up or is
++    // handed to curl any more; they are ended on the event loop.
++    void setTunnelFromCaller(std::shared_ptr<const TunnelBinding> tunnel);
++
+     void setWhitelistIpsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback> > callback);
+     void setWhitelistSocketsCallback(std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistSocketsCallback> > callback);
+ 
+@@ -47,6 +52,7 @@ public:
+ 
+ private:
+     boost::asio::io_context &io_context_;
++    WSNetDnsResolver *dnsResolver_;
+     DnsCache dnsCache_;
+     CurlNetworkManager curlNetworkManager_;
+     std::shared_ptr<CancelableCallback<WSNetHttpNetworkManagerWhitelistIpsCallback> > whitelistIpsCallback_;
+@@ -70,6 +76,10 @@ private:
+         std::uint64_t decidedAt = 0;
+         // time spent before the DNS lookup under way (it is repeated when other DNS servers are set meanwhile)
+         std::uint32_t elapsedBeforeLookupMs = 0;
++        // for a request that must use the tunnel: the one it started with, and its number. It never gets another
++        // one, nor a proxy (its own proxy decision is "none").
++        std::shared_ptr<const TunnelBinding> tunnel;
++        std::uint64_t tunnelNumber = 0;
+     };
+ 
+     // the proxy for requests started from now on; set from any thread (setProxySettingsFromCaller), read
+@@ -81,6 +91,9 @@ private:
+     std::mutex proxyMutex_;
+     proxy_policy::ProxySnapshot proxy_;
+     std::uint64_t restrictions_ = 0;
++    // guarded by proxyMutex_ as well, for the same reason: the lookup or hand-off of a request for the tunnel
++    std::shared_ptr<const TunnelBinding> tunnel_;
++    std::uint64_t tunnelNumber_ = 0;    // goes up with each change
+ 
+     struct ProxyTransition {
+         proxy_policy::ProxySnapshot proxy;
+@@ -113,6 +126,11 @@ private:
+     std::vector<std::string> whitelistIps(const std::vector<std::string> &ips);
+     void removeWhitelistIps(const std::vector<std::string> &ips);
+ 
++    // With proxyMutex_ held: the request is for a tunnel that is not the one in use any more, or its resolver has left it.
++    bool isTunnelGone(const RequestData &rd) const;
++    // Of an earlier tunnel than the one numbered so.
++    void endTunnelRequests(std::uint64_t tunnelNumber);
++    void endTunnelRequest(const std::map<std::uint64_t, RequestData>::iterator &request);
+     void moveUnproxiedRequestsToProxy(const ProxyTransition &transition);
+     void cancelAndRemoveRequest(const std::map<std::uint64_t, RequestData>::iterator &request);
+ };
+diff --git a/src/httpnetworkmanager/httprequest.cpp b/src/httpnetworkmanager/httprequest.cpp
+index a4992f5..08e5447 100644
+--- a/src/httpnetworkmanager/httprequest.cpp
++++ b/src/httpnetworkmanager/httprequest.cpp
+@@ -26,6 +26,7 @@ struct HttpRequest::Impl
+     IpFamily ipFamily = IpFamily::kIpv4;
+     std::function<bool()> obsoleteCheck;
+     bool isProxyRequired = false;
++    bool isTunnelRequired = false;
+ };
+ 
+ HttpRequest::HttpRequest(const std::string &url, std::uint32_t timeoutMs, HttpMethod httpMethod, bool isIgnoreSslErrors, const std::string &postData)
+@@ -243,5 +244,15 @@ bool HttpRequest::isProxyRequired() const
+     return pImpl_->isProxyRequired;
+ }
+ 
++void HttpRequest::setTunnelRequired(bool isRequired)
++{
++    pImpl_->isTunnelRequired = isRequired;
++}
++
++bool HttpRequest::isTunnelRequired() const
++{
++    return pImpl_->isTunnelRequired;
++}
++
+ } // namespace wsnet
+ 
+diff --git a/src/httpnetworkmanager/httprequest.h b/src/httpnetworkmanager/httprequest.h
+index adaa31f..7cdff31 100644
+--- a/src/httpnetworkmanager/httprequest.h
++++ b/src/httpnetworkmanager/httprequest.h
+@@ -84,6 +84,10 @@ public:
+     void setProxyRequired(bool isRequired) override;
+     bool isProxyRequired() const override;
+ 
++    // false by default
++    void setTunnelRequired(bool isRequired) override;
++    bool isTunnelRequired() const override;
++
+ private:
+     // internal implementation class (to hide include skyr/url.hpp from this header, there were compilation errors in Windows)
+     struct Impl;
+diff --git a/src/tunneltest/exitipprobe.cpp b/src/tunneltest/exitipprobe.cpp
+index 04622a4..7252979 100644
+--- a/src/tunneltest/exitipprobe.cpp
++++ b/src/tunneltest/exitipprobe.cpp
+@@ -41,6 +41,7 @@ void ExitIpProbe::execute(std::uint64_t requestId, const RequestInfo &requestInf
+     httpRequest->setUseDnsCache(false);
+     httpRequest->setIsWhiteListIps(false);
+     httpRequest->setIpFamily(requestInfo.ipFamily);
++    httpRequest->setTunnelRequired(true);
+ 
+     using namespace std::placeholders;
+     httpNetworkManager_->executeRequestEx(httpRequest, requestId, std::bind(&ExitIpProbe::onHttpNetworkRequestFinished, this, _1, _2, _3, _4));
+diff --git a/src/utils/CMakeLists.txt b/src/utils/CMakeLists.txt
+index 3aef8eb..505cd4c 100644
+--- a/src/utils/CMakeLists.txt
++++ b/src/utils/CMakeLists.txt
+@@ -12,6 +12,8 @@ target_sources(wsnet PRIVATE
+     requesterror.cpp
+     requesterror.h
+     spdlog_utils.h
++    tunnelbinding.cpp
++    tunnelbinding.h
+     urlquery_utils.cpp
+     urlquery_utils.h
+ )
+diff --git a/src/utils/requesterror.cpp b/src/utils/requesterror.cpp
+index 7328a5c..65bb905 100644
+--- a/src/utils/requesterror.cpp
++++ b/src/utils/requesterror.cpp
+@@ -124,6 +124,11 @@ std::shared_ptr<WSNetRequestError> RequestError::createProxyChanged()
+     return std::make_shared<RequestError>(CURLE_ABORTED_BY_CALLBACK, RequestErrorType::kCurl);
+ }
+ 
++std::shared_ptr<WSNetRequestError> RequestError::createNoTunnel()
++{
++    return std::make_shared<RequestError>(CURLE_INTERFACE_FAILED, RequestErrorType::kCurl);
++}
++
+ 
+ } // namespace wsnet
+ 
+diff --git a/src/utils/requesterror.h b/src/utils/requesterror.h
+index 038cc65..7ae564f 100644
+--- a/src/utils/requesterror.h
++++ b/src/utils/requesterror.h
+@@ -31,6 +31,8 @@ public:
+     static std::shared_ptr<WSNetRequestError> createProxyRefused();
+     // a direct request stopped because a proxy came into use while it was under way
+     static std::shared_ptr<WSNetRequestError> createProxyChanged();
++    // a request for the VPN tunnel only, and there is none (any more)
++    static std::shared_ptr<WSNetRequestError> createNoTunnel();
+ 
+ private:
+     int errorCode_;
+diff --git a/src/utils/tunnelbinding.cpp b/src/utils/tunnelbinding.cpp
+new file mode 100644
+index 0000000..f46e4cf
+--- /dev/null
++++ b/src/utils/tunnelbinding.cpp
+@@ -0,0 +1,94 @@
++#include "tunnelbinding.h"
++
++#include <cstring>
++
++#ifdef _WIN32
++    #include <winsock2.h>
++    #include <ws2tcpip.h>
++#else
++    #include <arpa/inet.h>
++    #include <net/if.h>
++    #include <netinet/in.h>
++    #include <sys/socket.h>
++#endif
++
++namespace wsnet {
++
++namespace {
++
++#ifdef _WIN32
++using Socket = SOCKET;
++#else
++using Socket = int;
++#endif
++
++template <typename T>
++bool setOption(Socket s, int level, int name, const T &value)
++{
++    return setsockopt(s, level, name, reinterpret_cast<const char *>(&value), sizeof(value)) == 0;
++}
++
++int familyOf(Socket s)
++{
++#ifdef _WIN32
++    WSAPROTOCOL_INFOW info;
++    int size = sizeof(info);
++    return getsockopt(s, SOL_SOCKET, SO_PROTOCOL_INFOW, reinterpret_cast<char *>(&info), &size) == 0 ? info.iAddressFamily : AF_UNSPEC;
++#else
++    sockaddr_storage address;
++    socklen_t size = sizeof(address);
++    return getsockname(s, reinterpret_cast<sockaddr *>(&address), &size) == 0 ? address.ss_family : AF_UNSPEC;
++#endif
++}
++
++bool bindToInterface(Socket s, bool isV6, const TunnelBinding &tunnel)
++{
++#if defined(_WIN32)
++    // The index: network byte order for IPv4, host byte order for IPv6.
++    const DWORD index = isV6 ? tunnel.interfaceIndex : htonl(tunnel.interfaceIndex);
++    return isV6 ? setOption(s, IPPROTO_IPV6, IPV6_UNICAST_IF, index) : setOption(s, IPPROTO_IP, IP_UNICAST_IF, index);
++#elif defined(__APPLE__)
++    const unsigned int index = tunnel.interfaceIndex;
++    return isV6 ? setOption(s, IPPROTO_IPV6, IPV6_BOUND_IF, index) : setOption(s, IPPROTO_IP, IP_BOUND_IF, index);
++#else
++    (void)isV6;
++    return setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, tunnel.interfaceName.c_str(), static_cast<socklen_t>(tunnel.interfaceName.size())) == 0;
++#endif
++}
++
++} // namespace
++
++bool TunnelBinding::isUsable() const
++{
++#if defined(_WIN32) || defined(__APPLE__)
++    const bool isInterfaceKnown = interfaceIndex != 0;
++#else
++    const bool isInterfaceKnown = !interfaceName.empty();
++#endif
++    return isInterfaceKnown && (!ipv4.empty() || !ipv6.empty());
++}
++
++bool bindToTunnel(std::intptr_t socket, const TunnelBinding &tunnel)
++{
++    const Socket s = static_cast<Socket>(socket);
++    if (!tunnel.isUsable())
++        return false;
++    const int family = familyOf(s);
++    if (family == AF_INET) {
++        sockaddr_in address;
++        std::memset(&address, 0, sizeof(address));
++        address.sin_family = AF_INET;
++        return inet_pton(AF_INET, tunnel.ipv4.c_str(), &address.sin_addr) == 1 && bindToInterface(s, false, tunnel) &&
++               bind(s, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
++    }
++    if (family == AF_INET6) {
++        sockaddr_in6 address;
++        std::memset(&address, 0, sizeof(address));
++        address.sin6_family = AF_INET6;
++        return inet_pton(AF_INET6, tunnel.ipv6.c_str(), &address.sin6_addr) == 1 && bindToInterface(s, true, tunnel) &&
++               bind(s, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
++    }
++    return false;
++}
++
++} // namespace wsnet
+diff --git a/src/utils/tunnelbinding.h b/src/utils/tunnelbinding.h
+new file mode 100644
+index 0000000..0c1139b
+--- /dev/null
++++ b/src/utils/tunnelbinding.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace wsnet {
++
++// The VPN tunnel's adapter, for sockets that must not leave through any other (Windscribe desktop fork patch).
++struct TunnelBinding
++{
++    std::string ipv4;                   // the adapter's own addresses; empty: none of that family
++    std::string ipv6;
++    std::uint32_t interfaceIndex = 0;   // Windows, macOS
++    std::string interfaceName;          // Linux
++
++    bool isUsable() const;
++    bool operator==(const TunnelBinding &o) const
++    {
++        return ipv4 == o.ipv4 && ipv6 == o.ipv6 && interfaceIndex == o.interfaceIndex && interfaceName == o.interfaceName;
++    }
++    bool operator!=(const TunnelBinding &o) const { return !(*this == o); }
++};
++
++// Ties a new socket (TCP or UDP, not connected or bound yet) to the adapter: its source address and, which the
++// address alone does not guarantee, the interface it is routed over. A destination that the tunnel has no route
++// to is then unreachable; the system does not choose another adapter. False: not tied, the socket must not be used.
++bool bindToTunnel(std::intptr_t socket, const TunnelBinding &tunnel);
++
++} // namespace wsnet

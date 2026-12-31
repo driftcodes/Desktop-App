@@ -217,7 +217,7 @@ private slots:
     void onBackendRequestCustomOvpnConfigCredentials(const QString &username);
     void onBackendRequestCustomOvpnConfigPrivKeyPassword();
     void onBackendSessionDeleted();
-    void onBackendTestTunnelResult(bool success);
+    void onBackendTestTunnelResult(bool success, bool isExitUnverified);
     void onBackendLostConnectionToHelper();
     void onBackendHelperProtectionStateChanged(int state);
     void onBackendHighCpuUsage(const QStringList &processesList);

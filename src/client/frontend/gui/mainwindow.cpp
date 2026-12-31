@@ -2116,7 +2116,7 @@ void MainWindow::onBackendMyIpChanged(QString ip, bool isFromDisconnectedState)
         // if location has a pinned IP but the actual IP is different, indicating either the node is not available,
         // or the pin IP action failed.
         // No alert when API token requests are suppressed -- the engine doesn't attempt the pin.
-        if (!isFromDisconnectedState && !receivedInitialIpAfterConnect_ && !pinnedIp.isEmpty() && !isPinned
+        if (!ip.isEmpty() && !isFromDisconnectedState && !receivedInitialIpAfterConnect_ && !pinnedIp.isEmpty() && !isPinned
             && !ExtraConfig::instance().getSuppressApiToken()) {
             GeneralMessageController::instance().showMessage(
                 "garry_tools",
@@ -2129,7 +2129,7 @@ void MainWindow::onBackendMyIpChanged(QString ip, bool isFromDisconnectedState)
         }
 
         // Mark that we've received the initial IP after connecting
-        if (!isFromDisconnectedState && !receivedInitialIpAfterConnect_) {
+        if (!ip.isEmpty() && !isFromDisconnectedState && !receivedInitialIpAfterConnect_) {
             receivedInitialIpAfterConnect_ = true;
         }
     }
@@ -2140,7 +2140,7 @@ void MainWindow::onBackendMyIpChanged(QString ip, bool isFromDisconnectedState)
         trayIcon_->updateTooltip(tr("Disconnected") + "\n" + ip);
     } else {
         if (selectedLocation_->isValid()) {
-            trayIcon_->updateTooltip(tr("Connected to ") + selectedLocation_->firstName() + "-" + selectedLocation_->secondName() + "\n" + ip);
+            trayIcon_->updateTooltip(tr("Connected to ") + selectedLocation_->firstName() + "-" + selectedLocation_->secondName() + (ip.isEmpty() ? QString() : "\n" + ip));
         }
     }
 }
@@ -2583,7 +2583,7 @@ void MainWindow::onBackendSessionDeleted()
     backend_->logout(true);
 }
 
-void MainWindow::onBackendTestTunnelResult(bool success)
+void MainWindow::onBackendTestTunnelResult(bool success, bool isExitUnverified)
 {
     if (!ExtraConfig::instance().getIsTunnelTestNoError() && !success) {
         types::ConnectedDnsInfo cdi = backend_->getPreferences()->connectedDnsInfo();
@@ -2602,6 +2602,14 @@ void MainWindow::onBackendTestTunnelResult(bool success)
                     backend_->getPreferences()->setConnectedDnsInfo(cdi);
                     backend_->reconnect();
                 });
+        } else if (isExitUnverified) {
+            GeneralMessageController::instance().showMessage(
+                "WARNING_YELLOW",
+                tr("VPN Exit Not Verified"),
+                tr("Connected through your proxy, but the VPN's exit address could not be checked through the tunnel, so none is shown.  Either this profile does not route that traffic through the VPN, or the tunnel is not working."),
+                GeneralMessageController::tr(GeneralMessageController::kOk),
+                "",
+                "");
         } else {
             GeneralMessageController::instance().showMessage(
                 "WARNING_YELLOW",

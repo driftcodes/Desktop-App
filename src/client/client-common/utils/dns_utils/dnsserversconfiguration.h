@@ -2,8 +2,21 @@
 
 #include <QStringList>
 #include <QMutex>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
 #include "encrypteddns.h"
 #include "types/enums.h"
+
+// The VPN tunnel's adapter, as wsnet needs it to keep a socket on it.
+struct VpnTunnelAdapter
+{
+    std::string ipv4;                  // the adapter's own addresses; empty: none of that family
+    std::string ipv6;
+    std::uint32_t interfaceIndex = 0;
+    std::string interfaceName;
+};
 
 // singleton, global current DNS-servers configuration
 class DnsServersConfiguration
@@ -33,6 +46,12 @@ public:
     void applyTo(Resolver &resolver) const
     {
         const std::vector<std::string> servers = getCurrentDnsServers();
+        if (const std::optional<VpnTunnelAdapter> tunnel = tunnelForLookups()) {
+            // First: from here on no lookup leaves outside the tunnel, whatever else is set.
+            resolver.setDnsServersInTunnel(servers, tunnel->ipv4, tunnel->ipv6, tunnel->interfaceIndex, tunnel->interfaceName);
+            resolver.setEncryptedServer(std::string(), std::vector<std::string>());
+            return;
+        }
         const encrypted_dns::Server encrypted = getCurrentEncryptedServer();
         std::vector<std::string> ips;
         for (const QString &ip : encrypted.ips) {
@@ -55,7 +74,9 @@ public:
     // An encrypted service is selected, connected or not.
     bool isEncryptedSelected() const;
 
-    void setConnectedState(const QStringList &vpnDnsServers);
+    // tunnel: for a session through a proxy. The lookups then use the VPN's own servers, inside the tunnel only; the
+    // system's servers, which can be the physical adapter's, are not used, and without a VPN server lookups fail.
+    void setConnectedState(const QStringList &vpnDnsServers, const std::optional<VpnTunnelAdapter> &tunnel = std::nullopt);
     void setDisconnectedState();
 
 private:
@@ -66,7 +87,10 @@ private:
 
     QStringList vpnDnsServers_;
     bool isConnectedToVpn_ = false;
+    std::optional<VpnTunnelAdapter> tunnel_;
     mutable QMutex mutex_;
+
+    std::optional<VpnTunnelAdapter> tunnelForLookups() const;
 
     QStringList dnsPolicyTypeToStringList(DNS_POLICY_TYPE dnsPolicyType);
     std::vector<std::string> toStdVector(const QStringList &list) const;

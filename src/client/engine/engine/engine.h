@@ -206,7 +206,8 @@ signals:
     // Run #32, N3: firewallOn/firewallOff with this sequence was handled; emitted after the state and
     // pending reports it caused.
     void firewallRequestProcessed(quint64 requestSequence);
-    void testTunnelResult(bool bSuccess);
+    // isExitUnverified: a proxied session whose tunnel did not carry the test (it is not made another way).
+    void testTunnelResult(bool bSuccess, bool isExitUnverified);
     void lostConnectionToHelper();
     // Windows: after a helper restart, whether the protection this client asked for could not be
     // confirmed restored (true: the restore rounds are over; false: confirmed again).
@@ -429,7 +430,11 @@ private:
     void connectImpl(const LocationID &locationId, const types::ConnectionSettings &connectionSettings, const QPair<QString, QString> &pinnedNode);
     // The proxy settings of the request in progress (see RequestProxySettings), else the preference.
     types::ProxySettings requestProxySettings() const;
+    // The connection (being made, or up) goes through a proxy.
+    bool isProxiedSession() const;
     RequestProxySettings requestProxySettings_;
+    bool isEmergencyRequest_ = false;  // requestProxySettings_ are kept for an emergency connection
+    void endEmergencyRequest();
     // The split tunneling settings last sent to the helper (setSplitTunnelingSettingsImpl).
     bool isSplitTunnelActive_ = false;
     bool isSplitTunnelExclude_ = false;
@@ -673,8 +678,8 @@ private:
     firewall_policy::CustomRemoteException customRemoteException_;
     void doConnect(bool bEmitAuthError);
     void doDisconnectRestoreStuff();
-    // Puts the user's proxy back into wsnet (it is cleared while connected, when requests use the tunnel).
-    void restoreWsnetProxySettings();
+    // The app's own traffic with the tunnel down: the request's proxy (none: directly), the DNS setting's servers.
+    void onTunnelDownForOwnTraffic();
     // Firewall exceptions while not connected; see FirewallExceptions::getIPAddressesForNotConnectedState.
     // The first is permitted for every program, the second only for Windscribe's own (Windows).
     QSet<QString> firewallIpsWhileNotConnected() const;

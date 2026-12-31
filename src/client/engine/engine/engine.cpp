@@ -33,6 +33,7 @@
 #include "customconfigs/ovpncustomconfig.h"
 #include "locationsmodel/customconfiglocationinfo.h"
 #include "proxy/proxyservercontroller.h"
+#include "sessiontraffic.h"
 #include "testvpntunnel.h"
 #include "types/global_consts.h"
 #include "utils/dns_utils/dnsserversconfiguration.h"
@@ -754,6 +755,10 @@ void Engine::initPart2()
     applyServerRoutingMethod();
 
     myIpManager_ = new api_resources::MyIpManager(this, networkDetectionManager_, connectStateController_);
+    // Connected through a proxy, its request would show the proxy's exit address as the VPN's.
+    myIpManager_->setVpnExitLookupAllowed([this]() {
+        return session_traffic::exitCheck(isProxiedSession()) == session_traffic::ExitCheck::kMyIpRequest;
+    });
     connect(myIpManager_, &api_resources::MyIpManager::myIpChanged, this, &Engine::onMyIpManagerIpChanged);
 
     customOvpnAuthCredentialsStorage_ = new CustomOvpnAuthCredentialsStorage();
@@ -842,7 +847,10 @@ void Engine::initPart2()
 #ifdef Q_OS_WIN
     // With the firewall on no ICMP ping leaves this computer: it could only be permitted for every program
     // (ping_policy).
-    locationsModel_->setIcmpAllowed([this]() { return !firewallController_->isFirewallWanted(); });
+    locationsModel_->setIcmpAllowed([this]() { return !firewallController_->isFirewallWanted() && !isAnyProxySelected(); });
+#else
+    // With a proxy selected no ping leaves directly.
+    locationsModel_->setIcmpAllowed([this]() { return !isAnyProxySelected(); });
 #endif
     connect(locationsModel_, &locationsmodel::LocationsModel::whitelistLocationsIpsChanged, this, &Engine::onLocationsModelWhitelistIpsChanged);
     connect(locationsModel_, &locationsmodel::LocationsModel::whitelistCustomConfigsIpsChanged, this, &Engine::onLocationsModelWhitelistCustomConfigIpsChanged);
@@ -1460,6 +1468,7 @@ void Engine::connectClickImpl(const LocationID &locationId, const types::Connect
     reconnectAfterRestore_.cancel();  // this request supersedes it
 #endif
     // The proxy settings this request is made with, kept until the session ends.
+    isEmergencyRequest_ = false;
     requestProxySettings_.onRequest(ProxyServerController::instance().getCurrentProxySettings());
     // A location switch never passes through DISCONNECTED: point the API, the firewall's proxy
     // exception and imported-server probes at this request's proxy now (e.g. a direct session, then
@@ -2171,6 +2180,14 @@ void Engine::resampleRotatedIp(const QString &ip)
 {
     rotateResampleAttempts_++;
     qCInfo(LOG_CONNECTION) << "Rotated IP still" << ip << "after" << rotateResampleTimer_.elapsed() << "ms, resampling";
+    if (session_traffic::exitCheck(isProxiedSession()) == session_traffic::ExitCheck::kTunnelTest) {
+        QTimer::singleShot(kRotateResampleIntervalMs, this, [this]() {
+            if (rotateResampling_ && connectStateController_->currentState() == CONNECT_STATE_CONNECTED) {
+                testVPNTunnel_->startTests(!locationId_.isCustomConfigsLocation());
+            }
+        });
+        return;
+    }
     myIpManager_->getIP(kRotateResampleIntervalMs);
 }
 
@@ -2274,8 +2291,8 @@ void Engine::onConnectionManagerConnected()
     };
     bool result = sendConnectedStatus();
 #ifdef Q_OS_WIN
-    const bool isProxiedSession = requestProxySettings().isProxyEnabled();
-    if (isProxiedSession && isSplitTunnelActive_ && isSplitTunnelExclude_) {
+    const bool mustConfirmExclusions = requestProxySettings().isProxyEnabled();
+    if (mustConfirmExclusions && isSplitTunnelActive_ && isSplitTunnelExclude_) {
         // Throne and its core depend on their exclusions: the helper must report applying exactly
         // these settings, every program identified. A helper that restarted runs on its defaults and
         // still reports the status applied; the settings are sent again once, then it is checked again.
@@ -2295,9 +2312,9 @@ void Engine::onConnectionManagerConnected()
             });
     }
 #else
-    const bool isProxiedSession = false;  // upstream handling
+    const bool mustConfirmExclusions = false;  // upstream handling
 #endif
-    switch (firewall_policy::splitTunnelStartAction(result, isProxiedSession, isSplitTunnelActive_, isSplitTunnelExclude_)) {
+    switch (firewall_policy::splitTunnelStartAction(result, mustConfirmExclusions, isSplitTunnelActive_, isSplitTunnelExclude_)) {
     case firewall_policy::SplitTunnelStartAction::kEndAttempt:
         // Built-in and imported OpenVPN TCP profiles alike: not reported connected, and the split
         // tunneling preference is not turned off (no splitTunnelingStartFailed), so the next attempt
@@ -2369,11 +2386,10 @@ void Engine::onConnectionManagerConnected()
         qCDebug(LOG_CONNECTION) << "the firewall rules are added for static IPs location, ports:" << connectionManager_->getStatisIps().getAsStringWithDelimiters();
     }
 
-    // disable proxy
-    WSNet::instance()->httpNetworkManager()->setProxySettings();
-
-    DnsServersConfiguration::instance().setConnectedState(connectionManager_->getVpnAdapterInfo().dnsServersAsStringList());
-    applyDnsServers();
+    // The app's own traffic from here on (F5: in a proxied session never directly, see session_traffic).
+    session_traffic::onTunnelUp(*WSNet::instance()->httpNetworkManager(), *WSNet::instance()->dnsResolver(), DnsServersConfiguration::instance(),
+                                requestProxySettings(), connectionManager_->getVpnAdapterInfo());
+    keepAliveManager_->setTunnelLookupsOnly(isProxiedSession());
 
     if (engineSettings_.isTerminateSockets())
     {
@@ -2421,6 +2437,10 @@ void Engine::onConnectionManagerConnected()
     }
 #endif
     connectStateController_->setConnectedState(locationId_);
+    if (isProxiedSession()) {
+        // The address shown so far is not the VPN's; the tunnel test finds that one, or it stays unknown.
+        emit myIpUpdated(QString(), false);
+    }
     // If IP is pinned for this location, skip tunnel tests; it will be done once the IP is pinned in onConnectedStateChanged()
     if (pinnedNode_.second.isEmpty()) {
         testVPNTunnel_->startTests(!locationId_.isCustomConfigsLocation()); // It is important that the tunnel tests start after setConnectedState().
@@ -2518,9 +2538,7 @@ void Engine::onConnectionManagerReconnecting()
 
     // The tunnel is down: API requests go through the user's proxy again, as when disconnected, instead
     // of directly over the physical network.
-    restoreWsnetProxySettings();
-    DnsServersConfiguration::instance().setDisconnectedState();
-    applyDnsServers();
+    onTunnelDownForOwnTraffic();
     connectStateController_->setConnectingState(LocationID());
     // Re-applied for the not-connected state; with a proxy set that is the narrow list.
     updateFirewallSettings();
@@ -2697,7 +2715,13 @@ void Engine::onConnectionManagerProtocolPortChanged(const types::Protocol &proto
 
 void Engine::onConnectionManagerTestTunnelResult(bool success, const QString &ipAddress)
 {
-    emit testTunnelResult(success); // stops protocol/port flashing
+    const session_traffic::TestReport report = session_traffic::testReport(success, isProxiedSession());
+    if (report.isExitUnverified) {
+        qCWarning(LOG_CONNECTION) << "The VPN's exit address could not be verified through the tunnel (a profile that does not carry"
+                                     " this traffic, or a tunnel that does not work); it was not checked another way";
+        emit myIpUpdated(QString(), false);
+    }
+    emit testTunnelResult(report.isSuccess, report.isExitUnverified); // stops protocol/port flashing
     if (!ipAddress.isEmpty()) {
         if (isResamplingRotatedIp(ipAddress)) {
             resampleRotatedIp(ipAddress);
@@ -2708,7 +2732,7 @@ void Engine::onConnectionManagerTestTunnelResult(bool success, const QString &ip
         // A failed test reports no address, so no further sample is coming to close the rotate window.
         rotateResampling_ = false;
     }
-    if (engineSettings_.decoyTrafficSettings().isEnabled()) {
+    if (engineSettings_.decoyTrafficSettings().isEnabled() && report.mayStartDecoyTraffic) {
         WSNet::instance()->decoyTraffic()->setFakeTrafficVolume((int)engineSettings_.decoyTrafficSettings().volume());
         WSNet::instance()->decoyTraffic()->start();
     }
@@ -2760,6 +2784,10 @@ void Engine::onConnectionManagerRequestPrivKeyPassword()
 
 void Engine::emergencyConnectClickImpl()
 {
+    // Like connectClickImpl: the proxy it is made with is the app's own traffic's until it ends.
+    requestProxySettings_.onRequest(ProxyServerController::instance().getCurrentProxySettings());
+    isEmergencyRequest_ = true;
+    applyEngineTrafficProxy();
     ConnectRequest req;
     req.bli = QSharedPointer<EmergencyLocationInfo>::create();
     req.proxySettings = ProxyServerController::instance().getCurrentProxySettings();
@@ -2785,6 +2813,16 @@ void Engine::useCustomRemoteForEmergencyConnect(bool isUsed)
     }
 }
 
+void Engine::endEmergencyRequest()
+{
+    // Not when an ordinary connection request was made meanwhile: the proxy kept is that one's.
+    if (isEmergencyRequest_) {
+        isEmergencyRequest_ = false;
+        requestProxySettings_.onSessionEnded();
+        applyEngineTrafficProxy();
+    }
+}
+
 void Engine::emergencyDisconnectClickImpl()
 {
     emergencyConnectionManager_->clickDisconnect();
@@ -2792,6 +2830,12 @@ void Engine::emergencyDisconnectClickImpl()
 
 void Engine::detectAppropriatePacketSizeImpl()
 {
+    if (isAnyProxySelected()) {
+        // It looks a name up and pings its address, both directly.
+        qCWarning(LOG_PACKET_SIZE) << "A proxy is selected: the packet size is not detected (it needs direct pings). Using:" << packetSize_.mtu;
+        emit packetSizeDetectionStateChanged(false, true);
+        return;
+    }
     if (networkDetectionManager_->isOnline())
     {
         qCDebug(LOG_PACKET_SIZE) << "Detecting appropriate packet size";
@@ -3073,10 +3117,8 @@ void Engine::onEmergencyConnectionConnected()
     AdapterMetricsController_win::updateMetrics(emergencyConnectionManager_->getVpnAdapterInfo().adapterName(), helper_);
 #endif
 
-    // disable proxy
-    WSNet::instance()->httpNetworkManager()->setProxySettings();
-    DnsServersConfiguration::instance().setConnectedState(emergencyConnectionManager_->getVpnAdapterInfo().dnsServersAsStringList());
-    applyDnsServers();
+    session_traffic::onTunnelUp(*WSNet::instance()->httpNetworkManager(), *WSNet::instance()->dnsResolver(), DnsServersConfiguration::instance(),
+                                requestProxySettings(), emergencyConnectionManager_->getVpnAdapterInfo());
 #ifdef Q_OS_LINUX
     // Record the emergency tunnel's interface and DNS so the OS default DNS read scopes them out, matching
     // the normal connect path.
@@ -3094,10 +3136,8 @@ void Engine::onEmergencyConnectionDisconnected(DISCONNECT_REASON reason)
     useCustomRemoteForEmergencyConnect(false);
 
     // enable proxy
-    const types::ProxySettings proxySettings = requestProxySettings();
-    WSNet::instance()->httpNetworkManager()->setProxySettings(proxySettings.curlAddress().toStdString(), proxySettings.getUsername().toStdString(), proxySettings.getPassword().toStdString());
-    DnsServersConfiguration::instance().setDisconnectedState();
-    applyDnsServers();
+    onTunnelDownForOwnTraffic();
+    endEmergencyRequest();
 #ifdef Q_OS_LINUX
     // Tunnel is down; stop scoping it out of the OS default DNS read.
     DnsUtils::setVpnContext("", QStringList());
@@ -3132,6 +3172,7 @@ void Engine::onEmergencyConnectionError(ConnectError err, const CurrentConnectio
 {
     qCDebug(LOG_BASIC) << "Engine::onEmergencyConnectionError(), err =" << static_cast<int>(err);
     useCustomRemoteForEmergencyConnect(false);
+    endEmergencyRequest();
     // The frontend keys off the dedicated emergency channel, not the error code, so the real
     // underlying error is forwarded as-is.
     emergencyConnectStateController_->setDisconnectedState(DISCONNECTED_WITH_ERROR, err);
@@ -3757,11 +3798,16 @@ void Engine::updateWsnetConnectivityState()
     WSNet::instance()->setConnectivityState(effectiveOnline);
 }
 
-void Engine::restoreWsnetProxySettings()
+void Engine::onTunnelDownForOwnTraffic()
 {
     // The request's proxy while one is in progress (reconnects, the credential fetch before a redial).
-    const types::ProxySettings proxySettings = requestProxySettings();
-    WSNet::instance()->httpNetworkManager()->setProxySettings(proxySettings.curlAddress().toStdString(), proxySettings.getUsername().toStdString(), proxySettings.getPassword().toStdString());
+    session_traffic::onTunnelDown(*WSNet::instance()->httpNetworkManager(), *WSNet::instance()->dnsResolver(), DnsServersConfiguration::instance(),
+                                  requestProxySettings());
+}
+
+bool Engine::isProxiedSession() const
+{
+    return requestProxySettings().isProxyEnabled();
 }
 
 namespace {
@@ -3963,10 +4009,7 @@ void Engine::doDisconnectRestoreStuff()
     vpnShareController_->onDisconnectedFromVPNEvent();
 
     // enable proxy settings
-    restoreWsnetProxySettings();
-    DnsServersConfiguration::instance().setDisconnectedState();
-    applyDnsServers();
-
+    onTunnelDownForOwnTraffic();
 
 #if defined (Q_OS_MACOS) || defined(Q_OS_LINUX)
     firewallController_->setVpnInterface_posix("");
@@ -4397,7 +4440,7 @@ void Engine::applyEngineTrafficProxy()
     if (update) {
         // First: nothing of a login started under the old settings goes out under the new ones.
         const bool isLoginEnded = endLoginBeforeProxyChange();
-        WSNet::instance()->httpNetworkManager()->setProxySettings(update->curlAddress().toStdString(), update->getUsername().toStdString(), update->getPassword().toStdString());
+        session_traffic::applyProxy(*WSNet::instance()->httpNetworkManager(), *update);
         ++proxyRevision_;  // any change of the requests' proxy, credentials included (proxy checks are bound to it)
         if (isLoginEnded) {
             emit loginError(LoginResult::kSomeError, login_proxy::kProxyChangedMessage);
@@ -4869,7 +4912,7 @@ void Engine::onIpPinFinished(const QString &ip)
             helper_->closeAllTcpConnections(engineSettings_.isAllowLanTraffic());
         }
 #endif
-        emit testTunnelResult(true);
+        emit testTunnelResult(true, false);
         acceptMyIp(ip, false);
 
         if (engineSettings_.decoyTrafficSettings().isEnabled()) {

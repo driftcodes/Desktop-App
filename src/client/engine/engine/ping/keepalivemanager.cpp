@@ -17,9 +17,14 @@ void KeepAliveManager::setEnabled(bool isEnabled)
 {
     isEnabled_ = isEnabled;
     if (curConnectState_ == CONNECT_STATE_CONNECTED && isEnabled_)
-        doDnsRequest();
+        sendLookup();
     else
         timer_.stop();
+}
+
+void KeepAliveManager::setTunnelLookupsOnly(bool isTunnelLookupsOnly)
+{
+    isTunnelLookupsOnly_ = isTunnelLookupsOnly;
 }
 
 void KeepAliveManager::onConnectStateChanged(CONNECT_STATE state, DISCONNECT_REASON reason, ConnectError err, const QString &errorDetail, const LocationID &location)
@@ -31,43 +36,59 @@ void KeepAliveManager::onConnectStateChanged(CONNECT_STATE state, DISCONNECT_REA
 
     curConnectState_ = state;
     if (state == CONNECT_STATE_CONNECTED && isEnabled_)
-        doDnsRequest();
+        sendLookup();
     else
         timer_.stop();
 }
 
 void KeepAliveManager::onTimer()
 {
-    using namespace std::placeholders;
+    if (isTunnelLookupsOnly_) {
+        timer_.stop();  // one at a time: its answer starts the timer again
+        sendLookup();
+        return;
+    }
 
     for (int i = 0; i < ips_.count(); ++i) {
         if (!ips_[i].bFailed_) {
-            WSNet::instance()->pingManager()->ping(ips_[i].ip_.toStdString(), std::string(), wsnet::PingType::kIcmp,
-                                                   std::bind(&KeepAliveManager::onPingFinished, this, _1, _2, _3, _4));
+            sendPing(ips_[i].ip_);
             return;
         }
     }
     // if all failed then select random
     if (ips_.count() > 0) {
         int ind = Utils::generateIntegerRandom(0, ips_.count() - 1);
-        WSNet::instance()->pingManager()->ping(ips_[ind].ip_.toStdString(), std::string(), wsnet::PingType::kIcmp,
-                                               std::bind(&KeepAliveManager::onPingFinished, this, _1, _2, _3, _4));
+        sendPing(ips_[ind].ip_);
     }
 }
 
-void KeepAliveManager::onDnsRequestFinished(std::uint64_t requestId, const std::string &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
+void KeepAliveManager::sendPing(const QString &ip)
 {
-    if (result->error()->isSuccess()) {
+    using namespace std::placeholders;
+    WSNet::instance()->pingManager()->ping(ip.toStdString(), std::string(), wsnet::PingType::kIcmp,
+                                           std::bind(&KeepAliveManager::onPingFinished, this, _1, _2, _3, _4));
+}
+
+void KeepAliveManager::onLookupFinished(bool isSuccess, const QStringList &ips)
+{
+    if (isTunnelLookupsOnly_) {
+        // Not at once after a failure either: with a profile that does not carry it every lookup fails immediately.
+        if (curConnectState_ == CONNECT_STATE_CONNECTED && isEnabled_) {
+            timer_.start(intervalMs_);
+        }
+        return;
+    }
+    if (isSuccess) {
         ips_.clear();
-        for (const auto &ip : result->ips()) {
-            ips_ << IP_DESCR(QString::fromStdString(ip));
+        for (const QString &ip : ips) {
+            ips_ << IP_DESCR(ip);
         }
         if (curConnectState_ == CONNECT_STATE_CONNECTED && isEnabled_) {
-            timer_.start(KEEP_ALIVE_TIMEOUT);
+            timer_.start(intervalMs_);
         }
     } else {
         if (curConnectState_ == CONNECT_STATE_CONNECTED && isEnabled_) {
-            doDnsRequest();
+            sendLookup();
         }
     }
 }
@@ -86,12 +107,19 @@ void KeepAliveManager::onPingFinished(const std::string &ip, bool isSuccess, int
     }
 }
 
-void KeepAliveManager::doDnsRequest()
+void KeepAliveManager::sendLookup()
 {
     auto callback = [this] (std::uint64_t requestId, const std::string &hostname, std::shared_ptr<WSNetDnsRequestResult> result)
     {
-        QMetaObject::invokeMethod(this, [this, requestId, hostname, result] { // NOLINT: false positive for memory leak
-            onDnsRequestFinished(requestId, hostname, result);
+        QStringList ips;
+        const bool isSuccess = result->error()->isSuccess();
+        if (isSuccess) {
+            for (const auto &ip : result->ips()) {
+                ips << QString::fromStdString(ip);
+            }
+        }
+        QMetaObject::invokeMethod(this, [this, isSuccess, ips] { // NOLINT: false positive for memory leak
+            onLookupFinished(isSuccess, ips);
         });
     };
     WSNet::instance()->dnsResolver()->lookup(HardcodedSettings::instance().windscribeServerUrl().toStdString(), 0, IpFamily::kIpv4, callback);

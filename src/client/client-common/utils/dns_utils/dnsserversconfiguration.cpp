@@ -31,6 +31,9 @@ void DnsServersConfiguration::setDnsServersPolicy(DNS_POLICY_TYPE policy, const 
 std::vector<std::string> DnsServersConfiguration::getCurrentDnsServers() const
 {
     QMutexLocker locker(&mutex_);
+    if (tunnel_) {
+        return toStdVector(vpnDnsServers_);
+    }
     if (isConnectedToVpn_) {
     // For windows c-ares library puts the loopback address in low priority and this
     // creates unnecessary delay when executing a dns request
@@ -80,10 +83,17 @@ bool DnsServersConfiguration::isEncryptedSelected() const
     return encrypted_dns::isEncrypted(policy_);
 }
 
-void DnsServersConfiguration::setConnectedState(const QStringList &vpnDnsServers)
+std::optional<VpnTunnelAdapter> DnsServersConfiguration::tunnelForLookups() const
+{
+    QMutexLocker locker(&mutex_);
+    return tunnel_;
+}
+
+void DnsServersConfiguration::setConnectedState(const QStringList &vpnDnsServers, const std::optional<VpnTunnelAdapter> &tunnel)
 {
     QMutexLocker locker(&mutex_);
     vpnDnsServers_ = vpnDnsServers;
+    tunnel_ = tunnel;
     isConnectedToVpn_ = true;
 }
 
@@ -91,6 +101,7 @@ void DnsServersConfiguration::setDisconnectedState()
 {
     QMutexLocker locker(&mutex_);
     vpnDnsServers_.clear();
+    tunnel_.reset();
     isConnectedToVpn_ = false;
 }
 

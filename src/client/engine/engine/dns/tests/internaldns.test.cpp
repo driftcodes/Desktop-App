@@ -120,6 +120,7 @@ void TestInternalDns::testChangedInAnyState()
         std::string url;
         std::vector<std::string> ips, servers;
         void setEncryptedServer(const std::string &u, const std::vector<std::string> &i) { url = u; ips = i; }
+        void setDnsServersInTunnel(const std::vector<std::string> &, const std::string &, const std::string &, std::uint32_t, const std::string &) { QFAIL("not without a proxied session"); }
         void setDnsServers(const std::vector<std::string> &s) { servers = s; }
         QString asked() const
         {

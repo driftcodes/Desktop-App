@@ -183,7 +183,7 @@ private slots:
     void onEngineEmergencyDisconnected();
     void onEngineEmergencyConnectError(ConnectError err);
 
-    void onEngineTestTunnelResult(bool bSuccess);
+    void onEngineTestTunnelResult(bool bSuccess, bool isExitUnverified);
     void onEngineLostConnectionToHelper();
     void onEngineProxySharingStateChanged(bool bEnabled, PROXY_SHARING_TYPE proxySharingType, const QString &address, int usersCount);
     void onEngineWifiSharingStateChanged(bool bEnabled, const QString &ssid, int usersCount);
@@ -265,7 +265,9 @@ signals:
     void requestCustomOvpnConfigPrivKeyPassword();
 
     void sessionDeleted();
-    void testTunnelResult(bool success);
+    // isExitUnverified: a session through a proxy; the VPN's exit address could not be checked through the tunnel, and
+    // was not checked another way. No fault is known.
+    void testTunnelResult(bool success, bool isExitUnverified);
     void lostConnectionToHelper();
     // Windows: what is shown about the helper's protection after a restart (protection_report::State:
     // 0 confirmed, 1 restoring, 2 not confirmed). Not an exit.
